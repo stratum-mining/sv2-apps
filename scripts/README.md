@@ -76,6 +76,23 @@ restore-cargo-toml
 
 ### 📊 Testing & Coverage Scripts
 
+#### `docs-rs-check.sh`
+**Reproduce the docs.rs check locally**
+
+From the repository root, build the image to fetch dependencies, then run
+`cargo docs-rs --offline` without network access for all publishable crates.
+
+```bash
+docker build -f scripts/docs-rs.Dockerfile -t sv2-docs-rs . && \
+  docker run --rm --network none sv2-docs-rs
+```
+
+To check only specific crates, pass their manifest paths to the same image.
+
+```bash
+docker run --rm --network none sv2-docs-rs stratum-apps/Cargo.toml pool-apps/pool/Cargo.toml
+```
+
 #### `coverage.sh`
 **Generate test coverage reports**
 - Uses cargo-tarpaulin for coverage analysis

@@ -1,0 +1,24 @@
+name: Docs.rs
+
+on:
+  pull_request:
+    branches:
+      - main
+      - 'release/v*'
+  push:
+    branches:
+      - main
+      - 'release/v*'
+
+jobs:
+  docs-rs:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Build docs.rs sandbox
+        run: docker build --file scripts/docs-rs.Dockerfile --tag sv2-docs-rs .
+
+      - name: Check docs.rs compatibility
+        run: docker run --rm --network none sv2-docs-rs
