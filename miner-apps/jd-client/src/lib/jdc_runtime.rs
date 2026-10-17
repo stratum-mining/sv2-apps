@@ -277,6 +277,7 @@ impl<State> JdcRuntime<State> {
                         )
                         .await
                         .map(|_| ())
+                        .map_err(|e| e.kind)
                 }
             },
         );
@@ -702,7 +703,7 @@ impl JdcRuntime<ChannelManagerReady> {
                     }
                     Err(e) if e.action.is_shutdown() => Attempt::Abort(e.kind),
                     Err(e) => {
-                        warn!("Could not connect to {upstream_entry}: {e:?}");
+                        warn!("Could not connect to {upstream_entry}: {}", e.kind);
                         Attempt::Failed
                     }
                 }
