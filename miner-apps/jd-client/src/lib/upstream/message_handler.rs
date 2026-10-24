@@ -6,7 +6,7 @@ use stratum_apps::stratum_core::{
     handlers_sv2::HandleCommonMessagesFromServerOwnedAsync,
     parsers_sv2::Tlv,
 };
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::{
     error::{self, JDCError, JDCErrorKind},
@@ -30,7 +30,8 @@ impl HandleCommonMessagesFromServerOwnedAsync for Upstream {
         msg: SetupConnectionSuccessOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        info!("Received: {}", msg);
+        debug!("Received: {}", msg);
+        info!("SV2 handshake completed with SV2 server {}", self.address);
 
         Ok(())
     }
@@ -41,7 +42,7 @@ impl HandleCommonMessagesFromServerOwnedAsync for Upstream {
         msg: ChannelEndpointChangedOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        info!("Received: {}", msg);
+        debug!("Received: {}", msg);
         Ok(())
     }
 
@@ -51,7 +52,7 @@ impl HandleCommonMessagesFromServerOwnedAsync for Upstream {
         msg: ReconnectOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        info!("Received: {}", msg);
+        debug!("Received: {}", msg);
         Ok(())
     }
 
@@ -61,7 +62,12 @@ impl HandleCommonMessagesFromServerOwnedAsync for Upstream {
         msg: SetupConnectionErrorOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        warn!("Received: {}", msg);
+        debug!("Received: {}", msg);
+        let error_code = msg.error_code.as_str();
+        warn!(
+            error_code = %error_code,
+            "SetupConnection rejected by SV2 server; preparing fallback"
+        );
         Err(JDCError::fallback(JDCErrorKind::SetupConnectionError))
     }
 }

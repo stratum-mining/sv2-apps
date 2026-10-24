@@ -10,7 +10,7 @@ use error::JDCErrorKind;
 use jdc_runtime::{Init, JdcRuntime, RuntimeEvent};
 use stratum_apps::{bitcoin_core_sv2::CancellationToken, upstream_selector::INITIAL_BACKOFF};
 use tokio::sync::Notify;
-use tracing::{error, info};
+use tracing::{debug, error, info};
 
 use crate::config::JobDeclaratorClientConfig;
 
@@ -79,6 +79,12 @@ impl JobDeclaratorClient {
     /// 4. **Teardown:** Performs a coordinated graceful cleanup of all services and tasks upon
     ///    termination.
     pub async fn start(&self) -> Result<(), JDCErrorKind> {
+        info!(
+            "Starting Job Declarator Client ({:?} mode, vardiff targets {} shares/min)",
+            self.config.mode,
+            self.config.shares_per_minute()
+        );
+
         let runtime = match JdcRuntime::<Init>::new(self.clone()) {
             Ok(runtime) => runtime,
             Err(e) => {
@@ -91,7 +97,7 @@ impl JobDeclaratorClient {
             Ok(running) => running,
             Err(bootstrap_err) => {
                 let (kind, runtime) = bootstrap_err.into_parts();
-                error!(?kind, "Failed to bootstrap JDC");
+                error!(error = ?kind, "Failed to bootstrap Job Declarator Client");
                 runtime.shutdown().await;
                 return Err(kind);
             }
@@ -110,7 +116,7 @@ impl JobDeclaratorClient {
                         Ok(new_running) => new_running,
                         Err(bootstrap_err) => {
                             let (kind, runtime) = bootstrap_err.into_parts();
-                            error!(?kind, "Failed to reconnect JDC");
+                            error!(error = ?kind, "Failed to reconnect Job Declarator Client during fallback");
                             runtime.shutdown().await;
                             return Err(kind);
                         }
@@ -134,7 +140,7 @@ impl JobDeclaratorClient {
 
 impl Drop for JobDeclaratorClient {
     fn drop(&mut self) {
-        info!("JobDeclaratorClient dropped");
+        debug!("JobDeclaratorClient dropped");
         self.cancellation_token.cancel();
     }
 }
