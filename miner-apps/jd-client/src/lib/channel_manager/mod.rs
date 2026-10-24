@@ -855,7 +855,7 @@ impl ChannelManager {
                 LoopControl::Break
             }
             Action::Disconnect(downstream_id) => {
-                warn!(
+                debug!(
                     downstream_id,
                     error_kind = ?e.kind,
                     "{context} requested downstream disconnect"
@@ -1038,7 +1038,7 @@ impl ChannelManager {
             Ok(Some(prev_hash)) => prev_hash,
             Ok(None) => unreachable!("No new prevhash found after readiness check"),
             Err(e) => {
-                error!(error = ?JDCErrorKind::from(e), "Failed to access prevhash state");
+                error!(error = ?JDCErrorKind::from(e), "Failed to access previous block hash state");
                 return None;
             }
         };
@@ -1074,7 +1074,7 @@ impl ChannelManager {
         }
 
         if let Err(e) = group_channel.on_set_new_prev_hash(last_new_prev_hash) {
-            error!(error = ?e, "Failed to set new prevhash for group channel");
+            error!(error = ?e, "Failed to apply previous block hash to group channel");
             return None;
         }
 
@@ -1103,7 +1103,7 @@ impl ChannelManager {
         // Bind before spawning, so that a bind failure is a startup failure the caller can
         // propagate. Everything after this point (waiting for the first template, then accepting)
         // runs in a background task, so bootstrap is never held hostage by the Template Provider.
-        info!("Starting downstream server at {listening_address}");
+        debug!("Starting downstream server at {listening_address}");
         let (static_public_key, certificate) =
             credentials.check().await.map_err(JDCError::shutdown)?;
         info!(
@@ -1140,15 +1140,14 @@ impl ChannelManager {
                     break true;
                 }
 
-                warn!("Waiting for initial template and prevhash from Template Provider...");
-                warn!("Is the Bitcoin node undergoing IBD?");
+                warn!("Waiting for initial template and previous block hash from Template Provider (check if Bitcoin node is undergoing IBD)");
                 select! {
                     _ = cancellation_token.cancelled() => {
-                        info!("Channel Manager: received shutdown while waiting for templates");
+                        debug!("Channel Manager received shutdown signal while waiting for templates");
                         break false;
                     }
                     _ = fallback_token.cancelled() => {
-                        info!("Channel Manager: received fallback while waiting for templates");
+                        debug!("Channel Manager received fallback signal while waiting for templates");
                         break false;
                     }
                     _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
@@ -1162,17 +1161,17 @@ impl ChannelManager {
             loop {
                 select! {
                     _ = cancellation_token.cancelled() => {
-                        info!("Downstream Server: received shutdown signal");
+                        debug!("Downstream server received shutdown signal");
                         break;
                     }
                     _ = fallback_token.cancelled() => {
-                        info!("Downstream Server: received fallback signal");
+                        debug!("Downstream server received fallback signal");
                         break;
                     }
                     res = server.accept() => {
                         match res {
                             Ok((stream, socket_address)) => {
-                                info!(%socket_address, "New downstream connection");
+                                debug!(%socket_address, "New downstream connection");
 
                                 let this = Arc::clone(&this);
                                 let cancellation_token_inner = cancellation_token.clone();
@@ -1193,18 +1192,22 @@ impl ChannelManager {
                                     let noise_stream = tokio::select! {
                                         biased;
                                         _ = cancellation_token_inner.cancelled() => {
-                                            info!("Shutdown received during handshake, dropping connection");
+                                            debug!("Shutdown received during handshake, dropping connection");
                                             return;
                                         }
                                         _ = fallback_token_inner.cancelled() => {
-                                            info!("Fallback received during handshake, dropping connection");
+                                            debug!("Fallback received during handshake, dropping connection");
                                             return;
                                         }
                                         result = accept_noise_connection(stream, &credentials_inner) => {
                                             match result {
                                                 Ok(r) => r,
                                                 Err(e) => {
-                                                    error!(error = ?e, "Noise handshake failed");
+                                                    warn!(
+                                                        peer_addr = %socket_address,
+                                                        error = ?e,
+                                                        "Downstream Noise handshake failed (dropping connection; server unaffected)"
+                                                    );
                                                     return;
                                                 }
                                             }
@@ -1219,7 +1222,10 @@ impl ChannelManager {
                                     let group_channel = match this.bootstrap_group_channel(group_channel_id) {
                                         Some(group_channel) => group_channel,
                                         None => {
-                                            error!("Failed to bootstrap group channel - disconnecting downstream {downstream_id}");
+                                            error!(
+                                                downstream_id,
+                                                "Failed to bootstrap group channel (disconnecting downstream)"
+                                            );
                                             cancellation_token_inner.cancel();
                                             return;
                                         }
@@ -1269,7 +1275,7 @@ impl ChannelManager {
                     }
                 }
             }
-            info!("Downstream server: Unified loop break");
+            debug!("Downstream server accept loop exited");
         }));
         Ok(())
     }
@@ -1307,15 +1313,15 @@ impl ChannelManager {
                 tokio::select! {
                     biased;
                     _ = cancellation_token.cancelled() => {
-                        info!("Channel Manager: received shutdown signal");
+                        debug!("Channel Manager received shutdown signal");
                         break;
                     }
                     _ = fallback_token.cancelled() => {
-                        info!("Channel Manager: fallback triggered");
+                        debug!("Channel Manager received fallback signal");
                         break;
                     }
                     res = &mut vardiff_future => {
-                        info!("Vardiff loop completed with: {res:?}");
+                        debug!(result = ?res, "Vardiff loop completed");
                     }
                     received = cm.channel_manager_io.jd_receiver.recv(),
                         if !cm.mode.is_solo_mining()
@@ -1468,7 +1474,10 @@ impl ChannelManager {
                     .await?;
             }
             _ => {
-                warn!("Received unsupported message type from upstream: {message_type}");
+                debug!(
+                    message_type,
+                    extension_type, "Received unsupported message type from upstream"
+                );
                 return Err(JDCError::log(JDCErrorKind::UnexpectedMessage(
                     extension_type,
                     message_type,
@@ -1832,12 +1841,15 @@ impl ChannelManager {
                 .send(message)
                 .await
                 .map_err(|e| {
-                    info!(error = ?e, "Failed to send AllocateMiningJobToken frame");
+                    debug!(error = ?e, "Failed to forward message (channel closed)");
                     JDCError::fallback(JDCErrorKind::ChannelErrorSender)
                 })?;
         }
 
-        info!("Requested allocation of {token_to_allocate} mining job tokens to JDS");
+        debug!(
+            count = token_to_allocate,
+            "Requested allocation of mining job tokens to JDS"
+        );
         Ok(())
     }
 
@@ -2054,7 +2066,9 @@ impl ChannelManager {
                 debug!("Updated target for extended channel_id={channel_id} to {updated_target:?}",);
             }
             Err(e) => warn!(
-                "Failed to update extended channel channel_id={channel_id} during vardiff {e:?}"
+                channel_id,
+                error = ?e,
+                "Failed to update extended channel during vardiff"
             ),
         }
     }
@@ -2101,7 +2115,9 @@ impl ChannelManager {
                 );
             }
             Err(e) => warn!(
-                "Failed to update standard channel channel_id={channel_id} during vardiff {e:?}"
+                channel_id,
+                error = ?e,
+                "Failed to update standard channel during vardiff"
             ),
         }
     }
@@ -2115,10 +2131,10 @@ impl ChannelManager {
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
         loop {
             ticker.tick().await;
-            info!("Starting vardiff loop for downstreams");
+            debug!("Starting vardiff loop for downstreams");
 
             if let Err(e) = self.run_vardiff().await {
-                error!(error = ?e, "Vardiff iteration failed");
+                warn!(error = ?e, "Vardiff iteration failed");
             }
         }
     }
@@ -2187,7 +2203,11 @@ impl ChannelManager {
 
                         upstream_channel.set_nominal_hashrate(downstream_hashrate);
 
-                        info!("Sending update channel message upstream");
+                        debug!(
+                            channel_id = upstream_channel.get_channel_id(),
+                            nominal_hash_rate = downstream_hashrate,
+                            "Sending UpdateChannel to upstream"
+                        );
                         messages.push(
                             MiningOwned::UpdateChannel(UpdateChannelOwned {
                                 channel_id: upstream_channel.get_channel_id(),
@@ -2206,11 +2226,11 @@ impl ChannelManager {
             // Since this is an unbounded channel, it cannot fail due to capacity
             // limits (which would only apply to bounded channels).
             if let Err(e) = message.forward(&self.channel_manager_io).await {
-                tracing::error!("Failed to forward message {e:?}");
+                debug!(error = ?e, "Failed to forward message (channel closed)");
             }
         }
 
-        info!("Vardiff update cycle complete");
+        debug!("Vardiff update cycle complete");
         Ok(())
     }
 
@@ -2281,7 +2301,7 @@ impl ChannelManager {
             .send(TemplateDistributionOwned::CoinbaseOutputConstraints(msg))
             .await
             .map_err(|e| {
-                error!(error = ?e, "Failed to send CoinbaseOutputConstraints message to TP");
+                error!(error = ?e, "Failed to send CoinbaseOutputConstraints to Template Provider");
                 JDCError::shutdown(JDCErrorKind::ChannelErrorSender)
             })?;
 
