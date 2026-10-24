@@ -23,7 +23,7 @@ use stratum_apps::{
     },
     utils::types::OutboundFrame,
 };
-use tracing::{debug, error, info, warn};
+use tracing::{debug, warn};
 
 use crate::{
     channel_manager::{
@@ -58,9 +58,9 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         msg: OpenStandardMiningChannelSuccessOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        info!("Received: {}", msg);
-        info!(
-            "⚠️ JDC can only open extended channels with the upstream server, preparing fallback."
+        debug!("Received: {}", msg);
+        warn!(
+            "OpenStandardMiningChannel.Success unexpected: JDC only opens extended channels upstream; preparing fallback"
         );
         Err(JDCError::fallback(
             JDCErrorKind::OpenStandardMiningChannelError,
@@ -90,7 +90,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         msg: OpenExtendedMiningChannelSuccessOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        info!("Received: {}", msg);
+        debug!("Received: {}", msg);
 
         // Only the answer to the open JDC is waiting for sets up the upstream channel. Any other
         // success, such as a replay of one already handled, answers nothing JDC asked for, so it
@@ -198,7 +198,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
             Err(e) => {
                 // an upstream that hands out a target no share can meet is misbehaving, so
                 // fall back
-                warn!("Upstream OpenExtendedMiningChannelSuccess rejected: {e:?}");
+                warn!(error = ?e, "OpenExtendedMiningChannel.Success rejected by channel manager");
                 return Err(JDCError::fallback(e));
             }
         };
@@ -247,7 +247,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                 .map_err(JDCError::shutdown)
         })?;
 
-        info!("Extended mining channel successfully initialized");
+        debug!("Extended mining channel successfully initialized");
         let channel_state = self.upstream_state.get();
 
         if channel_state == UpstreamState::Connected {
@@ -345,7 +345,9 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         msg: UpdateChannelErrorOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        warn!("Received: {}", msg);
+        debug!("Received: {}", msg);
+        let error_code = msg.error_code.as_str();
+        warn!(error_code = %error_code, "UpdateChannel rejected by upstream");
         Ok(())
     }
 
@@ -359,7 +361,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         msg: CloseChannelOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        info!("Received: {}", msg);
+        warn!(message = %msg, "CloseChannel received from upstream; preparing fallback");
 
         self.upstream_channel
             .set(None)
@@ -378,7 +380,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         msg: SetExtranoncePrefixOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        info!("Received: {}", msg);
+        debug!("Received: {}", msg);
         let mut messages_results: Vec<Result<RouteMessageTo, Self::Error>> = vec![];
         self.upstream_channel
             .with(|upstream_channel| -> Result<(), Self::Error> {
@@ -530,7 +532,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
             // Since this is an unbounded channel, it cannot fail due to capacity
             // limits (which would only apply to bounded channels).
             if let Err(e) = message.forward(&self.channel_manager_io).await {
-                tracing::error!("Failed to forward message {e:?}");
+                debug!(error = ?e, "Failed to forward message (channel closed)");
             }
         }
         Ok(())
@@ -543,7 +545,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         msg: SubmitSharesSuccessOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        info!("Received: {} ✅", msg);
+        debug!("Received: {} ✅", msg);
 
         self.upstream_channel
             .with(|upstream_channel| {
@@ -568,6 +570,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
     ) -> Result<(), Self::Error> {
         warn!("Received: {} ❌", msg);
         let error_code = msg.error_code.as_str();
+        debug!(error_code = %error_code, "SubmitSharesError received from upstream");
 
         self.upstream_channel
             .with(|upstream_channel| {
@@ -587,8 +590,8 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         msg: NewMiningJobOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        warn!("Received: {}", msg);
-        warn!("⚠️ JDC does not expect jobs from the upstream server — ignoring.");
+        debug!("Received: {}", msg);
+        debug!("NewMiningJob ignored: JDC does not expect jobs from upstream");
         Ok(())
     }
 
@@ -599,8 +602,8 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         msg: NewExtendedMiningJobOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        warn!("Received: {}", msg);
-        warn!("⚠️ JDC does not expect jobs from the upstream server — ignoring.");
+        debug!("Received: {}", msg);
+        debug!("NewExtendedMiningJob ignored: JDC does not expect jobs from upstream");
         Ok(())
     }
 
@@ -611,8 +614,8 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         msg: SetNewPrevHashOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        warn!("Received: {}", msg);
-        warn!("⚠️ JDC does not expect prevhash updates from the upstream server — ignoring.");
+        debug!("Received: {}", msg);
+        debug!("JDC does not expect previous block hash updates from upstream; ignoring");
         Ok(())
     }
 
@@ -631,7 +634,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         msg: SetCustomMiningJobSuccessOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        info!("Received: {} ✅", msg);
+        debug!("Received: {} ✅", msg);
 
         let mut shares_to_submit_upstream = Vec::new();
 
@@ -667,10 +670,18 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                 if let Err(e) = upstream_channel
                     .on_set_custom_mining_job_success(set_custom_job, set_custom_job_success)
                 {
-                    error!("SetCustomMiningJob.Success validation failed: {e:#?}");
                     return match e {
-                        ExtendedChannelError::ChainTipMismatch => Err(JDCError::log(e)),
-                        _ => Err(JDCError::fallback(e)),
+                        ExtendedChannelError::ChainTipMismatch => {
+                            debug!(
+                                request_id = msg.request_id,
+                                "SetCustomMiningJob rejected by upstream: stale chain tip (ignoring)"
+                            );
+                            Err(JDCError::log(e))
+                        }
+                        _ => {
+                            warn!(error = ?e, "SetCustomMiningJob.Success validation failed");
+                            Err(JDCError::fallback(e))
+                        }
                     };
                 }
 
@@ -725,7 +736,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         msg: SetCustomMiningJobErrorOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        warn!("Received: {}", msg);
+        debug!("Received: {}", msg);
 
         // Only a custom job JDC proposed on the channel the message names, and the Pool hasn't
         // answered yet, can be rejected. An error naming another channel than its custom job went
@@ -742,16 +753,17 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
 
         let error_code = msg.error_code.as_str();
         if error_code == ERROR_CODE_SET_CUSTOM_MINING_JOB_STALE_CHAIN_TIP {
-            warn!(
-                "Received non-fatal SetCustomMiningJobError from upstream: stale-chain-tip (request_id={})",
-                msg.request_id
+            debug!(
+                request_id = msg.request_id,
+                "SetCustomMiningJob rejected by upstream: stale chain tip (ignoring)"
             );
             self.cached_shares.remove(&rejected.template.template_id);
             return Ok(());
         }
 
         warn!(
-            "⚠️ Upstream rejected the custom job with a SetCustomMiningJobError ❌. Starting fallback mechanism."
+            error_code = %error_code,
+            "SetCustomMiningJob rejected by upstream; starting fallback"
         );
         Err(JDCError::fallback(JDCErrorKind::CustomJobError))
     }
@@ -765,7 +777,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         msg: SetTargetOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        info!("Received: {}", msg);
+        debug!("Received: {}", msg);
         self.upstream_channel
             .with(|upstream_channel| -> Result<(), Self::Error> {
                 if let Some(upstream) = upstream_channel.as_mut() {
@@ -776,7 +788,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                         .map_err(|e| {
                             // an upstream that hands out a target no share can meet is
                             // misbehaving, so fall back
-                            warn!("Upstream SetTarget rejected: {e:?}");
+                            warn!(error = ?e, "Upstream SetTarget rejected");
                             JDCError::fallback(e)
                         })?;
                 }
@@ -793,8 +805,8 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         msg: SetGroupChannelOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        warn!("Received: {}", msg);
-        warn!("⚠️ JDC does not expect group channel updates from the upstream server — ignoring.");
+        debug!("Received: {}", msg);
+        debug!("SetGroupChannel ignored: JDC does not expect group channel updates from upstream");
         Ok(())
     }
 }

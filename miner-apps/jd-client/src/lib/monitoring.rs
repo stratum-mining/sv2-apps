@@ -26,7 +26,7 @@ use std::{
     net::IpAddr,
     time::{Duration, Instant},
 };
-use tracing::{debug, info};
+use tracing::debug;
 
 const MINER_TELEMETRY_DISCOVERY_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -227,7 +227,7 @@ impl ChannelManager {
             .map(ToOwned::to_owned)
             .collect::<Vec<_>>();
         if discovery_cidrs.is_empty() {
-            info!("JDC miner telemetry discovery disabled: no miner_telemetry cidrs configured");
+            debug!("JDC miner telemetry discovery disabled (no CIDRs configured)");
             return;
         }
 
@@ -237,30 +237,30 @@ impl ChannelManager {
         let mut discovered_miners = Vec::new();
         let mut last_discovery = None::<Instant>;
 
-        info!(
-            "Starting JDC miner telemetry loop with interval of {} seconds and discovery interval of {} seconds",
-            refresh_interval.as_secs(),
-            MINER_TELEMETRY_DISCOVERY_INTERVAL.as_secs()
+        debug!(
+            refresh_interval_secs = refresh_interval.as_secs(),
+            discovery_interval_secs = MINER_TELEMETRY_DISCOVERY_INTERVAL.as_secs(),
+            "Starting JDC miner telemetry loop"
         );
 
         loop {
             tokio::select! {
                 _ = cancellation_token.cancelled() => {
-                    info!("JDC miner telemetry loop received shutdown signal");
+                    debug!("JDC miner telemetry loop received shutdown signal");
                     break;
                 }
                 _ = fallback_token.cancelled() => {
-                    info!("JDC miner telemetry loop received fallback signal");
+                    debug!("JDC miner telemetry loop received fallback signal");
                     break;
                 }
                 _ = interval.tick() => {
                     tokio::select! {
                         _ = cancellation_token.cancelled() => {
-                            info!("JDC miner telemetry loop received shutdown signal");
+                            debug!("JDC miner telemetry loop received shutdown signal");
                             break;
                         }
                         _ = fallback_token.cancelled() => {
-                            info!("JDC miner telemetry loop received fallback signal");
+                            debug!("JDC miner telemetry loop received fallback signal");
                             break;
                         }
                         _ = async {
