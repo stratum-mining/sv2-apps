@@ -17,7 +17,7 @@ use stratum_apps::{
         },
         extensions_sv2::{MAX_USER_IDENTITY_LENGTH, UserIdentity},
         sv1_api::{
-            Notify, Submit,
+            Notify, Submit, json_rpc,
             utils::{HexU32Be, VERSION_ROLLING_MASK},
         },
     },
@@ -113,7 +113,7 @@ pub fn validate_sv1_share(
     let target_bytes = target.to_be_bytes();
 
     debug!(
-        "share validation \nshare:\t\t{}\ndownstream target:\t{}\n",
+        "Share validation: hash {} against the SV1 client's target {}",
         bytes_to_hex(&hash_bytes),
         bytes_to_hex(&target_bytes),
     );
@@ -305,6 +305,26 @@ pub struct SubmitShareWithChannelId {
 /// Format: `{original_job_id}#{counter}`
 pub(crate) const KEEPALIVE_JOB_ID_DELIMITER: char = '#';
 
+/// Names a channel in the `TRACE` lines for messages tProxy's components pass to each other.
+///
+/// [`AGGREGATED_CHANNEL_ID`] is not a channel of its own: it stands for every SV1 client on the
+/// aggregated SV2 channel. Any other ID is named as plain "channel", because in aggregated mode it
+/// is one of tProxy's per-client channels, not a channel the SV2 server knows.
+pub(crate) fn channel_label(channel_id: ChannelId) -> String {
+    if channel_id == AGGREGATED_CHANNEL_ID {
+        "the aggregated SV2 channel".to_string()
+    } else {
+        format!("channel {channel_id}")
+    }
+}
+
+/// Renders an SV1 message as the single line of JSON that goes on the wire, for `DEBUG` lines.
+///
+/// Only for messages tProxy sends: a client's `mining.authorize` carries its password.
+pub(crate) fn sv1_message_json(message: &json_rpc::Message) -> String {
+    serde_json::to_string(message).unwrap_or_else(|_| message.to_string())
+}
+
 /// Derives the SV1 worker name from the full `mining.authorize` username.
 pub(crate) fn sv1_worker_name_from_sv1_username(sv1_username: &str) -> &str {
     sv1_username
@@ -349,11 +369,10 @@ pub(crate) fn tlv_user_identity_from_sv1_worker_name(
     tlv_user_identity.truncate(MAX_USER_IDENTITY_LENGTH);
     if tlv_user_identity != sv1_worker_name {
         warn!(
-            "extension 0x0002 negotiated; sv1_worker_name '{}' is not at most {} bytes of \
-             printable ASCII, sending TLV user_identity '{}'",
-            sv1_worker_name.escape_debug(),
-            MAX_USER_IDENTITY_LENGTH,
-            tlv_user_identity
+            worker_name = %sv1_worker_name.escape_debug(),
+            max_len = MAX_USER_IDENTITY_LENGTH,
+            tlv_user_identity = %tlv_user_identity,
+            "SV1 worker name is not printable ASCII within maximum length: adapting for extension 0x0002",
         );
     }
 
