@@ -19,7 +19,7 @@ use stratum_apps::{
     upstream_selector::{Attempt, UpstreamSelector, attempts},
     utils::types::{GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS, InboundFrame, OutboundFrame},
 };
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::{
     TranslatorSv2,
@@ -124,9 +124,9 @@ impl<State> TranslatorRuntime<State> {
     pub(super) async fn shutdown(self) {
         self.translator.cancellation_token.cancel();
 
-        warn!(
-            "Graceful shutdown: waiting {} seconds for tasks to finish",
-            GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS
+        debug!(
+            timeout_secs = GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS,
+            "Graceful shutdown: waiting for tasks to finish"
         );
         match tokio::time::timeout(
             Duration::from_secs(GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS),
@@ -135,21 +135,21 @@ impl<State> TranslatorRuntime<State> {
         .await
         {
             Ok(_) => {
-                info!("All tasks joined cleanly");
+                debug!("All tasks joined cleanly");
             }
             Err(_) => {
                 warn!(
-                    "Tasks did not finish within {} seconds, aborting",
-                    GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS
+                    timeout_secs = GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS,
+                    "Tasks did not finish within timeout; aborting"
                 );
                 self.task_manager.abort_all().await;
-                info!("Joining aborted tasks...");
+                debug!("Joining aborted tasks");
                 self.task_manager.join_all().await;
                 warn!("Forced shutdown complete");
             }
         }
         self.translator.mark_stopped();
-        info!("TranslatorSv2 shutdown complete.");
+        info!("Translator proxy shutdown complete");
     }
 
     fn payout_mode(&self, user_identity: &str) -> Result<Option<PayoutMode>, TproxyErrorKind> {
@@ -163,9 +163,9 @@ impl<State> TranslatorRuntime<State> {
                 ))
             })?;
         if let Some(distribution) = &expected_payout_distribution {
-            info!(
-                "Payout verification enabled for configured user_identity: {}",
-                distribution
+            debug!(
+                distribution = %distribution,
+                "Payout verification enabled for configured user identity"
             );
         }
         Ok(expected_payout_distribution)
@@ -502,7 +502,7 @@ impl TranslatorRuntime<UpstreamReady> {
     /// Activates the background execution loops of the SV1 server, [`ChannelManager`], and
     /// monitoring server, transitioning the runtime to [`Running`].
     pub(super) async fn start_services(self) -> Result<TranslatorRuntime<Running>, BootstrapError> {
-        info!("Launching SV1 server...");
+        debug!("Launching SV1 server");
         if let Err(e) = self
             .state
             .sv1_server
@@ -514,11 +514,11 @@ impl TranslatorRuntime<UpstreamReady> {
             )
             .await
         {
-            error!("SV1 server startup failed: {e:?}");
+            error!(error = ?e, "SV1 server startup failed");
             return Err(BootstrapError::from((e.kind, self)));
         }
 
-        info!("Launching ChannelManager tasks...");
+        debug!("Launching ChannelManager tasks");
         ChannelManager::run_channel_manager_tasks(
             self.state.channel_manager.clone(),
             self.translator.cancellation_token.clone(),
@@ -529,9 +529,9 @@ impl TranslatorRuntime<UpstreamReady> {
 
         #[cfg(feature = "monitoring")]
         if let Some(monitoring_addr) = self.translator.config.monitoring_address() {
-            info!("Initializing monitoring server on http://{monitoring_addr}");
+            debug!(address = %monitoring_addr, "Initializing monitoring server");
             if let Err(e) = self.start_monitoring_tasks(monitoring_addr) {
-                error!("Failed to initialize monitoring tasks: {e}");
+                error!(error = %e, "Failed to initialize monitoring tasks");
                 return Err(BootstrapError::from((e, self)));
             }
         }
@@ -613,10 +613,10 @@ impl TranslatorRuntime<UpstreamReady> {
         let shutdown_signal = async move {
             tokio::select! {
                 _ = cancellation_token_clone.cancelled() => {
-                    info!("Monitoring server: received shutdown signal.");
+                    debug!("Monitoring server received shutdown signal");
                 }
                 _ = fallback_coordinator_token.cancelled() => {
-                    info!("Monitoring server: fallback triggered.");
+                    debug!("Monitoring server fallback triggered");
                 }
             }
         };
@@ -625,11 +625,11 @@ impl TranslatorRuntime<UpstreamReady> {
             let cancellation_token = self.translator.cancellation_token.clone();
             async move {
                 if let Err(e) = monitoring_server.run(shutdown_signal).await {
-                    error!("Monitoring server error: {:?}", e);
+                    error!(error = ?e, "Monitoring server encountered an error");
                     cancellation_token.cancel();
                 }
 
-                info!("Monitoring server task exited");
+                debug!("Monitoring server task exited");
             }
         }));
 
@@ -642,7 +642,7 @@ impl TranslatorRuntime<UpstreamReady> {
                     .run_miner_telemetry_loop(refresh_interval, cancellation_token, fallback_token)
                     .await;
 
-                info!("SV1 miner telemetry task exited");
+                debug!("SV1 miner telemetry task exited");
             }
         }));
 
