@@ -6,7 +6,7 @@ use stratum_apps::{
     },
     utils::types::DownstreamId,
 };
-use tracing::{debug, error, info};
+use tracing::{debug, info, warn};
 
 use crate::{
     error::{self, TproxyError, TproxyResult},
@@ -31,11 +31,7 @@ impl IsServerAsync for Sv1Server {
     ) -> Result<(), Self::Error> {
         let downstream_id = client_id.expect("Downstream id should exist");
 
-        info!("Received mining.configure from SV1 downstream");
-        debug!(
-            "Downstream {downstream_id}: mining.configure = {:?}",
-            request
-        );
+        debug!("Received from SV1 client {downstream_id}: {request:?}");
 
         let result = self.with_registered_downstream(downstream_id, |downstream| {
             downstream
@@ -51,7 +47,7 @@ impl IsServerAsync for Sv1Server {
                     }
 
                     debug!(
-                        "Negotiated version_rolling_mask: {:?}",
+                        "SV1 client {downstream_id} rolls version bits under mask {:?}",
                         data.version_rolling_mask
                     );
 
@@ -80,8 +76,7 @@ impl IsServerAsync for Sv1Server {
     ) -> Result<(), Self::Error> {
         let downstream_id = client_id.expect("Downstream id should exist");
 
-        info!("Received mining.subscribe from Sv1 downstream");
-        debug!("Down: Handling mining.subscribe: {:?}", request);
+        debug!("Received from SV1 client {downstream_id}: {request:?}");
 
         let set_difficulty_sub = (
             "mining.set_difficulty".to_string(),
@@ -117,8 +112,10 @@ impl IsServerAsync for Sv1Server {
         request: Authorize,
     ) -> Result<(), Self::Error> {
         let downstream_id = client_id.expect("Downstream id should exist");
-        info!("Received mining.authorize from Sv1 downstream {downstream_id}");
-        debug!("Down: Handling mining.authorize: {:?}", request);
+        debug!(
+            "Received from SV1 client {downstream_id}: mining.authorize for {}",
+            request.worker_name
+        );
 
         let name = &request.worker_name;
         self.with_registered_downstream(downstream_id, |downstream| {
@@ -127,10 +124,6 @@ impl IsServerAsync for Sv1Server {
                 .with(|data| {
                     data.sv1_username = name.to_string();
                     data.sv1_worker_name = sv1_worker_name_from_sv1_username(name).to_string();
-                    debug!(
-                        "Down: Set sv1_username '{}' and sv1_worker_name '{}' for downstream {}",
-                        data.sv1_username, data.sv1_worker_name, downstream_id
-                    );
                 })
                 .map_err(TproxyError::shutdown)
         })?;
@@ -148,6 +141,7 @@ impl IsServerAsync for Sv1Server {
         request: Submit,
     ) -> Result<(), Self::Error> {
         let downstream_id = client_id.expect("Downstream id should exist");
+        debug!("Received from SV1 client {downstream_id}: {request:?}");
         let outcome = match self.check_submit_session(downstream_id, &request)? {
             Some(error) => Err(error),
             None => self.validate_submit(downstream_id, request)?,
@@ -175,6 +169,7 @@ impl IsServerAsync for Sv1Server {
         id: Id,
     ) -> Result<(), Self::Error> {
         let downstream_id = client_id.expect("Downstream id should exist");
+        debug!("Received from SV1 client {downstream_id}: mining.extranonce.subscribe");
         self.with_registered_downstream(downstream_id, |downstream| {
             downstream
                 .downstream_data
@@ -195,8 +190,8 @@ impl IsServerAsync for Sv1Server {
         request: SuggestDifficulty,
     ) -> Result<(), Self::Error> {
         let downstream_id = client_id.expect("Downstream id should exist");
+        debug!("Received from SV1 client {downstream_id}: {request:?}");
         if let Some(difficulty) = request.difficulty {
-            info!("Sv1 downstream {downstream_id} suggested difficulty {difficulty}");
             self.with_registered_downstream(downstream_id, |downstream| {
                 downstream
                     .downstream_data
@@ -285,6 +280,21 @@ impl Sv1Server {
             .flatten();
 
         let Some(job) = job else {
+            if let Some(name) = self
+                .downstreams
+                .with(&downstream_id, |downstream| {
+                    downstream
+                        .downstream_data
+                        .with(|data| data.client_name())
+                        .ok()
+                })
+                .flatten()
+            {
+                info!(
+                    "Rejected a stale share from SV1 client {name}: job {} is no longer valid",
+                    request.job_id
+                );
+            }
             return Ok(Err(SubmitError::JobNotFound));
         };
 
@@ -295,23 +305,19 @@ impl Sv1Server {
                     let channel_id = match data.channel_id {
                         Some(id) => id,
                         None => {
-                            error!(
-                                "Cannot submit share: channel_id is None \
-                         (waiting for OpenExtendedMiningChannelSuccess)"
+                            warn!(
+                                downstream_id,
+                                "Cannot submit share: SV2 channel is not open yet (waiting for OpenExtendedMiningChannelSuccess)"
                             );
                             return Ok(Err(SubmitError::Other));
                         }
                     };
 
-                    info!(
-                        "Received mining.submit from SV1 downstream for channel id: {}",
-                        channel_id
-                    );
-
                     let Some(job_context) = data.job_validation_context(&request.job_id) else {
-                        debug!(
-                            job_id = request.job_id.as_str(),
-                            channel_id, "Submitted SV1 job is no longer valid for this downstream"
+                        info!(
+                            "Rejected a stale share from SV1 client {}: job {} is no longer valid",
+                            data.client_name(),
+                            request.job_id
                         );
                         return Ok(Err(SubmitError::JobNotFound));
                     };
@@ -324,6 +330,11 @@ impl Sv1Server {
                     ) {
                         Ok(Sv1ShareValidationOutcome::MeetsTarget(hash)) => hash,
                         Ok(Sv1ShareValidationOutcome::DoesNotMeetTarget) => {
+                            warn!(
+                                downstream_id,
+                                client = %data.client_name(),
+                                "Rejected a share from SV1 client: below its difficulty"
+                            );
                             return Ok(Err(SubmitError::LowDifficultyShare));
                         }
                         Err(error) => {
@@ -333,6 +344,11 @@ impl Sv1Server {
                     };
 
                     if !data.accepted_share_hashes.insert_if_new(share_hash) {
+                        warn!(
+                            downstream_id,
+                            client = %data.client_name(),
+                            "Rejected a duplicate share from SV1 client"
+                        );
                         return Ok(Err(SubmitError::DuplicateShare));
                     }
 
