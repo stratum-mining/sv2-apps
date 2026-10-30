@@ -168,7 +168,7 @@ impl JobDeclarator {
                 LoopControl::Continue
             }
             error::Action::Disconnect(downstream_id) => {
-                warn!(
+                debug!(
                     downstream_id,
                     error_kind = ?e.kind,
                     "{context} requested downstream disconnect"
@@ -207,7 +207,7 @@ impl JobDeclarator {
         let server = TcpListener::bind(listening_address)
             .await
             .map_err(|e| {
-                error!(error = ?e, "Failed to bind downstream server at {listening_address}");
+                error!(%listening_address, error = %e, "Failed to bind downstream server");
                 e
             })
             .map_err(JDSError::shutdown)?;
@@ -218,13 +218,13 @@ impl JobDeclarator {
             loop {
                 tokio::select! {
                     _ = cancellation_token_clone.cancelled() => {
-                        info!("Job Declarator: cancellation token triggered");
+                        debug!("Job Declarator accept loop: cancellation token triggered");
                         break;
                     }
                     res = server.accept() => {
                         match res {
                             Ok((stream, socket_address)) => {
-                                info!(%socket_address, "New downstream connection");
+                                debug!(%socket_address, "New downstream connection");
 
                                 let this = self.clone();
                                 let cancellation_token_inner = cancellation_token_clone.clone();
@@ -239,13 +239,13 @@ impl JobDeclarator {
                                             match result {
                                                 Ok(r) => r,
                                                 Err(e) => {
-                                                    error!(error = ?e, "Noise handshake failed");
+                                                    warn!(%socket_address, error = ?e, "Noise handshake failed (dropping connection)");
                                                     return;
                                                 }
                                             }
                                         }
                                         _ = cancellation_token_inner.cancelled() => {
-                                            info!("Shutdown received during handshake, dropping connection");
+                                            debug!(%socket_address, "Shutdown received during handshake, dropping connection");
                                             return;
                                         }
                                     };
@@ -295,7 +295,7 @@ impl JobDeclarator {
                     }
                 }
             }
-            info!("Downstream server: Unified loop break");
+            debug!("Downstream server accept loop exited");
         });
 
         Ok(())
@@ -318,7 +318,7 @@ impl JobDeclarator {
                 // cannot stop it, and shutdown is looked at again once it returns.
                 tokio::select! {
                     _ = cancellation_token.cancelled() => {
-                        info!("Job Declarator: cancellation token triggered");
+                        debug!("Job Declarator: cancellation token triggered");
                         break;
                     }
                     received = self.job_declarator_io.job_declarator_receiver.recv() => {
@@ -345,7 +345,7 @@ impl JobDeclarator {
     /// JDS tasks can drain quickly. We intentionally avoid `token_manager.clear()` here
     /// because it can contend with concurrent downstream cleanup during shutdown.
     pub fn shutdown(&self) {
-        info!("JobDeclarator: shutting down");
+        debug!("JobDeclarator: shutting down");
 
         self.job_declarator_io.job_declarator_sender.close();
         self.job_declarator_io.job_declarator_receiver.close();
@@ -360,7 +360,7 @@ impl JobDeclarator {
 
     /// Removes a downstream from all internal maps and cleans up its tokens.
     fn cleanup_downstream(&self, downstream_id: DownstreamId) {
-        info!(downstream_id, "Cleaning up disconnected downstream");
+        debug!(downstream_id, "Cleaning up disconnected downstream");
 
         let removed_downstream =
             if let Some((_, mut downstream)) = self.downstream_clients.remove(&downstream_id) {
@@ -394,7 +394,7 @@ impl JobDeclarator {
         let (downstream_id, jd_message, tlv_fields, received_at) = match received {
             Ok(msg) => msg,
             Err(e) => {
-                error!("Error receiving message: {:?}", e);
+                debug!(error = ?e, "Failed to receive message from JDP channel (channel closed)");
                 return Err(error::JDSError::shutdown(e));
             }
         };

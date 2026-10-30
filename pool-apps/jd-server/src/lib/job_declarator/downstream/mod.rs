@@ -37,7 +37,7 @@ use stratum_apps::{
         types::{DownstreamId, InboundFrame, JdToken, OutboundFrame, RequestId},
     },
 };
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, warn};
 
 mod common_message_handler;
 
@@ -308,7 +308,7 @@ impl Downstream {
                 LoopControl::Continue
             }
             error::Action::Disconnect(_) => {
-                warn!(
+                debug!(
                     downstream_id = self.downstream_id,
                     error_kind = ?e.kind,
                     "{context} requested disconnect"
@@ -390,7 +390,11 @@ impl Downstream {
     ) {
         // Setup initial connection
         if let Err(e) = self.setup_connection_with_downstream().await {
-            error!(?e, "Failed to set up downstream connection");
+            debug!(
+                downstream_id = self.downstream_id,
+                error = ?e,
+                "Failed to set up downstream connection (disconnecting downstream; server unaffected)"
+            );
 
             // sleep to make sure SetupConnectionError is sent
             // before we break the TCP connection
@@ -398,7 +402,7 @@ impl Downstream {
 
             self.downstream_cancellation_token.cancel();
 
-            warn!(
+            debug!(
                 downstream_id = self.downstream_id,
                 "Downstream exiting before main loop; invoking cleanup callback"
             );
@@ -422,7 +426,7 @@ impl Downstream {
                 // returns.
                 tokio::select! {
                     _ = cancellation_token.cancelled() => {
-                        info!("Downstream {downstream_id}: cancellation token triggered");
+                        debug!(downstream_id, "Cancellation token triggered");
                         break;
                     }
 
@@ -455,7 +459,7 @@ impl Downstream {
             // cleanup entry on JobDeclarator
             cleanup(downstream_id);
 
-            info!("Downstream {downstream_id}: disconnected.");
+            debug!(downstream_id, "Downstream disconnected");
         });
     }
 
@@ -531,7 +535,11 @@ impl Downstream {
         let (msg, _tlv_fields) = match received {
             Ok(msg) => msg,
             Err(e) => {
-                error!("Error receiving message: {:?}", e);
+                debug!(
+                    downstream_id = self.downstream_id,
+                    error = ?e,
+                    "Failed to receive message from job declarator (channel closed)"
+                );
                 return Err(error::JDSError::<error::Downstream>::disconnect(
                     e,
                     self.downstream_id,
@@ -579,7 +587,10 @@ impl Downstream {
                 let jd_message = match any_message.into_owned() {
                     AnyMessageOwned::JobDeclaration(msg) => msg,
                     _ => {
-                        error!("Expected JobDeclaration message but got different type");
+                        debug!(
+                            downstream_id = self.downstream_id,
+                            "Expected JobDeclaration message but got different type (disconnecting downstream)"
+                        );
                         return Err(error::JDSError::disconnect(
                             error::JDSErrorKind::UnexpectedMessage(
                                 header.ext_type_without_channel_msg(),
@@ -601,17 +612,19 @@ impl Downstream {
                 // self.handle_extensions_message_frame_from_client
             }
             MessageType::Common | MessageType::Mining | MessageType::TemplateDistribution => {
-                warn!(
-                    ext_type = ?header.ext_type(),
-                    msg_type = ?header.msg_type(),
-                    "Received unexpected message from downstream."
+                debug!(
+                    downstream_id = self.downstream_id,
+                    ext_type = header.ext_type(),
+                    msg_type = header.msg_type(),
+                    "Received unexpected message from downstream (ignoring)"
                 );
             }
             MessageType::Unknown => {
-                warn!(
-                    ext_type = ?header.ext_type(),
-                    msg_type = ?header.msg_type(),
-                    "Received unknown message from downstream."
+                debug!(
+                    downstream_id = self.downstream_id,
+                    ext_type = header.ext_type(),
+                    msg_type = header.msg_type(),
+                    "Received unknown message from downstream (ignoring)"
                 );
             }
         }
