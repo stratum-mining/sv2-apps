@@ -55,6 +55,7 @@ use stratum_apps::{
     tp_type::BitcoinNetwork,
     utils::types::{DownstreamId, JdToken},
 };
+use tracing::{debug, error, warn};
 
 /// Snapshot of a previously declared mining job, stored once its `DeclareMiningJob` is
 /// successfully validated.
@@ -155,10 +156,10 @@ impl SolvableJob {
         ) {
             Ok(coinbase_tx) => coinbase_tx,
             Err(error) => {
-                tracing::error!(
+                tracing::warn!(
                     downstream_id,
-                    ?error,
-                    "Failed to reconstruct solved coinbase transaction"
+                    error = ?error,
+                    "Failed to reconstruct solved coinbase transaction; skipping PushSolution"
                 );
                 return None;
             }
@@ -420,11 +421,9 @@ impl BitcoinCoreIPCEngine {
                             Ok(client) => client,
                             Err(e) => {
                                 if e.is_cancelled() {
-                                    tracing::debug!(
-                                        "BitcoinCoreSv2JDP bootstrap gave way to cancellation"
-                                    );
+                                    debug!("Bitcoin Core IPC bootstrap gave way to cancellation");
                                 } else {
-                                    tracing::error!("Failed to create BitcoinCoreSv2JDP: {:?}", e);
+                                    error!(error = ?e, "Failed to create Bitcoin Core IPC client");
                                 }
                                 // ready_tx dropped here, signaling failure to ready_rx
                                 return;
@@ -446,10 +445,13 @@ impl BitcoinCoreIPCEngine {
             tokio::select! {
                 res = &mut ready_rx => {
                     match res {
-                        Ok(()) => break,
+                        Ok(()) => {
+                            tracing::info!("Bitcoin Core IPC validation backend ready");
+                            break;
+                        }
                         Err(_) => {
                             if let Err(e) = jdp_thread_handle.join() {
-                                tracing::warn!("BitcoinCoreSv2JDP thread join failed: {e:?}");
+                                warn!(error = ?e, "Bitcoin Core IPC thread join failed; aborting startup");
                             }
 
                             return Err(JDSErrorKind::BitcoinCoreIPC(
@@ -459,17 +461,16 @@ impl BitcoinCoreIPCEngine {
                     }
                 }
                 _ = cancellation_token.cancelled() => {
-                    tracing::info!("BitcoinCoreIPCEngine stopped before JDP bootstrap completed");
+                    tracing::info!("Bitcoin Core IPC stopped before bootstrap completed");
                     if let Err(e) = jdp_thread_handle.join() {
-                        tracing::warn!("BitcoinCoreSv2JDP thread join failed during startup cancellation: {e:?}");
+                        warn!(error = ?e, "Bitcoin Core IPC thread join failed during startup cancellation; aborting");
                     }
                     return Err(JDSErrorKind::BitcoinCoreIPC(
                         "JDP bootstrap did not complete".to_string(),
                     ));
                 }
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {
-                    tracing::warn!("Waiting for initial template and prevhash from Template Provider...");
-                    tracing::warn!("Is the Bitcoin node undergoing IBD?");
+                    debug!("Waiting for initial chain tip from Bitcoin Core over IPC (check if Bitcoin node is undergoing IBD)");
                 }
             }
         }
@@ -514,14 +515,15 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
             .with(|handle| {
                 if let Some(handle) = handle.take() {
                     if let Err(e) = handle.join() {
-                        tracing::warn!(
-                            "BitcoinCoreSv2JDP thread join failed during shutdown: {e:?}"
+                        warn!(
+                            error = ?e,
+                            "Bitcoin Core IPC thread join failed during shutdown; continuing teardown"
                         );
                     }
                 }
             })
             .unwrap_or_else(|_| {
-                tracing::warn!("BitcoinCoreSv2JDP thread handle lock poisoned during shutdown");
+                warn!("Bitcoin Core IPC thread handle lock poisoned during shutdown; skipping thread join");
             });
     }
 
@@ -616,23 +618,28 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
             .collect();
 
         // Parse missing transactions from ProvideMissingTransactionsSuccess
-        let missing_txs: Vec<Transaction> =
-            if let Some(ref pmts) = provide_missing_transactions_success {
-                pmts.transaction_list
+        let missing_txs: Vec<Transaction> = if let Some(ref pmts) =
+            provide_missing_transactions_success
+        {
+            pmts.transaction_list
                     .iter_bytes()
                     .filter_map(|tx_bytes| {
                         match bitcoin::consensus::Decodable::consensus_decode(&mut &tx_bytes[..]) {
                             Ok(tx) => Some(tx),
                             Err(e) => {
-                                tracing::error!("Failed to decode transaction: {}", e);
+                                debug!(
+                                    downstream_id,
+                                    error = %e,
+                                    "Failed to decode missing transaction provided by downstream (ignoring transaction)"
+                                );
                                 None
                             }
                         }
                     })
                     .collect()
-            } else {
-                Vec::new()
-            };
+        } else {
+            Vec::new()
+        };
 
         // Ensure downstream state exists before awaiting IPC response.
         // Later writes must use `with_mut` only, so a disconnect cleanup that removes this
@@ -653,7 +660,11 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
         };
 
         if let Err(e) = self.request_sender.send(request).await {
-            tracing::error!("Failed to send DeclareMiningJob request: {}", e);
+            warn!(
+                downstream_id,
+                error = %e,
+                "Failed to send DeclareMiningJob request over IPC; rejecting declaration with internal error"
+            );
             // string here is error_code for the DeclareMiningJobError message
             return DeclareMiningJobResult::Error(ERROR_CODE_DECLARE_MINING_JOB_INTERNAL_ERROR);
         }
@@ -668,7 +679,11 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
         {
             Some(Ok(resp)) => resp,
             Some(Err(e)) => {
-                tracing::error!("Failed to receive DeclareMiningJob response: {}", e);
+                warn!(
+                    downstream_id,
+                    error = %e,
+                    "Failed to receive DeclareMiningJob response over IPC; rejecting declaration with internal error"
+                );
                 // string here is error_code for the DeclareMiningJobError message
                 return DeclareMiningJobResult::Error(ERROR_CODE_DECLARE_MINING_JOB_INTERNAL_ERROR);
             }
@@ -690,7 +705,7 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
             } => validation_context.prev_hash,
         };
         if self.latest_prev_hash.set(Some(prev_hash)).is_err() {
-            tracing::warn!("latest chain tip lock poisoned");
+            tracing::warn!("Latest chain tip lock poisoned; skipping chain tip update");
         }
 
         // Convert JdResponse to DeclareMiningJobResult
@@ -718,7 +733,10 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
                         .insert(allocated_token, declared_custom_job);
                 });
                 if updated.is_none() {
-                    tracing::error!(downstream_id, "downstream state missing after IPC response");
+                    debug!(
+                        downstream_id,
+                        "JDC disconnected before IPC response arrived"
+                    );
                     return DeclareMiningJobResult::Error(
                         ERROR_CODE_DECLARE_MINING_JOB_INTERNAL_ERROR,
                     );
@@ -749,10 +767,9 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
             .downstream_states
             .with(&downstream_id, |state| {
                 let Some(solvable) = state.most_recent_success.as_ref() else {
-                    tracing::info!(
+                    tracing::debug!(
                         downstream_id,
-                        "Not propagating PushSolution: this downstream has no validated job to \
-                         rebuild it from"
+                        "Not propagating PushSolution: JDC has no validated job to rebuild it from"
                     );
                     return None;
                 };
@@ -761,9 +778,9 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
                     || job.get_nbits() != push_solution.nbits
                     || job.get_version() & !VERSION_ROLLING_MASK != solved_fixed_version_bits
                 {
-                    tracing::info!(
+                    tracing::debug!(
                         downstream_id,
-                        got_prev_hash = ?prev_hash,
+                        got_prev_hash = %prev_hash,
                         got_nbits = push_solution.nbits,
                         got_fixed_version_bits = solved_fixed_version_bits,
                         "Not propagating PushSolution: it does not match the most recent \
@@ -773,7 +790,7 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
                 }
                 let block = solvable.solved_block(downstream_id, &push_solution);
                 if block.is_none() {
-                    tracing::info!(
+                    tracing::debug!(
                         downstream_id,
                         "Not propagating PushSolution: the most recent successfully declared job \
                          does not rebuild into a block meeting the target, so it was presumably \
@@ -783,9 +800,9 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
                 block
             })
             .unwrap_or_else(|| {
-                tracing::info!(
+                tracing::debug!(
                     downstream_id,
-                    "Not propagating PushSolution: downstream state is gone"
+                    "Not propagating PushSolution: JDC state is gone"
                 );
                 None
             });
@@ -794,12 +811,22 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
             return;
         };
 
+        let block_hash = block.block_hash();
         let request = JdRequest::PushSolution { block };
 
         if let Err(e) = self.request_sender.send(request).await {
-            tracing::error!(downstream_id, "Failed to send PushSolution request: {}", e);
+            error!(
+                downstream_id,
+                %block_hash,
+                error = %e,
+                "Failed to send PushSolution request over IPC"
+            );
         } else {
-            tracing::debug!(downstream_id, "PushSolution request sent successfully");
+            tracing::info!(
+                downstream_id,
+                %block_hash,
+                "Propagated block solution to Bitcoin Core over IPC"
+            );
         }
     }
 
@@ -830,7 +857,7 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
         {
             Some(declared_custom_job) => declared_custom_job,
             None => {
-                tracing::debug!(
+                debug!(
                     downstream_id,
                     allocated_token,
                     "Provided token is not associated with any DeclareMiningJob request"
@@ -857,10 +884,10 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
         // Validate prev_hash
         {
             if custom_job_prev_hash != declared_prev_hash {
-                tracing::debug!(
-                    "prev_hash mismatch: custom={:?}, declared={:?}",
-                    custom_job_prev_hash,
-                    declared_prev_hash
+                debug!(
+                    custom = %custom_job_prev_hash,
+                    declared = %declared_prev_hash,
+                    "Previous block hash mismatch"
                 );
                 return SetCustomMiningJobResult::Error(
                     ERROR_CODE_SET_CUSTOM_MINING_JOB_STALE_CHAIN_TIP,
@@ -871,10 +898,9 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
         // Validate nbits
         {
             if custom_job_nbits != declared_nbits {
-                tracing::debug!(
+                debug!(
                     "nbits mismatch: custom={}, declared={}",
-                    custom_job_nbits,
-                    declared_nbits
+                    custom_job_nbits, declared_nbits
                 );
                 return SetCustomMiningJobResult::Error(
                     ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_NBITS,
@@ -885,10 +911,9 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
         // Validate version
         {
             if custom_job_version != declared_version {
-                tracing::debug!(
+                debug!(
                     "version mismatch: custom={}, declared={}",
-                    custom_job_version,
-                    declared_version
+                    custom_job_version, declared_version
                 );
                 return SetCustomMiningJobResult::Error(
                     ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_VERSION,
@@ -952,7 +977,7 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
 
             if coinbase_tx.input[0].sequence.0 != set_custom_mining_job.coinbase_tx_input_n_sequence
             {
-                tracing::debug!(
+                debug!(
                     "coinbase input sequence mismatch: custom={}, declared={}",
                     set_custom_mining_job.coinbase_tx_input_n_sequence,
                     coinbase_tx.input[0].sequence.0
@@ -964,7 +989,7 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
 
             let declared_outputs_bytes = bitcoin::consensus::serialize(&coinbase_tx.output);
             if declared_outputs_bytes != set_custom_mining_job.coinbase_tx_outputs.as_bytes() {
-                tracing::debug!("coinbase outputs mismatch");
+                debug!("coinbase outputs mismatch");
                 return SetCustomMiningJobResult::Error(
                     ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_COINBASE_TX_OUTPUTS,
                 );
@@ -973,7 +998,7 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
             if coinbase_tx.lock_time.to_consensus_u32()
                 != set_custom_mining_job.coinbase_tx_locktime
             {
-                tracing::debug!(
+                debug!(
                     "coinbase locktime mismatch: custom={}, declared={}",
                     set_custom_mining_job.coinbase_tx_locktime,
                     coinbase_tx.lock_time.to_consensus_u32()
@@ -995,10 +1020,9 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
                 .collect();
 
             if *declared_merkle_path != custom_merkle_path {
-                tracing::debug!(
+                debug!(
                     "merkle path mismatch: custom={:?}, declared={:?}",
-                    custom_merkle_path,
-                    declared_merkle_path
+                    custom_merkle_path, declared_merkle_path
                 );
                 return SetCustomMiningJobResult::Error(
                     ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_MERKLE_PATH,

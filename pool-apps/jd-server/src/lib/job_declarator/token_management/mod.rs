@@ -55,7 +55,7 @@ use stratum_apps::{
     task_manager::TaskManager,
     utils::types::{DownstreamId, JdToken, RequestId},
 };
-use tracing::{debug, info};
+use tracing::{debug, trace};
 
 /// Data associated with an allocated token.
 #[derive(Clone)]
@@ -158,7 +158,7 @@ impl TokenManager {
             && let Some((_, token)) = first_to_go
             && let Some((_, replaced)) = tokens.remove(&token)
         {
-            info!(
+            debug!(
                 event = "token_replaced",
                 kind, token, downstream_id, "TokenManager: replaced a downstream's token"
             );
@@ -249,14 +249,14 @@ impl TokenManager {
             },
         );
 
-        debug!(
+        trace!(
             event = "token_activation",
             allocated_token,
             activated_token,
             downstream_id,
             allocated_tokens_len = self.allocated_tokens.len(),
             active_tokens_len = self.active_tokens.len(),
-            "TokenManager: activated token"
+            "Activated JDP token"
         );
 
         Some(Activated {
@@ -289,14 +289,14 @@ impl TokenManager {
                 false
             })
             .map(|(_, data)| data);
-        debug!(
+        trace!(
             active_token,
             mapped_allocated_token = spent.as_ref().map(|data| data.allocated_token),
             mapped_downstream_id = spent.as_ref().map(|data| data.owner),
             spent = spent.is_some(),
             refused = spent.is_none().then_some(refused),
             active_tokens_len = self.active_tokens.len(),
-            "TokenManager::spend"
+            "Spent JDP token"
         );
         spent
     }
@@ -325,7 +325,7 @@ impl TokenManager {
             allocated_tokens_after,
             active_tokens_before,
             active_tokens_after,
-            "TokenManager: removed downstream tokens"
+            "Removed JDC tokens"
         );
     }
 

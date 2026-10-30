@@ -16,6 +16,7 @@ use crate::{
 use async_channel::{Receiver, RecvError, Sender, unbounded};
 use std::{
     collections::HashSet,
+    net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -279,6 +280,8 @@ pub struct Downstream {
     pub pending_checked_at: SharedLock<Option<BlockHash>>,
     pub downstream_io: DownstreamIo,
     pub downstream_id: DownstreamId,
+    /// Address the Job Declarator Client connected from, used to name it in logs.
+    pub peer_addr: SocketAddr,
     /// Extensions that JDS supports
     #[allow(unused)]
     pub supported_extensions: Vec<u16>,
@@ -303,12 +306,12 @@ impl Downstream {
                 warn!(
                     downstream_id = self.downstream_id,
                     error_kind = ?e.kind,
-                    "{context} returned a log-only error"
+                    "{context} returned a log-only error; ignoring"
                 );
                 LoopControl::Continue
             }
             error::Action::Disconnect(_) => {
-                warn!(
+                debug!(
                     downstream_id = self.downstream_id,
                     error_kind = ?e.kind,
                     "{context} requested disconnect"
@@ -316,7 +319,7 @@ impl Downstream {
                 LoopControl::Break
             }
             error::Action::Shutdown => {
-                warn!(
+                error!(
                     downstream_id = self.downstream_id,
                     error_kind = ?e.kind,
                     "{context} requested shutdown"
@@ -330,6 +333,7 @@ impl Downstream {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         downstream_id: DownstreamId,
+        peer_addr: SocketAddr,
         noise_stream: NoiseTcpStream,
         to_job_declarator_sender: Sender<DownstreamJobDeclarationMessage>,
         from_job_declarator_receiver: Receiver<JobDeclarationMessage>,
@@ -370,6 +374,7 @@ impl Downstream {
             pending_checked_at,
             downstream_io,
             downstream_id,
+            peer_addr,
             supported_extensions,
             required_extensions,
             downstream_cancellation_token,
@@ -391,6 +396,7 @@ impl Downstream {
                 from_downstream_receiver: unbounded().1,
             },
             downstream_id,
+            peer_addr: "127.0.0.1:0".parse().unwrap(),
             supported_extensions: Vec::new(),
             required_extensions: Vec::new(),
             downstream_cancellation_token: CancellationToken::new(),
@@ -406,12 +412,17 @@ impl Downstream {
     /// via `disconnect_sender`.
     pub async fn start(
         mut self,
+        global_cancellation_token: CancellationToken,
         task_manager: Arc<TaskManager>,
         cleanup: impl FnOnce(DownstreamId) + Send + 'static,
     ) {
         // Setup initial connection
         if let Err(e) = self.setup_connection_with_downstream().await {
-            error!(?e, "Failed to set up downstream connection");
+            debug!(
+                downstream_id = self.downstream_id,
+                error = ?e,
+                "Failed to set up JDC connection; disconnecting"
+            );
 
             // sleep to make sure SetupConnectionError is sent
             // before we break the TCP connection
@@ -419,9 +430,9 @@ impl Downstream {
 
             self.downstream_cancellation_token.cancel();
 
-            warn!(
+            debug!(
                 downstream_id = self.downstream_id,
-                "Downstream exiting before main loop; invoking cleanup callback"
+                "JDC exiting before main loop; invoking cleanup callback"
             );
 
             // cleanup entry on JobDeclarator
@@ -429,6 +440,10 @@ impl Downstream {
 
             return;
         }
+        info!(
+            downstream_id = self.downstream_id,
+            "SV2 handshake completed with Job Declarator Client {}", self.peer_addr
+        );
 
         self.spawn_pending_jobs_janitor(task_manager.clone());
 
@@ -443,30 +458,36 @@ impl Downstream {
                 // returns.
                 tokio::select! {
                     _ = cancellation_token.cancelled() => {
-                        info!("Downstream {downstream_id}: cancellation token triggered");
+                        debug!(downstream_id, "Cancellation token triggered");
                         break;
                     }
 
                     received = self.downstream_io.from_downstream_receiver.recv() => {
-                        if let Err(e) = self_clone_1.handle_message_from_downstream(received).await {
-                            error!(?e, "Error handling downstream message for {downstream_id}");
-                            if let LoopControl::Break = self.handle_error_action(
-                                "Downstream::handle_message_from_downstream",
-                                &e,
-                            ) {
-                                break;
-                            }
+                        let control = self_clone_1
+                            .handle_message_from_downstream(received)
+                            .await
+                            .unwrap_or_else(|e| {
+                                self.handle_error_action(
+                                    "Downstream::handle_message_from_downstream",
+                                    &e,
+                                )
+                            });
+                        if let LoopControl::Break = control {
+                            break;
                         }
                     }
                     received = self.downstream_io.from_job_declarator_receiver.recv() => {
-                        if let Err(e) = self_clone_2.handle_message_from_job_declarator(received).await {
-                            error!(?e, "Error handling job declarator message for {downstream_id}");
-                            if let LoopControl::Break = self.handle_error_action(
-                                "Downstream::handle_message_from_job_declarator",
-                                &e,
-                            ) {
-                                break;
-                            }
+                        let control = self_clone_2
+                            .handle_message_from_job_declarator(received)
+                            .await
+                            .unwrap_or_else(|e| {
+                                self.handle_error_action(
+                                    "Downstream::handle_message_from_job_declarator",
+                                    &e,
+                                )
+                            });
+                        if let LoopControl::Break = control {
+                            break;
                         }
                     }
                 }
@@ -476,7 +497,12 @@ impl Downstream {
             // cleanup entry on JobDeclarator
             cleanup(downstream_id);
 
-            info!("Downstream {downstream_id}: disconnected.");
+            if !global_cancellation_token.is_cancelled() {
+                info!(
+                    downstream_id,
+                    "Job Declarator Client {} disconnected", self.peer_addr
+                );
+            }
         });
     }
 
@@ -547,45 +573,50 @@ impl Downstream {
     async fn handle_message_from_job_declarator(
         &self,
         received: Result<JobDeclarationMessage, RecvError>,
-    ) -> JDSResult<(), error::Downstream> {
+    ) -> JDSResult<LoopControl, error::Downstream> {
         // todo: handle tlv fields?
-        let (msg, _tlv_fields) = match received {
-            Ok(msg) => msg,
-            Err(e) => {
-                error!("Error receiving message: {:?}", e);
-                return Err(error::JDSError::<error::Downstream>::disconnect(
-                    e,
-                    self.downstream_id,
-                ));
-            }
+        let Ok((msg, _tlv_fields)) = received else {
+            debug!(
+                downstream_id = self.downstream_id,
+                "JDS closed event channel for JDC"
+            );
+            return Ok(LoopControl::Break);
         };
 
         let message = AnyMessageOwned::JobDeclaration(msg);
         let std_frame = OutboundFrame::from_message(message)
             .map_err(|e| error::JDSError::disconnect(e, self.downstream_id))?;
 
-        self.downstream_io
+        if self
+            .downstream_io
             .to_downstream_sender
             .send(std_frame)
             .await
-            .map_err(|e| error::JDSError::disconnect(e, self.downstream_id))?;
+            .is_err()
+        {
+            debug!(
+                downstream_id = self.downstream_id,
+                "JDC connection closed while forwarding message"
+            );
+            return Ok(LoopControl::Break);
+        }
 
-        Ok(())
+        Ok(LoopControl::Continue)
     }
 
-    // Handles what this downstream client's channel delivered. A closed channel disconnects the
-    // client.
+    // Handles what this JDC's channel delivered. A closed channel breaks the loop cleanly.
     async fn handle_message_from_downstream(
         &mut self,
         received: Result<InboundFrame, RecvError>,
-    ) -> JDSResult<(), error::Downstream> {
-        let mut sv2_frame =
-            received.map_err(|e| error::JDSError::disconnect(e, self.downstream_id))?;
+    ) -> JDSResult<LoopControl, error::Downstream> {
+        let Ok(mut sv2_frame) = received else {
+            debug!(downstream_id = self.downstream_id, "JDC connection closed");
+            return Ok(LoopControl::Break);
+        };
         let header = sv2_frame.header();
 
         match protocol_message_type(header.ext_type(), header.msg_type()) {
             MessageType::JobDeclaration => {
-                debug!("Received mining SV2 frame from downstream.");
                 let negotiated_extensions = self
                     .negotiated_extensions
                     .get()
@@ -600,7 +631,10 @@ impl Downstream {
                 let jd_message = match any_message.into_owned() {
                     AnyMessageOwned::JobDeclaration(msg) => msg,
                     _ => {
-                        error!("Expected JobDeclaration message but got different type");
+                        debug!(
+                            downstream_id = self.downstream_id,
+                            "Expected JobDeclaration message from JDC but got different type; disconnecting"
+                        );
                         return Err(error::JDSError::disconnect(
                             error::JDSErrorKind::UnexpectedMessage(
                                 header.ext_type_without_channel_msg(),
@@ -622,21 +656,23 @@ impl Downstream {
                 // self.handle_extensions_message_frame_from_client
             }
             MessageType::Common | MessageType::Mining | MessageType::TemplateDistribution => {
-                warn!(
-                    ext_type = ?header.ext_type(),
-                    msg_type = ?header.msg_type(),
-                    "Received unexpected message from downstream."
+                debug!(
+                    downstream_id = self.downstream_id,
+                    ext_type = header.ext_type(),
+                    msg_type = header.msg_type(),
+                    "Received unexpected message from JDC; ignoring"
                 );
             }
             MessageType::Unknown => {
-                warn!(
-                    ext_type = ?header.ext_type(),
-                    msg_type = ?header.msg_type(),
-                    "Received unknown message from downstream."
+                debug!(
+                    downstream_id = self.downstream_id,
+                    ext_type = header.ext_type(),
+                    msg_type = header.msg_type(),
+                    "Received unknown message from JDC; ignoring"
                 );
             }
         }
-        Ok(())
+        Ok(LoopControl::Continue)
     }
 
     // activates the downstream cancellation token, causing any pending tasks to be cancelled
@@ -906,6 +942,7 @@ mod tests {
                 from_downstream_receiver,
             },
             downstream_id: 1,
+            peer_addr: "127.0.0.1:0".parse().unwrap(),
             supported_extensions: vec![],
             required_extensions: vec![],
             downstream_cancellation_token: CancellationToken::new(),
@@ -931,7 +968,13 @@ mod tests {
             )))
             .await
             .unwrap();
-        downstream.start(Arc::new(TaskManager::new()), |_| {}).await;
+        downstream
+            .start(
+                CancellationToken::new(),
+                Arc::new(TaskManager::new()),
+                |_| {},
+            )
+            .await;
         downstream_outbox
             .recv()
             .await
