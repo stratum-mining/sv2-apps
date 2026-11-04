@@ -20,6 +20,26 @@
 //!
 //! A token is all a client presents to use it, so its value is drawn at random: no client can
 //! work out a token that was handed to another.
+//!
+//! # Tokens in logs
+//!
+//! The lifecycle events in this module and the `DeclareMiningJob` and `SetCustomMiningJob`
+//! handling in the parent module record both kinds of token in full. The token is the one value
+//! that follows a declaration through the JDC, JDS and Pool logs, so redacting it would leave the
+//! three logs impossible to correlate.
+//!
+//! This relies on log readers being trusted operators, which is the deployment model assumed
+//! here. A token recovered from a log grants little on its own: the job validator pins the chain
+//! tip, version, nbits, coinbase transaction and merkle path of a `SetCustomMiningJob` to the
+//! declaration the token was activated for, so a holder cannot mine a different job or change
+//! its payout. What a holder can do, for the `ACTIVE_TOKEN_TIMEOUT_SECS` an active token lasts,
+//! is present it from a Pool channel opened under the same `user_identity` and spend it ahead of
+//! the issuing JDC, whose own `SetCustomMiningJob` for that declaration is then refused. The
+//! identity bound at allocation is a string chosen by the JDC, and the one a Pool channel is
+//! opened under is chosen by its client. The identity check in the parent module is therefore a
+//! guard against channel mix-ups, not an authentication of the presenter, and keeping tokens
+//! away from untrusted parties is a matter of keeping the logs away from them: a token's value
+//! says nothing about any other.
 
 use super::{
     ACTIVE_TOKEN_TIMEOUT_SECS, ALLOCATED_TOKEN_TIMEOUT_SECS, JANITOR_INTERVAL_SECS,
