@@ -6,7 +6,7 @@ use std::{
     path::Path,
     str::FromStr,
 };
-use tracing::level_filters::LevelFilter;
+use tracing::{error, level_filters::LevelFilter};
 use tracing_subscriber::{EnvFilter, Registry, fmt, prelude::*};
 
 /// Initialize logging to stdout and optionally to a file.
@@ -52,8 +52,8 @@ pub fn init_logging(log_file: Option<&Path>) {
     let default_panic_hook = panic::take_hook();
     panic::set_hook(Box::new(move |panic_info| {
         let backtrace = Backtrace::force_capture();
-        tracing::error!("panic: {panic_info}");
-        tracing::error!("Backtrace: {backtrace}");
+        error!(panic_info = %panic_info, "Panic occurred");
+        error!(backtrace = %backtrace, "Panic backtrace");
         default_panic_hook(panic_info);
     }));
 }

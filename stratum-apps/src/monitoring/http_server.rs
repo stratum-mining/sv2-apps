@@ -32,7 +32,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::net::TcpListener;
-use tracing::info;
+use tracing::{debug, info};
 use utoipa::{IntoParams, OpenApi, ToSchema};
 use utoipa_swagger_ui::SwaggerUi;
 
@@ -241,8 +241,11 @@ impl MonitoringServer {
         self,
         shutdown_signal: impl Future<Output = ()> + Send + 'static,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        info!("Starting monitoring server on http://{}", self.bind_address);
-        info!("Cache refresh interval: {:?}", self.refresh_interval);
+        debug!(address = %self.bind_address, "Starting monitoring server");
+        debug!(
+            refresh_interval = ?self.refresh_interval,
+            "Configured cache refresh interval"
+        );
 
         let listener = TcpListener::bind(self.bind_address).await?;
 
@@ -286,17 +289,14 @@ impl MonitoringServer {
             .with_state(self.state);
 
         info!(
-            "Swagger UI available at http://{}/swagger-ui",
-            self.bind_address
-        );
-        info!(
-            "Prometheus metrics available at http://{}/metrics",
-            self.bind_address
+            swagger_url = %format_args!("http://{}/swagger-ui", self.bind_address),
+            metrics_url = %format_args!("http://{}/metrics", self.bind_address),
+            "Monitoring server listening"
         );
 
         let server_handle = axum::serve(listener, app).with_graceful_shutdown(async move {
             shutdown_signal.await;
-            info!("Monitoring server received shutdown signal, stopping...");
+            debug!("Monitoring server received shutdown signal");
         });
 
         // Run server and wait for shutdown

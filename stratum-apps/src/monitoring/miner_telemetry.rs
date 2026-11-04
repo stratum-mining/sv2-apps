@@ -155,11 +155,11 @@ impl MinerTelemetryCollector {
         let miner = match self.factory.get_miner(ip).await {
             Ok(Some(miner)) => miner,
             Ok(None) => {
-                debug!("No miner management interface found at {ip}");
+                debug!(%ip, "No miner management interface found");
                 return None;
             }
             Err(error) => {
-                debug!("Failed to get miner management interface at {ip}: {error}");
+                debug!(%ip, error = %error, "Failed to get miner management interface");
                 return None;
             }
         };
@@ -207,7 +207,7 @@ impl MinerTelemetryCollector {
             Ok(Ok(Some(miner))) => miner,
             Ok(Ok(None)) => return None,
             Ok(Err(error)) => {
-                debug!("Failed to discover miner management interface at {ip}: {error}");
+                debug!(%ip, error = %error, "Failed to discover miner management interface");
                 return None;
             }
             Err(_) => return None,
@@ -216,7 +216,7 @@ impl MinerTelemetryCollector {
         let pools = match timeout(MINER_DISCOVERY_PROBE_TIMEOUT, miner.get_pools()).await {
             Ok(pools) => pools,
             Err(_) => {
-                debug!("Timed out reading pool users from miner management interface at {ip}");
+                debug!(%ip, "Timed out reading pool users from miner management interface");
                 Vec::new()
             }
         };
@@ -235,8 +235,9 @@ impl MinerTelemetryCollector {
         miner_pools.dedup();
 
         debug!(
+            %ip,
             pools = ?miner_pools,
-            "Discovered miner management interface at {ip}"
+            "Discovered miner management interface"
         );
 
         Some(DiscoveredMiner {
@@ -307,7 +308,9 @@ pub fn match_discovered_miners_to_downstreams_by_worker_and_port(
                 .statuses_by_downstream_id
                 .insert(*downstream_id, MinerTelemetryStatus::DuplicateWorkerName);
             debug!(
-                "Miner telemetry discovery found multiple active downstreams for worker {worker_name}; leaving downstream {downstream_id} unmatched"
+                downstream_id,
+                %worker_name,
+                "Multiple active downstreams found for worker (leaving unmatched)"
             );
             continue;
         }
@@ -324,7 +327,9 @@ pub fn match_discovered_miners_to_downstreams_by_worker_and_port(
                 .statuses_by_downstream_id
                 .insert(*downstream_id, MinerTelemetryStatus::DuplicateWorkerName);
             debug!(
-                "Miner telemetry discovery found multiple miners for worker {worker_name}; leaving downstream {downstream_id} unmatched"
+                downstream_id,
+                %worker_name,
+                "Multiple miners found for worker (leaving unmatched)"
             );
         } else {
             result
@@ -340,7 +345,10 @@ fn parse_private_ipv4_cidr(value: &str) -> Option<Ipv4Cidr> {
     let (addr, prefix) = match value.split_once('/') {
         Some(parts) => parts,
         None => {
-            warn!("Ignoring miner telemetry CIDR {value}: expected IPv4 CIDR notation");
+            warn!(
+                cidr = value,
+                "Ignoring miner telemetry CIDR: expected IPv4 CIDR notation"
+            );
             return None;
         }
     };
@@ -348,7 +356,11 @@ fn parse_private_ipv4_cidr(value: &str) -> Option<Ipv4Cidr> {
     let addr = match addr.parse::<Ipv4Addr>() {
         Ok(addr) => addr,
         Err(error) => {
-            warn!("Ignoring miner telemetry CIDR {value}: invalid IPv4 address: {error}");
+            warn!(
+                cidr = value,
+                error = %error,
+                "Ignoring miner telemetry CIDR: invalid IPv4 address"
+            );
             return None;
         }
     };
@@ -356,20 +368,29 @@ fn parse_private_ipv4_cidr(value: &str) -> Option<Ipv4Cidr> {
     let prefix = match prefix.parse::<u8>() {
         Ok(prefix) => prefix,
         Err(error) => {
-            warn!("Ignoring miner telemetry CIDR {value}: invalid prefix: {error}");
+            warn!(
+                cidr = value,
+                error = %error,
+                "Ignoring miner telemetry CIDR: invalid prefix"
+            );
             return None;
         }
     };
 
     if !(MINER_DISCOVERY_MIN_IPV4_PREFIX..=32).contains(&prefix) {
         warn!(
-            "Ignoring miner telemetry CIDR {value}: prefix must be /{MINER_DISCOVERY_MIN_IPV4_PREFIX} or narrower"
+            cidr = value,
+            min_prefix = MINER_DISCOVERY_MIN_IPV4_PREFIX,
+            "Ignoring miner telemetry CIDR: prefix too wide"
         );
         return None;
     }
 
     if !addr.is_private() {
-        warn!("Ignoring miner telemetry CIDR {value}: only private IPv4 ranges are supported");
+        warn!(
+            cidr = value,
+            "Ignoring miner telemetry CIDR: only private IPv4 ranges are supported"
+        );
         return None;
     }
 
