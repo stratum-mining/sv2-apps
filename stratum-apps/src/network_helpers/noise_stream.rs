@@ -27,7 +27,7 @@ use tokio::net::{
 
 use stratum_core::{codec_sv2::SerializedFrame, noise_sv2::ELLSWIFT_ENCODING_SIZE};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tracing::{debug, info};
+use tracing::{debug, trace};
 
 /// A Noise-secured duplex stream over TCP that wraps a `TcpStream`
 /// and provides secure read/write capabilities using the Noise protocol.
@@ -68,7 +68,7 @@ impl NoiseTcpStream {
     /// Connects as the Noise initiator over the given TCP stream, performing the handshake.
     ///
     /// On success, returns a stream with encrypted communication channels and logs the certificate
-    /// the initiator verified at `info`.
+    /// the initiator verified at `debug`.
     ///
     /// `timeout` applies to each individual handshake read. Prefer [`super::connect_with_noise`]
     /// for typical use, which applies a sensible default timeout automatically.
@@ -84,11 +84,11 @@ impl NoiseTcpStream {
 
         let (first_msg, handshake) = handshake.step_0()?;
         send_handshake_frame(&mut writer, first_msg, &mut encoder).await?;
-        debug!("First handshake message sent");
+        trace!("First handshake message sent");
 
         let second_msg =
             receive_handshake_frame::<InitiatorSent>(&mut reader, &mut decoder, timeout).await?;
-        debug!("Second handshake message received");
+        trace!("Second handshake message received");
         let payload: [u8; INITIATOR_EXPECTED_HANDSHAKE_MESSAGE_SIZE] = second_msg
             .payload()
             .try_into()
@@ -99,14 +99,14 @@ impl NoiseTcpStream {
         let peer = reader
             .peer_addr()
             .map_or_else(|_| "unknown address".to_string(), |addr| addr.to_string());
-        info!(
-            "Noise handshake with {peer} verified certificate version {}, valid from {} until {} \
-             (unix time), server static pubkey {}, authority pubkey {}",
-            message.version,
-            message.valid_from,
-            message.not_valid_after,
-            Secp256k1PublicKey(certificate.server_static_pubkey),
-            Secp256k1PublicKey(certificate.authority_pubkey)
+        debug!(
+            %peer,
+            version = message.version,
+            valid_from = message.valid_from,
+            not_valid_after = message.not_valid_after,
+            server_static_pubkey = %Secp256k1PublicKey(certificate.server_static_pubkey),
+            authority_pubkey = %Secp256k1PublicKey(certificate.authority_pubkey),
+            "Noise handshake verified certificate (valid_from/not_valid_after in unix time)"
         );
 
         Ok(Self::from_transport(
@@ -134,7 +134,7 @@ impl NoiseTcpStream {
 
         let first_msg =
             receive_handshake_frame::<Responder>(&mut reader, &mut decoder, timeout).await?;
-        debug!("First handshake message received");
+        trace!("First handshake message received");
         let payload: [u8; ELLSWIFT_ENCODING_SIZE] = first_msg
             .payload()
             .try_into()
@@ -142,7 +142,7 @@ impl NoiseTcpStream {
 
         let (second_msg, transport) = handshake.step_1(payload)?;
         send_handshake_frame(&mut writer, second_msg, &mut encoder).await?;
-        debug!("Second handshake message sent");
+        trace!("Second handshake message sent");
 
         Ok(Self::from_transport(
             reader, writer, decoder, encoder, transport,
@@ -319,7 +319,7 @@ async fn receive_handshake_frame<R: ExpectsHandshakeMessage>(
             match decoder.next_handshake_frame::<R>() {
                 Ok(Decoded::Frame(frame)) => return Ok(frame),
                 Ok(Decoded::Incomplete) => {
-                    debug!("Waiting for more bytes during handshake");
+                    trace!("Waiting for more bytes during handshake");
                 }
                 Err(e) => return Err(Error::CodecError(e)),
             }

@@ -11,7 +11,7 @@ use stratum_core::{
 };
 use tokio::{net::TcpStream, task};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error};
+use tracing::{debug, trace};
 
 pub struct Connection;
 
@@ -101,18 +101,22 @@ impl Connection {
             loop {
                 tokio::select! {
                     _ = cancellation_token.cancelled() => {
-                        debug!("Reader received shutdown signal.");
+                        trace!("Reader received shutdown signal");
                         break;
                     }
                     res = read_half.read_frame() => match res {
                         Ok(frame) => {
                             if sender_incoming.send(frame).await.is_err() {
-                                error!("Reader: channel closed, shutting down.");
+                                trace!("Reader channel closed, stopping reader");
                                 break;
                             }
                         }
+                        Err(Error::SocketClosed) => {
+                            trace!("Socket closed by remote peer");
+                            break;
+                        }
                         Err(e) => {
-                            error!("Reader: error while reading frame: {e:?}");
+                            debug!(error = %e, "Failed to read Noise frame from peer; closing connection");
                             break;
                         }
                     }
@@ -137,18 +141,25 @@ impl Connection {
             loop {
                 tokio::select! {
                     _ = cancellation_token.cancelled() => {
-                        debug!("Writer received shutdown signal.");
+                        trace!("Writer received shutdown signal");
                         break;
                     }
                     res = receiver_outgoing.recv() => match res {
                         Ok(frame) => {
-                            if let Err(e) = write_half.write_frame(frame).await {
-                                error!("Writer: error while writing frame: {e:?}");
-                                break;
+                            match write_half.write_frame(frame).await {
+                                Ok(()) => {}
+                                Err(Error::SocketClosed) => {
+                                    trace!("Socket closed by remote peer while writing");
+                                    break;
+                                }
+                                Err(e) => {
+                                    debug!(error = %e, "Failed to write Noise frame to peer; closing connection");
+                                    break;
+                                }
                             }
                         }
                         Err(_) => {
-                            debug!("Writer: channel closed, shutting down.");
+                            trace!("Writer channel closed, stopping writer");
                             break;
                         }
                     }
@@ -156,7 +167,7 @@ impl Connection {
             }
 
             if let Err(e) = write_half.shutdown().await {
-                error!("Writer: error during shutdown: {e:?}");
+                trace!(error = %e, "Writer error during socket shutdown");
             }
 
             conn_state.close_all();

@@ -28,7 +28,7 @@ use std::{
 
 use rand::Rng;
 use tokio::time::Instant;
-use tracing::{info, warn};
+use tracing::{debug, info};
 
 use crate::{fallback_coordinator::FallbackCoordinator, task_manager::TaskManager};
 use tokio_util::sync::CancellationToken;
@@ -245,14 +245,14 @@ impl<E: Clone + Display> UpstreamSelector<E> {
             };
             let now = Instant::now();
             if let Some(at) = ready_at.filter(|&at| at > now) {
-                info!(
-                    "Skipping upstream {} of {count} ({entry}), backing off for {}s after failing",
+                debug!(
+                    "Skipping SV2 server {} of {count} ({entry}), backing off for {}s after failing",
                     rank + 1,
                     at.duration_since(now).as_secs()
                 );
                 continue;
             }
-            info!("Trying upstream {} of {count}: {entry}", rank + 1);
+            debug!("Trying SV2 server {} of {count}: {entry}", rank + 1);
             match attempts(&entry, generation, &mut connect).await {
                 Attempt::Connected(connection) => {
                     self.lock().connect(rank, Instant::now());
@@ -321,7 +321,7 @@ impl<E: Clone + Display> UpstreamSelector<E> {
             tokio::time::sleep_until(at).await;
 
             let entry = self.lock().slots[rank].entry.clone();
-            info!("Probing upstream {} ({entry})", rank + 1);
+            debug!("Probing SV2 server {} ({entry})", rank + 1);
             let coordinator = generation.child();
             let outcome =
                 tokio::time::timeout(PROBE_DEADLINE, probe(entry.clone(), coordinator.clone()))
@@ -332,7 +332,7 @@ impl<E: Clone + Display> UpstreamSelector<E> {
             match outcome {
                 Ok(Ok(())) => {
                     info!(
-                        "Upstream {} ({entry}) answered the probe, switching to it",
+                        "SV2 server {} ({entry}) answered the probe; switching to it",
                         rank + 1
                     );
                     upstreams.slots[rank].backoff = None;
@@ -340,14 +340,18 @@ impl<E: Clone + Display> UpstreamSelector<E> {
                     return rank;
                 }
                 Ok(Err(error)) => {
-                    warn!(
-                        "Upstream {} ({entry}) did not answer the probe: {error}",
-                        rank + 1
-                    )
+                    debug!(
+                        rank = rank + 1,
+                        server = %entry,
+                        error = %error,
+                        "SV2 server did not answer probe; backing off"
+                    );
                 }
-                Err(_) => warn!(
-                    "Upstream {} ({entry}) did not answer the probe within {PROBE_DEADLINE:?}",
-                    rank + 1
+                Err(_) => debug!(
+                    rank = rank + 1,
+                    server = %entry,
+                    timeout_secs = PROBE_DEADLINE.as_secs(),
+                    "SV2 server probe timed out; backing off"
                 ),
             }
             upstreams.fail(rank, Instant::now());
@@ -375,7 +379,7 @@ where
 {
     for attempt in 1..=ATTEMPTS_PER_UPSTREAM {
         tokio::time::sleep(PAUSE_BEFORE_ATTEMPT).await;
-        info!("Connection attempt {attempt}/{ATTEMPTS_PER_UPSTREAM} to {entry}");
+        debug!("Connection attempt {attempt}/{ATTEMPTS_PER_UPSTREAM} to SV2 server {entry}");
         let coordinator = generation.child();
         match connect(entry.clone(), coordinator.clone()).await {
             Attempt::Failed => coordinator.trigger_fallback_and_wait().await,
