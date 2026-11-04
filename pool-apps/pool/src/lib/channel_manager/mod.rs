@@ -149,20 +149,20 @@ impl ChannelManager {
         }
         match e.action {
             Action::Log => {
-                warn!(error_kind = ?e.kind, "{context} returned a log-only error");
+                warn!(error_kind = ?e.kind, "{context} returned a log-only error; ignoring");
                 LoopControl::Continue
             }
             Action::Disconnect(downstream_id) => {
-                warn!(
+                debug!(
                     downstream_id,
                     error_kind = %e.kind,
-                    "{context} requested downstream disconnect"
+                    "{context} requested SV2 client disconnect"
                 );
                 self.remove_downstream(downstream_id);
                 LoopControl::Continue
             }
             Action::Shutdown => {
-                warn!(error_kind = ?e.kind, "{context} requested shutdown");
+                error!(error_kind = ?e.kind, "{context} requested shutdown");
                 cancellation_token.cancel();
                 LoopControl::Break
             }
@@ -204,8 +204,8 @@ impl ChannelManager {
         // default, so it appears nowhere in this application's own config and is
         // otherwise not recoverable from a running pool.
         match config.max_past_jobs() {
-            Some(n) if n > 0 => info!(max_past_jobs = n, "past-jobs retention cap configured"),
-            _ => info!("past-jobs retention cap: using channels_sv2 default"),
+            Some(n) if n > 0 => info!("Past-jobs retention cap: {n}"),
+            _ => info!("Past-jobs retention cap: using channels_sv2 default"),
         }
 
         let channel_manager = ChannelManager {
@@ -298,19 +298,17 @@ impl ChannelManager {
         // Bind before spawning, so that a bind failure is a startup failure the caller can
         // propagate. Everything after this point (waiting for the first template, then accepting)
         // runs in a background task, so bootstrap is never held hostage by the Template Provider.
-        info!("Starting downstream server at {listening_address}");
         let (static_public_key, certificate) = credentials.check().await.map_err(|e| {
             PoolError::shutdown(crate::error::PoolErrorKind::Configuration(e.to_string()))
         })?;
         info!(
-            static_public_key = %static_public_key,
-            not_valid_after = certificate.not_valid_after(),
-            "Noise server certificate loaded (not_valid_after is unix time)"
+            "Noise server certificate loaded (public key {static_public_key}, valid until unix {})",
+            certificate.not_valid_after()
         );
         let server = TcpListener::bind(listening_address)
             .await
             .map_err(|e| {
-                error!(error = ?e, "Failed to bind downstream server at {listening_address}");
+                error!(%listening_address, error = %e, "Failed to bind Pool listener");
                 e
             })
             .map_err(PoolError::shutdown)?;
@@ -326,23 +324,24 @@ impl ChannelManager {
                 ) {
                     (Ok(has_template), Ok(has_prev_hash)) => has_template && has_prev_hash,
                     _ => {
-                        error!("Channel Manager: shared state poisoned while waiting for templates");
+                        error!("Channel Manager shared state poisoned while waiting for templates (shutting down)");
                         cancellation_token_clone.cancel();
                         break false;
                     }
                 };
 
                 if has_required_data {
-                    info!("Required template data received, ready to accept connections");
+                    info!(
+                        "Required template data received; listening for SV2 clients on {listening_address}"
+                    );
                     break true;
                 }
 
-                warn!("Waiting for initial template and prevhash from Template Provider...");
-                warn!("Is the Bitcoin node undergoing IBD?");
+                debug!("Waiting for initial template and previous block hash from Template Provider (check if Bitcoin node is undergoing IBD)");
                 select! {
                     biased;
                     _ = cancellation_token_clone.cancelled() => {
-                        info!("Channel Manager: received shutdown while waiting for templates");
+                        debug!("Channel Manager: received shutdown while waiting for templates");
                         break false;
                     }
                     _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
@@ -357,13 +356,13 @@ impl ChannelManager {
                 select! {
                     biased;
                     _ = cancellation_token_clone.cancelled() => {
-                        info!("Channel Manager: received shutdown signal");
+                        debug!("Channel Manager accept loop: received shutdown signal");
                         break;
                     }
                     res = server.accept() => {
                         match res {
                             Ok((stream, socket_address)) => {
-                                info!(%socket_address, "New downstream connection");
+                                debug!(%socket_address, "Accepted new SV2 client connection");
 
                                 let this = Arc::clone(&this);
                                 let cancellation_token_inner = cancellation_token_clone.clone();
@@ -376,14 +375,14 @@ impl ChannelManager {
                                     let noise_stream = tokio::select! {
                                         biased;
                                         _ = cancellation_token_inner.cancelled() => {
-                                            info!("Shutdown received during handshake, dropping connection");
+                                            debug!(%socket_address, "Shutdown received during handshake, dropping connection");
                                             return;
                                         }
                                         result = accept_noise_connection(stream, &credentials_inner) => {
                                             match result {
                                                 Ok(r) => r,
                                                 Err(e) => {
-                                                    error!(error = ?e, "Noise handshake failed");
+                                                    debug!(%socket_address, error = ?e, "SV2 client Noise handshake failed; dropping connection");
                                                     return;
                                                 }
                                             }
@@ -417,6 +416,7 @@ impl ChannelManager {
 
                                     let downstream = Downstream::new(
                                         downstream_id,
+                                        socket_address,
                                         channel_id_factory,
                                         group_channel,
                                         channel_manager_sender_inner,
@@ -445,7 +445,7 @@ impl ChannelManager {
                                 }
 
                                 Err(e) => {
-                                    error!(error = ?e, "Failed to accept new downstream connection");
+                                    warn!(error = ?e, "Failed to accept new SV2 client connection; retrying after backoff");
                                     // accept() fails without consuming the pending connection when descriptors or
                                     // socket buffers run out, so the listener stays readable and an immediate retry
                                     // fails again. Pace the retries so the loop neither spins nor floods the log.
@@ -455,7 +455,7 @@ impl ChannelManager {
                     }
                 }
             }
-            info!("Downstream server: Unified loop break");
+            debug!("Pool listener stopped");
         });
         Ok(())
     }
@@ -488,18 +488,17 @@ impl ChannelManager {
                 tokio::select! {
                     biased;
                     _ = cancellation_token.cancelled() => {
-                        info!("Channel Manager: received shutdown signal");
+                        debug!("Channel Manager message loop: received shutdown signal");
                         break;
                     }
                     res = &mut vardiff_future => {
-                        info!("Vardiff loop completed with: {res:?}");
+                        debug!(result = ?res, "Vardiff loop completed");
                     }
                     _ = share_acknowledgment_ticker.tick() => {
                         cm.acknowledge_partial_share_batches().await;
                     }
                     received = cm.channel_manager_io.tp_receiver.recv() => {
                         if let Err(e) = cm_template.handle_message_from_template_provider(received).await {
-                            error!(error = ?e, "Error handling Template Receiver message");
                             if let LoopControl::Break = cm.handle_error_action(
                                 "ChannelManager::handle_message_from_template_provider",
                                 &e,
@@ -511,7 +510,6 @@ impl ChannelManager {
                     }
                     received = cm.channel_manager_io.downstream_receiver.recv() => {
                         if let Err(e) = cm_downstreams.handle_message_from_downstream(received).await {
-                            error!(error = ?e, "Error handling Downstreams message");
                             if let LoopControl::Break = cm.handle_error_action(
                                 "ChannelManager::handle_message_from_downstream",
                                 &e,
@@ -614,10 +612,13 @@ impl ChannelManager {
                     )
                         .into(),
                 );
-                debug!("Updated target for extended channel_id={channel_id} to {updated_target:?}",);
+                debug!(channel_id, target = ?updated_target, "Updated target for extended SV2 channel");
             }
             Err(e) => warn!(
-                "Failed to update extended channel channel_id={channel_id} during vardiff {e:?}"
+                downstream_id,
+                channel_id,
+                error = ?e,
+                "Failed to update extended SV2 channel during vardiff; keeping current target"
             ),
         }
     }
@@ -659,12 +660,13 @@ impl ChannelManager {
                     )
                         .into(),
                 );
-                debug!(
-                    "Updated target for standard channel channel_id={channel_id} to {updated_target:?}"
-                );
+                debug!(channel_id, target = ?updated_target, "Updated target for standard SV2 channel");
             }
             Err(e) => warn!(
-                "Failed to update standard channel channel_id={channel_id} during vardiff {e:?}"
+                downstream_id,
+                channel_id,
+                error = ?e,
+                "Failed to update standard SV2 channel during vardiff; keeping current target"
             ),
         }
     }
@@ -678,10 +680,10 @@ impl ChannelManager {
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
         loop {
             ticker.tick().await;
-            info!("Starting vardiff loop for downstreams");
+            debug!("Starting vardiff cycle for SV2 clients");
 
             if let Err(e) = self.run_vardiff().await {
-                error!(error = ?e, "Vardiff iteration failed");
+                warn!(error = ?e, "Vardiff iteration failed; retrying on next cycle");
             }
         }
     }
@@ -698,7 +700,10 @@ impl ChannelManager {
                     new_submits_accepted_count: share_accounting.get_last_batch_accepted(),
                     new_shares_sum: share_accounting.get_last_batch_work_sum(),
                 };
-                info!("Acknowledging a partial share batch (downstream_id: {downstream_id}): {success} ✅");
+                debug!(
+                    downstream_id,
+                    "Acknowledging partial share batch for SV2 client: {success}"
+                );
                 messages.push((downstream_id, MiningOwned::SubmitSharesSuccess(success)).into());
             };
             downstream
@@ -720,7 +725,7 @@ impl ChannelManager {
         for message in messages {
             // A send can only fail if the receiver side of the channel is closed.
             if let Err(e) = message.forward(&self.channel_manager_io).await {
-                error!("Failed to forward message {e:?}");
+                debug!(error = ?e, "Failed to forward message (channel closed)");
             }
         }
     }
@@ -777,11 +782,11 @@ impl ChannelManager {
             // Since this is an unbounded channel, it cannot fail due to capacity
             // limits (which would only apply to bounded channels).
             if let Err(e) = message.forward(&self.channel_manager_io).await {
-                error!("Failed to forward message {e:?}");
+                debug!(error = ?e, "Failed to forward vardiff message to downstream (channel closed)");
             }
         }
 
-        info!("Vardiff update cycle complete");
+        debug!("Vardiff update cycle complete");
         Ok(())
     }
 
@@ -808,7 +813,7 @@ impl ChannelManager {
             .send(TemplateDistributionOwned::CoinbaseOutputConstraints(msg))
             .await
             .map_err(|e| {
-                error!(error = ?e, "Failed to send CoinbaseOutputConstraints message to TP");
+                error!(error = ?e, "Failed to send CoinbaseOutputConstraints message to Template Provider");
                 PoolError::shutdown(PoolErrorKind::ChannelErrorSender)
             })?;
 

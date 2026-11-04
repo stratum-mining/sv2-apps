@@ -31,7 +31,7 @@ use stratum_apps::{
     },
     utils::user_identity::user_identity_from_tlvs,
 };
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use jd_server_sv2::job_declarator::SetCustomMiningJobResponse;
 
@@ -83,7 +83,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
         msg: CloseChannelOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        info!("Received Close Channel: {msg}");
+        debug!("Received from SV2 client: {msg}");
         let downstream_id =
             client_id.expect("client_id must be present for downstream_id extraction");
         self.with_registered_downstream(downstream_id, |downstream| {
@@ -120,11 +120,15 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
         let downstream_id =
             client_id.expect("client_id must be present for downstream_id extraction");
 
-        info!("Received OpenStandardMiningChannel: {}", msg);
+        debug!("Received from SV2 client: {msg}");
 
         let messages = self.with_registered_downstream(downstream_id, |downstream| {
                 if downstream.requires_custom_work.load(Ordering::SeqCst) {
-                    error!("OpenStandardMiningChannel: Standard Channels are not supported for this connection");
+                    debug!(
+                        downstream_id,
+                        request_id,
+                        "OpenStandardMiningChannel rejected: standard channels not supported for custom work (sending OpenMiningChannelError)"
+                    );
                     let open_standard_mining_channel_error = OpenMiningChannelErrorOwned {
                         request_id,
                         error_code: ERROR_CODE_OPEN_MINING_CHANNEL_STANDARD_CHANNELS_NOT_SUPPORTED_FOR_CUSTOM_WORK
@@ -163,9 +167,11 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                     Ok(mode) => mode,
                     Err(PayoutModeError::NoPayoutMode(_)) => PayoutMode::FullDonation,
                     Err(_) => {
-                        error!(
-                            "Invalid user_identity '{}': does not match any supported identity format",
-                            user_identity
+                        debug!(
+                            downstream_id,
+                            request_id,
+                            user_identity = %user_identity,
+                            "OpenStandardMiningChannel rejected: invalid user identity (sending OpenMiningChannelError)"
                         );
                         let open_standard_mining_channel_error = OpenMiningChannelErrorOwned {
                             request_id,
@@ -185,11 +191,11 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                 if !downstream
                     .payout_is_compatible(&payout_mode, &self.coinbase_reward_script)?
                 {
-                    warn!(
+                    debug!(
                         downstream_id,
                         request_id,
                         user_identity = %user_identity,
-                        "Rejecting standard channel with an incompatible payout policy"
+                        "OpenStandardMiningChannel rejected: incompatible payout policy (sending OpenMiningChannelError)"
                     );
                     let open_standard_mining_channel_error = OpenMiningChannelErrorOwned {
                         request_id,
@@ -217,7 +223,11 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                     nominal_hash_rate,
                     self.shares_per_minute,
                 ) {
-                    error!("OpenMiningChannelError: {}", error_code);
+                    debug!(
+                        downstream_id,
+                        error_code,
+                        "Refusing to open standard SV2 channel"
+                    );
                     let open_standard_mining_channel_error = OpenMiningChannelErrorOwned {
                         request_id,
                         error_code: error_code
@@ -239,7 +249,12 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                 {
                     Ok(prefix) => prefix,
                     Err(e) => {
-                        error!(?e, "Failed to get extranonce prefix");
+                        warn!(
+                            downstream_id,
+                            request_id,
+                            error = ?e,
+                            "OpenStandardMiningChannel rejected: failed to allocate extranonce prefix (sending OpenMiningChannelError)"
+                        );
                         let error_code =
                             extranonce_allocation_error_code(e).map_err(PoolError::shutdown)?;
                         let open_standard_mining_channel_error = OpenMiningChannelErrorOwned {
@@ -276,7 +291,12 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                     Err(e) => match e {
                         StandardChannelError::OpenChannelInvalidNominalHashrate(code)
                         | StandardChannelError::OpenChannelInvalidMaxTarget(code) => {
-                            error!("OpenMiningChannelError: {}", code);
+                            debug!(
+                                downstream_id,
+                                request_id,
+                                error_code = code,
+                                "OpenStandardMiningChannel rejected: invalid channel parameters (sending OpenMiningChannelError)"
+                            );
                             let open_standard_mining_channel_error = OpenMiningChannelErrorOwned {
                                 request_id,
                                 error_code: code
@@ -291,7 +311,12 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                                 .into()]);
                         }
                         _ => {
-                            error!("error in handle_open_standard_mining_channel: {:?}", e);
+                            debug!(
+                                downstream_id,
+                                request_id,
+                                error = ?e,
+                                "Failed to create standard channel"
+                            );
                             return Err(PoolError::disconnect(
                                 PoolErrorKind::ChannelErrorSender,
                                 downstream_id,
@@ -318,6 +343,11 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                     group_channel_id,
                 }
                 ;
+                info!(
+                    downstream_id,
+                    "Standard SV2 channel {channel_id} opened for SV2 client {}",
+                    downstream.peer_addr
+                );
 
                 let mut messages: Vec<RouteMessageTo> = Vec::new();
 
@@ -409,7 +439,12 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                         .with(|channel| channel.add_channel_id(channel_id, extranonce_prefix_size))
                         .map_err(PoolError::shutdown)?
                         .map_err(|e| {
-                            error!("Failed to add channel id to group channel: {:?}", e);
+                            error!(
+                                downstream_id,
+                                channel_id,
+                                error = ?e,
+                                "Failed to add channel to group channel"
+                            );
                             PoolError::shutdown(e)
                         })?;
                 }
@@ -425,7 +460,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
             // Since this is an unbounded channel, it cannot fail due to capacity
             // limits (which would only apply to bounded channels).
             if let Err(e) = message.forward(&self.channel_manager_io).await {
-                error!("Failed to forward message {e:?}");
+                debug!(error = ?e, "Failed to forward message to downstream (channel closed)");
             }
         }
 
@@ -442,7 +477,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
         let user_identity = msg.user_identity.as_str();
         let downstream_id =
             client_id.expect("client_id must be present for downstream_id extraction");
-        info!("Received OpenExtendedMiningChannel: {}", msg);
+        debug!("Received from SV2 client: {msg}");
 
         let nominal_hash_rate = msg.nominal_hash_rate;
         let requested_max_target = Target::from_le_bytes(msg.max_target.to_array());
@@ -468,9 +503,11 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                     Ok(mode) => mode,
                     Err(PayoutModeError::NoPayoutMode(_)) => PayoutMode::FullDonation,
                     Err(_) => {
-                        error!(
-                            "Invalid user_identity '{}': does not match any supported identity format",
-                            user_identity
+                        debug!(
+                            downstream_id,
+                            request_id,
+                            user_identity = %user_identity,
+                            "OpenExtendedMiningChannel rejected: invalid user identity (sending OpenMiningChannelError)"
                         );
                         let open_extended_mining_channel_error = OpenMiningChannelErrorOwned {
                             request_id,
@@ -490,11 +527,11 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                 if !downstream
                     .payout_is_compatible(&payout_mode, &self.coinbase_reward_script)?
                 {
-                    warn!(
+                    debug!(
                         downstream_id,
                         request_id,
                         user_identity = %user_identity,
-                        "Rejecting extended channel with an incompatible payout policy"
+                        "OpenExtendedMiningChannel rejected: incompatible payout policy (sending OpenMiningChannelError)"
                     );
                     let open_extended_mining_channel_error = OpenMiningChannelErrorOwned {
                         request_id,
@@ -515,7 +552,11 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                     nominal_hash_rate,
                     self.shares_per_minute,
                 ) {
-                    error!("OpenMiningChannelError: {}", error_code);
+                    debug!(
+                        downstream_id,
+                        error_code,
+                        "Refusing to open extended SV2 channel"
+                    );
                     let open_extended_mining_channel_error = OpenMiningChannelErrorOwned {
                         request_id,
                         error_code: error_code
@@ -541,7 +582,12 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                 {
                     Ok(prefix) => prefix,
                     Err(e) => {
-                        error!(?e, "Failed to get extranonce prefix");
+                        warn!(
+                            downstream_id,
+                            request_id,
+                            error = ?e,
+                            "OpenExtendedMiningChannel rejected: failed to allocate extranonce prefix (sending OpenMiningChannelError)"
+                        );
                         let error_code =
                             extranonce_allocation_error_code(e).map_err(PoolError::shutdown)?;
                         let open_extended_mining_channel_error = OpenMiningChannelErrorOwned {
@@ -580,7 +626,12 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                     Err(e) => match e {
                         ExtendedChannelError::OpenChannelInvalidNominalHashrate(code)
                         | ExtendedChannelError::OpenChannelInvalidMaxTarget(code) => {
-                            error!("OpenMiningChannelError: {}", code);
+                            debug!(
+                                downstream_id,
+                                request_id,
+                                error_code = code,
+                                "OpenExtendedMiningChannel rejected: invalid channel parameters (sending OpenMiningChannelError)"
+                            );
                             let open_extended_mining_channel_error = OpenMiningChannelErrorOwned {
                                 request_id,
                                 error_code: code
@@ -595,7 +646,12 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                                 .into()]);
                         }
                         ExtendedChannelError::RequestedMinExtranonceSizeTooLarge(code) => {
-                            error!("OpenMiningChannelError: {}", code);
+                            debug!(
+                                downstream_id,
+                                request_id,
+                                error_code = code,
+                                "OpenExtendedMiningChannel rejected: requested minimum extranonce size too large (sending OpenMiningChannelError)"
+                            );
                             let open_extended_mining_channel_error = OpenMiningChannelErrorOwned {
                                 request_id,
                                 error_code: code
@@ -610,7 +666,12 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                                 .into()]);
                         }
                         e => {
-                            error!("error in handle_open_extended_mining_channel: {:?}", e);
+                            debug!(
+                                downstream_id,
+                                request_id,
+                                error = ?e,
+                                "Failed to create extended channel"
+                            );
                             return Err(PoolError::disconnect(e, downstream_id));
                         }
                     },
@@ -632,14 +693,18 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                         .map_err(PoolError::shutdown)?,
                     extranonce_size: extended_channel.get_rollable_extranonce_size(),
                     group_channel_id,
-                }
-                ;
+                };
+                info!(
+                    downstream_id,
+                    "Extended SV2 channel {channel_id} opened for SV2 client {}",
+                    downstream.peer_addr
+                );
 
                 messages.push(
                     (
                         downstream_id,
                         MiningOwned::OpenExtendedMiningChannelSuccess(
-                            open_extended_mining_channel_success.clone(),
+                            open_extended_mining_channel_success,
                         ),
                     )
                         .into(),
@@ -757,7 +822,12 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                         .with(|channel| channel.add_channel_id(channel_id, full_extranonce_size))
                         .map_err(PoolError::shutdown)?
                         .map_err(|e| {
-                            error!("Failed to add channel id to group channel: {:?}", e);
+                            error!(
+                                downstream_id,
+                                channel_id,
+                                error = ?e,
+                                "Failed to add channel to group channel"
+                            );
                             PoolError::shutdown(e)
                         })?;
                 }
@@ -773,7 +843,6 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                 self.vardiff
                     .insert((downstream_id, channel_id).into(), vardiff);
 
-                info!("Sending OpenExtendedMiningChannel.Success (downstream_id: {downstream_id}): {open_extended_mining_channel_success}");
                 Ok(messages)
             })?;
 
@@ -782,7 +851,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
             // Since this is an unbounded channel, it cannot fail due to capacity
             // limits (which would only apply to bounded channels).
             if let Err(e) = message.forward(&self.channel_manager_io).await {
-                error!("Failed to forward message {e:?}");
+                debug!(error = ?e, "Failed to forward message to downstream (channel closed)");
             }
         }
         Ok(())
@@ -794,16 +863,28 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
         msg: SubmitSharesStandardOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        info!("Received SubmitSharesStandard: {msg}");
+        debug!("Received from SV2 client: {msg}");
         let downstream_id =
             client_id.expect("client_id must be present for downstream_id extraction");
 
         let channel_id = msg.channel_id;
         let build_error = |code: &str| {
-            error!(
-                "SubmitSharesError: downstream_id: {}, channel_id: {}, sequence_number: {}, error_code: {} ❌",
-                downstream_id, channel_id, msg.sequence_number, code
-            );
+            if code == ERROR_CODE_SUBMIT_SHARES_STALE_SHARE {
+                info!(
+                    downstream_id,
+                    channel_id,
+                    sequence_number = msg.sequence_number,
+                    "Rejected stale standard share from SV2 client"
+                );
+            } else {
+                warn!(
+                    downstream_id,
+                    channel_id,
+                    sequence_number = msg.sequence_number,
+                    error_code = code,
+                    "Rejected invalid standard share from SV2 client"
+                );
+            }
             MiningOwned::SubmitSharesError(SubmitSharesErrorOwned {
                 channel_id,
                 sequence_number: msg.sequence_number,
@@ -843,7 +924,12 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                                                 new_shares_sum: share_accounting
                                                     .get_last_batch_work_sum(),
                                             };
-                                            info!("SubmitSharesStandard: {} ✅", success);
+                                            debug!(
+                                                channel_id,
+                                                accepted_count = success.new_submits_accepted_count,
+                                                work_sum = success.new_shares_sum,
+                                                "Acknowledged standard share batch from downstream"
+                                            );
                                             messages.push(
                                                 (downstream_id, MiningOwned::SubmitSharesSuccess(success))
                                                     .into(),
@@ -851,9 +937,13 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                                         } else {
                                             let share_work =
                                                 standard_channel.get_target().difficulty_float();
-                                            info!(
-                                                "SubmitSharesStandard: valid share | downstream_id: {}, channel_id: {}, sequence_number: {}, share_hash: {}, share_work: {} ✅",
-                                                downstream_id, channel_id, msg.sequence_number, share_hash, share_work
+                                            debug!(
+                                                downstream_id,
+                                                channel_id,
+                                                sequence_number = msg.sequence_number,
+                                                share_hash = %share_hash,
+                                                share_work,
+                                                "Valid standard share from downstream"
                                             );
                                         }
                                     }
@@ -862,11 +952,14 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                                         template_id,
                                         coinbase,
                                     )) => {
-                                        info!("SubmitSharesStandard: 💰 Block Found!!! 💰{share_hash}");
                                         // if we have a template id (i.e.: this was not a custom job)
                                         // we can propagate the solution to the TP
                                         if let Some(template_id) = template_id {
-                                            info!("SubmitSharesStandard: Propagating solution to the Template Provider.");
+                                            info!(
+                                                channel_id,
+                                                share_hash = %share_hash,
+                                                "Block found; propagating solution to Template Provider"
+                                            );
                                             let solution = SubmitSolutionOwned {
                                                 template_id,
                                                 version: msg.version,
@@ -879,6 +972,12 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                                             messages.push(
                                                 TemplateDistributionOwned::SubmitSolution(solution)
                                                     .into(),
+                                            );
+                                        } else {
+                                            info!(
+                                                channel_id,
+                                                share_hash = %share_hash,
+                                                "Block found"
                                             );
                                         }
                                         let share_accounting = standard_channel.get_share_accounting();
@@ -910,7 +1009,11 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                                         // share rate far outran the channel's configured
                                         // expectation, filling the per-tip dedup cache; no error
                                         // code to report, so close the channel.
-                                        warn!("closing downstream {}: channel {} exhausted its accepted-share dedup budget 🛑", downstream_id, channel_id);
+                                        warn!(
+                                            downstream_id,
+                                            channel_id,
+                                            "Disconnecting SV2 client: standard channel share rate too high (check miner difficulty target)"
+                                        );
                                         return Err(PoolError::disconnect(
                                             ShareValidationError::SeenSharesBudgetExhausted,
                                             downstream_id,
@@ -944,7 +1047,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
             // Since this is an unbounded channel, it cannot fail due to capacity
             // limits (which would only apply to bounded channels).
             if let Err(e) = message.forward(&self.channel_manager_io).await {
-                error!("Failed to forward message {e:?}");
+                debug!(error = ?e, "Failed to forward message to downstream (channel closed)");
             }
         }
 
@@ -957,7 +1060,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
         msg: SubmitSharesExtendedOwned,
         tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        info!("Received SubmitSharesExtended: {msg}");
+        debug!("Received from SV2 client: {msg}");
         let downstream_id =
             client_id.expect("client_id must be present for downstream_id extraction");
 
@@ -976,10 +1079,22 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
 
         let channel_id = msg.channel_id;
         let build_error = |code: &str| {
-            error!(
-                "SubmitSharesError: downstream_id: {}, channel_id: {}, sequence_number: {}, error_code: {} ❌",
-                downstream_id, channel_id, msg.sequence_number, code
-            );
+            if code == ERROR_CODE_SUBMIT_SHARES_STALE_SHARE {
+                info!(
+                    downstream_id,
+                    channel_id,
+                    sequence_number = msg.sequence_number,
+                    "Rejected stale extended share from SV2 client"
+                );
+            } else {
+                warn!(
+                    downstream_id,
+                    channel_id,
+                    sequence_number = msg.sequence_number,
+                    error_code = code,
+                    "Rejected invalid extended share from SV2 client"
+                );
+            }
             MiningOwned::SubmitSharesError(SubmitSharesErrorOwned {
                 channel_id,
                 sequence_number: msg.sequence_number,
@@ -1023,7 +1138,12 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                                                 new_shares_sum: share_accounting
                                                     .get_last_batch_work_sum(),
                                             };
-                                            info!("SubmitSharesExtended: {} ✅", success);
+                                            debug!(
+                                                channel_id,
+                                                accepted_count = success.new_submits_accepted_count,
+                                                work_sum = success.new_shares_sum,
+                                                "Acknowledged extended share batch from downstream"
+                                            );
                                             messages.push(
                                                 (downstream_id, MiningOwned::SubmitSharesSuccess(success))
                                                     .into(),
@@ -1031,9 +1151,13 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                                         } else {
                                             let share_work =
                                                 extended_channel.get_target().difficulty_float();
-                                            info!(
-                                                "SubmitSharesExtended: valid share | downstream_id: {}, channel_id: {}, sequence_number: {}, share_hash: {}, share_work: {} ✅",
-                                                downstream_id, channel_id, msg.sequence_number, share_hash, share_work
+                                            debug!(
+                                                downstream_id,
+                                                channel_id,
+                                                sequence_number = msg.sequence_number,
+                                                share_hash = %share_hash,
+                                                share_work,
+                                                "Valid extended share from downstream"
                                             );
                                         }
                                     }
@@ -1042,9 +1166,12 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                                         template_id,
                                         coinbase,
                                     )) => {
-                                        info!("SubmitSharesExtended: 💰 Block Found!!! 💰{share_hash}");
                                         if let Some(template_id) = template_id {
-                                            info!("SubmitSharesExtended: Propagating solution to the Template Provider.");
+                                            info!(
+                                                channel_id,
+                                                share_hash = %share_hash,
+                                                "Block found; propagating solution to Template Provider"
+                                            );
                                             let solution = SubmitSolutionOwned {
                                                 template_id,
                                                 version: msg.version,
@@ -1057,6 +1184,12 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                                             messages.push(
                                                 TemplateDistributionOwned::SubmitSolution(solution)
                                                     .into(),
+                                            );
+                                        } else {
+                                            info!(
+                                                channel_id,
+                                                share_hash = %share_hash,
+                                                "Block found"
                                             );
                                         }
                                         let share_accounting = extended_channel.get_share_accounting();
@@ -1089,7 +1222,11 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                                         // share rate far outran the channel's configured
                                         // expectation, filling the per-tip dedup cache; no error
                                         // code to report, so close the channel.
-                                        warn!("closing downstream {}: channel {} exhausted its accepted-share dedup budget 🛑", downstream_id, channel_id);
+                                        warn!(
+                                            downstream_id,
+                                            channel_id,
+                                            "Disconnecting SV2 client: extended channel share rate too high (check miner difficulty target)"
+                                        );
                                         return Err(PoolError::disconnect(
                                             ShareValidationError::SeenSharesBudgetExhausted,
                                             downstream_id,
@@ -1123,7 +1260,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
             // Since this is an unbounded channel, it cannot fail due to capacity
             // limits (which would only apply to bounded channels).
             if let Err(e) = message.forward(&self.channel_manager_io).await {
-                error!("Failed to forward message {e:?}");
+                debug!(error = ?e, "Failed to forward message to downstream (channel closed)");
             }
         }
 
@@ -1136,7 +1273,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
         msg: UpdateChannelOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        info!("Received: {}", msg);
+        debug!("Received from SV2 client: {msg}");
 
         let downstream_id =
             client_id.expect("client_id must be present for downstream_id extraction");
@@ -1154,11 +1291,15 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                     match res {
                         Ok(_) => {}
                         Err(e) => {
-                            error!("UpdateChannelError: {:?}", e);
                             match e {
                                 StandardChannelError::UpdateChannelInvalidNominalHashrate(code)
                                 | StandardChannelError::UpdateChannelInvalidMaxTarget(code) => {
-                                    error!("UpdateChannelError: {}", code);
+                                    debug!(
+                                        downstream_id,
+                                        channel_id,
+                                        error_code = code,
+                                        "UpdateChannel rejected: invalid channel parameters (sending UpdateChannelError)"
+                                    );
                                     let update_channel_error = UpdateChannelErrorOwned {
                                         channel_id,
                                         error_code: code
@@ -1194,13 +1335,17 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                         match res {
                             Ok(_) => {}
                             Err(e) => {
-                                error!("UpdateChannelError: {:?}", e);
                                 match e {
                                     ExtendedChannelError::UpdateChannelInvalidNominalHashrate(
                                         code,
                                     )
                                     | ExtendedChannelError::UpdateChannelInvalidMaxTarget(code) => {
-                                        error!("UpdateChannelError: {}", code);
+                                        debug!(
+                                            downstream_id,
+                                            channel_id,
+                                            error_code = code,
+                                            "UpdateChannel rejected: invalid channel parameters (sending UpdateChannelError)"
+                                        );
                                         let update_channel_error = UpdateChannelErrorOwned {
                                             channel_id,
                                             error_code: code
@@ -1231,7 +1376,11 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                     })
                     .is_none()
             {
-                error!("UpdateChannelError: invalid-channel-id");
+                debug!(
+                    downstream_id,
+                    channel_id,
+                    "UpdateChannel rejected: invalid channel id (sending UpdateChannelError)"
+                );
                 let update_channel_error = UpdateChannelErrorOwned {
                     channel_id,
                     error_code: ERROR_CODE_UPDATE_CHANNEL_INVALID_CHANNEL_ID
@@ -1256,7 +1405,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
             // Since this is an unbounded channel, it cannot fail due to capacity
             // limits (which would only apply to bounded channels).
             if let Err(e) = message.forward(&self.channel_manager_io).await {
-                error!("Failed to forward message {e:?}");
+                debug!(error = ?e, "Failed to forward message to downstream (channel closed)");
             }
         }
 
@@ -1273,7 +1422,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
         // correlates this declaration across the JDC, JDS and Pool logs, and it only authorizes
         // the job exactly as declared, so it is printed rather than redacted. The JDS token
         // manager module documents the trust boundary this relies on.
-        info!("Received: {}", msg);
+        debug!("Received from SV2 client: {msg}");
         let downstream_id =
             client_id.expect("client_id must be present for downstream_id extraction");
 
@@ -1311,7 +1460,12 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
         };
 
         let Some((user_identity, full_extranonce_size)) = user_identity_and_extranonce_size else {
-            error!("SetCustomMiningJobError: invalid-channel-id");
+            debug!(
+                downstream_id,
+                channel_id = msg.channel_id,
+                request_id = msg.request_id,
+                "SetCustomMiningJob rejected: invalid channel id (sending SetCustomMiningJobError)"
+            );
             let error = SetCustomMiningJobErrorOwned {
                 request_id: msg.request_id,
                 channel_id: msg.channel_id,
@@ -1385,7 +1539,12 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                 ) {
                     Some(message) => message,
                     None => {
-                        error!("SetCustomMiningJobError: invalid-channel-id");
+                        debug!(
+                            downstream_id,
+                            channel_id = msg_static.channel_id,
+                            request_id = msg_static.request_id,
+                            "SetCustomMiningJob rejected: invalid channel id (sending SetCustomMiningJobError)"
+                        );
                         let error = SetCustomMiningJobErrorOwned {
                             request_id: msg_static.request_id,
                             channel_id: msg_static.channel_id,

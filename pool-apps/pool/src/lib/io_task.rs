@@ -4,11 +4,17 @@ use async_channel::{Receiver, Sender};
 use stratum_apps::{
     bitcoin_core_sv2::CancellationToken,
     channel_utils::ReceiverCleanup,
-    network_helpers::noise_stream::{NoiseTcpReadHalf, NoiseTcpWriteHalf},
+    network_helpers::{
+        Error as NetworkError,
+        noise_stream::{NoiseTcpReadHalf, NoiseTcpWriteHalf},
+    },
     task_manager::TaskManager,
-    utils::types::{InboundFrame, OutboundFrame},
+    utils::{
+        log_format::frame_summary,
+        types::{InboundFrame, OutboundFrame},
+    },
 };
-use tracing::{Instrument as _, error, trace, warn};
+use tracing::{Instrument as _, debug, trace};
 
 /// Spawns async reader and writer tasks for handling framed I/O with shutdown support.
 #[track_caller]
@@ -41,15 +47,23 @@ pub fn spawn_io_tasks(
                         res = reader.read_frame() => {
                             match res {
                                 Ok(sv2_frame) => {
-                                    trace!("Received inbound frame");
+                                    trace!(
+                                        "Read frame from peer: {}",
+                                        frame_summary(sv2_frame.header())
+                                    );
                                     if let Err(e) = inbound_tx.send(sv2_frame).await {
                                         inbound_tx.close();
-                                        error!(error=?e, "Failed to forward inbound frame");
+                                        trace!(error = ?e, "Inbound channel closed, stopping reader");
                                         break;
                                     }
                                 }
+                                Err(NetworkError::SocketClosed) => {
+                                    debug!("Socket closed by remote peer");
+                                    inbound_tx.close();
+                                    break;
+                                }
                                 Err(e) => {
-                                    error!(error=?e, "Reader error");
+                                    debug!(error = %e, "Failed to read or decode frame from peer; terminating connection");
                                     inbound_tx.close();
                                     break;
                                 }
@@ -61,7 +75,7 @@ pub fn spawn_io_tasks(
                 outbound_rx_clone.close_and_drain();
                 drop(inbound_tx);
                 drop(outbound_rx_clone);
-                warn!("Reader task exited.");
+                trace!("Reader task exited");
             }
             .instrument(tracing::trace_span!(
                 "reader_task",
@@ -84,16 +98,27 @@ pub fn spawn_io_tasks(
                         res = outbound_rx.recv() => {
                             match res {
                                 Ok(frame) => {
-                                    trace!("Sending outbound frame");
-                                    if let Err(e) = writer.write_frame(frame).await {
-                                        error!(error=?e, "Writer error");
-                                        outbound_rx.close_and_drain();
-                                        break;
+                                    trace!(
+                                        "Writing frame to peer: {}",
+                                        frame_summary(frame.header())
+                                    );
+                                    match writer.write_frame(frame).await {
+                                        Ok(()) => {}
+                                        Err(NetworkError::SocketClosed) => {
+                                            debug!("Socket closed by remote peer while writing");
+                                            outbound_rx.close_and_drain();
+                                            break;
+                                        }
+                                        Err(e) => {
+                                            debug!(error = %e, "Failed to encode or send frame to peer; terminating connection");
+                                            outbound_rx.close_and_drain();
+                                            break;
+                                        }
                                     }
                                 }
                                 Err(_) => {
                                     outbound_rx.close_and_drain();
-                                    warn!("Outbound channel closed");
+                                    trace!("Outbound channel closed");
                                     break;
                                 }
                             }
@@ -104,7 +129,7 @@ pub fn spawn_io_tasks(
                 inbound_tx_clone.close();
                 drop(outbound_rx);
                 drop(inbound_tx_clone);
-                warn!("Writer task exited.");
+                trace!("Writer task exited");
             }
             .instrument(tracing::trace_span!(
                 "writer_task",
