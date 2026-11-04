@@ -1370,6 +1370,10 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
         msg: SetCustomMiningJobOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
+        // `msg` carries the active job token and is logged in full. The token is what
+        // correlates this declaration across the JDC, JDS and Pool logs, and it only authorizes
+        // the job exactly as declared, so it is printed rather than redacted. The JDS token
+        // manager module documents the trust boundary this relies on.
         info!("Received: {}", msg);
         let downstream_id =
             client_id.expect("client_id must be present for downstream_id extraction");
