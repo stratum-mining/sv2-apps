@@ -1469,10 +1469,10 @@ mod tests {
         // The SV1 server's queue is full, so forwarding to it has to wait.
         let (sv1_server_sender, sv1_server_inbox) = async_channel::bounded(1);
         let (from_sv1_server, sv1_server_receiver) = unbounded();
-        let request = |id| {
-            json_rpc::Message::StandardRequest(json_rpc::StandardRequest {
-                id,
-                method: "mining.subscribe".to_string(),
+        let request = |id: u64| {
+            json_rpc::Message::Request(json_rpc::RpcRequest {
+                id: Some(json_rpc::Id::from(id)),
+                method: json_rpc::Method::Subscribe,
                 params: serde_json::json!([]),
             })
         };
@@ -1523,7 +1523,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             forwarded,
-            json_rpc::Message::StandardRequest(request) if request.id == 1
+            json_rpc::Message::Request(request) if request.id == Some(json_rpc::Id::from(1u64))
         ));
         tokio::time::timeout(wait, async {
             while downstream
