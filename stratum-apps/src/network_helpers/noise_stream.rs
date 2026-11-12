@@ -93,12 +93,10 @@ impl NoiseTcpStream {
             .try_into()
             .map_err(|_| Error::HandshakeRemoteInvalidMessage)?;
 
+        let (transport, _certificate) = handshake.step_2(payload)?;
+
         Ok(Self::from_transport(
-            reader,
-            writer,
-            decoder,
-            encoder,
-            handshake.step_2(payload)?,
+            reader, writer, decoder, encoder, transport,
         ))
     }
 
