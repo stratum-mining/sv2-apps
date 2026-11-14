@@ -50,11 +50,8 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
     // Handles an unexpected `OpenStandardMiningChannelSuccess` message from the upstream.
     //
     // The Job Declarator Client (JDC) only supports extended channel when
-    // communicating with upstream peer. Receiving a standard channel success
-    // indicates either misbehavior or a protocol violation by the upstream.
-    //
-    // In such cases, the event is treated as malicious, and a fallback
-    // (`UpstreamShutdownFallback`) is immediately triggered to protect the system.
+    // communicating with upstream peer. A standard channel success answers
+    // nothing JDC asked for, so JDC cannot use this upstream and falls back.
     async fn handle_open_standard_mining_channel_success(
         &mut self,
         _server_id: Option<usize>,
@@ -718,8 +715,8 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
 
     // Handles a `SetCustomMiningJobError` from upstream.
     //
-    // Most of these errors are treated as malicious behavior and trigger the
-    // fallback mechanism. However, `stale-chain-tip` can
+    // An upstream that rejects JDC's custom job is one JDC cannot use, so most of
+    // these errors trigger the fallback mechanism. However, `stale-chain-tip` can
     // happen during benign JD races when the chain tip changes between
     // declaration and custom job submission, so it is treated as non-fatal.
     async fn handle_set_custom_mining_job_error(
