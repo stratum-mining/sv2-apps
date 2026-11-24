@@ -4915,19 +4915,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn suggest_difficulty_is_acknowledged() {
-        let (server, _to_server, _from_server) = server_with_channels(false);
-        let (_events, responses) =
-            register_test_downstream_with_sv1_receiver(&server, 7, Some(9), 100.0, false);
-        let line = r#"{"id":4,"method":"mining.suggest_difficulty","params":[1000]}"#;
-        receive_request(&server, serde_json::from_str(line).unwrap())
-            .await
-            .unwrap();
-        let json_rpc::Message::Response(response) = responses.try_recv().unwrap() else {
-            panic!("expected a suggest_difficulty response");
-        };
-        assert_eq!(response.id, Some(Id::from(4u64)));
-        assert_eq!(response.result.unwrap(), serde_json::json!(true));
+    async fn suggest_difficulty_is_acknowledged_and_only_recorded() {
+        for aggregated in [false, true] {
+            let (server, _to_server, channel_manager) = vardiff_server(aggregated);
+            let (events, responses) =
+                register_test_downstream_with_sv1_receiver(&server, 7, Some(9), 100.0, false);
+            set_test_upstream_target(&server, 7, hash_rate_to_target(100.0, 5.0).unwrap());
+
+            // The latest suggestion is the one kept.
+            for difficulty in [1000.0, 2000.0] {
+                let line = format!(
+                    r#"{{"id":4,"method":"mining.suggest_difficulty","params":[{difficulty}]}}"#
+                );
+                receive_request(&server, serde_json::from_str(&line).unwrap())
+                    .await
+                    .unwrap();
+                let json_rpc::Message::Response(response) = responses.try_recv().unwrap() else {
+                    panic!("expected a suggest_difficulty response");
+                };
+                assert_eq!(response.id, Some(Id::from(4u64)));
+                assert_eq!(response.result.unwrap(), serde_json::json!(true));
+
+                // A suggestion is not backed by work, so the hashrate estimate stays where it
+                // was and neither the upstream nor the miner hears of a new difficulty.
+                assert!(channel_manager.is_empty());
+                assert_eq!(queued_target(&events), None);
+                assert_eq!(
+                    read_test_data(&server, 7, |data| (
+                        data.hashrate,
+                        data.desired_target,
+                        data.suggested_difficulty
+                    )),
+                    (Some(100.0), None, Some(difficulty))
+                );
+            }
+        }
     }
 
     #[tokio::test]

@@ -184,15 +184,25 @@ impl IsServerAsync for Sv1Server {
             .await
     }
 
-    /// Acknowledges the suggestion without using it: the initial target comes from the
-    /// configured hashrate, then vardiff.
+    /// Records the suggestion for monitoring and acknowledges it. The reply is a receipt and not
+    /// a promise: a suggestion is not backed by work, so the miner's difficulty still comes from
+    /// the configured hashrate, then vardiff or the upstream.
     async fn handle_suggest_difficulty(
         &mut self,
         client_id: Option<usize>,
         id: Id,
-        _request: SuggestDifficulty,
+        request: SuggestDifficulty,
     ) -> Result<(), Self::Error> {
         let downstream_id = client_id.expect("Downstream id should exist");
+        if let Some(difficulty) = request.difficulty {
+            info!("Sv1 downstream {downstream_id} suggested difficulty {difficulty}");
+            self.with_registered_downstream(downstream_id, |downstream| {
+                downstream
+                    .downstream_data
+                    .with(|data| data.suggested_difficulty = Some(difficulty))
+                    .map_err(TproxyError::shutdown)
+            })?;
+        }
         self.send_response(downstream_id, Response::success(id, true))
             .await
     }
