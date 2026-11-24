@@ -98,7 +98,8 @@ mod upstream_message_handler;
 // [`JobDeclaratorClientConfig::reserved_downstream_rollable_extranonce_size`];
 // see `handle_message_from_downstream` for the exact formula.
 
-/// Maximum number of concurrent downstream channels JDC can allocate.
+/// Maximum number of downstream channels JDC can have, counting the closed ones whose extranonce
+/// prefix the allocator still keeps reserved.
 /// Determines [`JDC_LOCAL_PREFIX_BYTES`] via [`bytes_needed`].
 const JDC_MAX_CHANNELS: u32 = 65_536;
 
@@ -728,7 +729,7 @@ pub struct ChannelManager {
     // downstream channels. Rebuilt with the upstream-assigned prefix whenever
     // the upstream connection is (re)negotiated or `SetExtranoncePrefix` is
     // received. The allocated prefix is stored on the channel itself, so
-    // dropping the channel automatically releases the slot.
+    // dropping the channel marks its slot as dropped, for the allocator to release.
     pub extranonce_allocator: SharedLock<ExtranonceAllocator>,
     // Factory that generates monotonically increasing request IDs
     // for messages sent from the JDC.
