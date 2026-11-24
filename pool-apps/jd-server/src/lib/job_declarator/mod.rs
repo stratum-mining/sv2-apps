@@ -50,6 +50,10 @@ const TEMPORARY_TIMEOUT_MULTIPLIER: u64 = 144;
 const ALLOCATED_TOKEN_TIMEOUT_SECS: u64 = TEMPORARY_TIMEOUT_MULTIPLIER * 60 * 10;
 
 /// Timeout for active tokens (10 seconds).
+///
+/// It also bounds how old the `prev_hash` of a custom job can be, which the Pool relies on when
+/// it reports that `prev_hash` to its extranonce allocator: with a longer one, a client could
+/// have the allocator forget a `prev_hash` that channels still work on.
 const ACTIVE_TOKEN_TIMEOUT_SECS: u64 = 10;
 
 /// How often the janitor tasks run to clean up expired tokens and pending jobs (seconds).

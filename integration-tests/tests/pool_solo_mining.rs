@@ -263,8 +263,7 @@ async fn pool_rejected_open_does_not_mutate_connection_payout_policy() {
         .wait_for_message_type_and_clean_queue(MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS)
         .await;
 
-    // A zero max target is rejected during channel construction, before the
-    // connection's payout policy is bound.
+    // A zero max target is rejected before the connection's payout policy is bound.
     mock_downstream
         .send(AnyMessageOwned::Mining(
             MiningOwned::OpenExtendedMiningChannel(OpenExtendedMiningChannelOwned {

@@ -212,6 +212,26 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
 
                 let nominal_hash_rate = msg.nominal_hash_rate;
                 let requested_max_target = Target::from_le_bytes(msg.max_target.to_array());
+                if let Some(error_code) = stratum_apps::utils::open_channel_refusal(
+                    &requested_max_target,
+                    nominal_hash_rate,
+                    self.shares_per_minute,
+                ) {
+                    error!("OpenMiningChannelError: {}", error_code);
+                    let open_standard_mining_channel_error = OpenMiningChannelErrorOwned {
+                        request_id,
+                        error_code: error_code
+                            .to_string()
+                            .try_into()
+                            .expect("error code must be valid string"),
+                    };
+                    return Ok(vec![(
+                        downstream_id,
+                        MiningOwned::OpenMiningChannelError(open_standard_mining_channel_error),
+                    )
+                        .into()]);
+                }
+
                 let extranonce_prefix = match self
                     .extranonce_allocator
                     .with(|allocator| allocator.allocate_standard())
@@ -479,6 +499,26 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                     let open_extended_mining_channel_error = OpenMiningChannelErrorOwned {
                         request_id,
                         error_code: ERROR_CODE_OPEN_MINING_CHANNEL_INCOMPATIBLE_PAYOUT_MODE
+                            .to_string()
+                            .try_into()
+                            .expect("error code must be valid string"),
+                    };
+                    return Ok(vec![(
+                        downstream_id,
+                        MiningOwned::OpenMiningChannelError(open_extended_mining_channel_error),
+                    )
+                        .into()]);
+                }
+
+                if let Some(error_code) = stratum_apps::utils::open_channel_refusal(
+                    &requested_max_target,
+                    nominal_hash_rate,
+                    self.shares_per_minute,
+                ) {
+                    error!("OpenMiningChannelError: {}", error_code);
+                    let open_extended_mining_channel_error = OpenMiningChannelErrorOwned {
+                        request_id,
+                        error_code: error_code
                             .to_string()
                             .try_into()
                             .expect("error code must be valid string"),
@@ -1307,6 +1347,15 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                 .map_err(|e| PoolError::disconnect(e, downstream_id))?;
             return Ok(());
         }
+
+        // The allocator is told every `prev_hash` a channel is put on, before the channel is.
+        // This one is the client's choice, and no channel may be put on a `prev_hash` the
+        // allocator has forgotten. What keeps it to recent ones is the validation above: JDS
+        // only accepts a custom job on the `prev_hash` its declaration was validated on, and
+        // only while the active token of that declaration lives.
+        self.extranonce_allocator
+            .with(|allocator| allocator.set_prev_hash(msg_static.prev_hash.clone()))
+            .map_err(PoolError::shutdown)?;
 
         // Step 2: JDS validated successfully — commit the job to the extended channel.
         let message: RouteMessageTo =

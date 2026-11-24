@@ -52,11 +52,12 @@ use stratum_apps::{
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-/// Maximum number of concurrent downstream channels managed by the
-/// aggregated-mode shared [`ExtranonceAllocator`]. Determines
-/// [`AGGREGATED_TPROXY_LOCAL_PREFIX_BYTES`] via [`bytes_needed`]. The
-/// internal allocation bitmap uses `AGGREGATED_TPROXY_MAX_CHANNELS / 8`
-/// bytes of RAM.
+/// Maximum number of downstream channels the aggregated-mode shared
+/// [`ExtranonceAllocator`] can have, counting the closed ones whose extranonce
+/// prefix it still keeps reserved. Determines
+/// [`AGGREGATED_TPROXY_LOCAL_PREFIX_BYTES`] via [`bytes_needed`]. The internal
+/// allocation bitmaps use up to `AGGREGATED_TPROXY_MAX_CHANNELS * 3 / 4` bytes
+/// of RAM.
 pub(crate) const AGGREGATED_TPROXY_MAX_CHANNELS: u32 = 65_536;
 
 /// Bytes the translator reserves for its `local_index` in aggregated mode.
@@ -1037,13 +1038,14 @@ impl ChannelManager {
                 // releases the allocator-minted `ExtranoncePrefix` it owns
                 // via RAII:
                 //
-                // - Aggregated mode: clears the downstream's bit in the shared
-                //   `aggregated_extranonce_allocator`'s bitmap, making the slot reusable for future
-                //   downstreams. This is the primary reclaim path for aggregated slots.
+                // - Aggregated mode: ends the downstream's allocation in the shared
+                //   `aggregated_extranonce_allocator`, which makes the slot reusable for future
+                //   downstreams once the allocator releases it. This is the primary reclaim path
+                //   for aggregated slots.
                 // - Non-aggregated mode: a silent no-op — the per-channel allocator has already
                 //   been dropped right after minting the single prefix (the bitmap was keyed only
                 //   on that one slot), so the prefix's `Weak` reference fails to upgrade and there
-                //   is nothing to clear.
+                //   is nothing to mark.
                 if self.extended_channels.remove(&m.channel_id).is_some() {
                     debug!("Removed channel {} from extended_channels", m.channel_id);
                 } else {
@@ -1182,8 +1184,9 @@ impl ChannelManager {
                             .find(|channel_id| !self.extended_channels.contains_key(channel_id))
                     });
                 let Some(next_channel_id) = next_channel_id else {
-                    // The prefix holds its allocator slot until dropped. Release it before the
-                    // asynchronous rejection path so a failed request does not consume capacity.
+                    // The prefix counts as held by the allocator until dropped. Drop it before the
+                    // asynchronous rejection path; its slot is reusable once the allocator releases
+                    // it.
                     drop(new_extranonce_prefix);
                     return self
                         .reject_downstream_channel_request(
@@ -2933,6 +2936,56 @@ mod tests {
                 .with(&42, |channel| channel.upstream_prefix_len()),
             Some(4)
         );
+    }
+
+    // Every `SetNewPrevHash` of the aggregated channel reaches the extranonce allocator: the
+    // prefix of a closed channel stays reserved for the `prev_hash`es the allocator tracks, and
+    // is available again once enough new ones have arrived.
+    #[tokio::test]
+    async fn aggregated_new_prev_hashes_release_the_prefix_of_a_closed_channel() {
+        let (mut manager, _sv1_server_receiver) = create_connected_aggregated_channel_manager();
+        manager.set_expected_payout_distribution(None);
+        let mut group = GroupChannel::new(100);
+        group.add_channel_id(42, 12).unwrap();
+        manager.group_channels.insert(100, group);
+        let reserved = |manager: &ChannelManager| {
+            manager
+                .aggregated_extranonce_allocator
+                .with(|allocator| allocator.as_ref().unwrap().reserved_count())
+                .unwrap()
+        };
+        drop(
+            manager
+                .aggregated_extranonce_allocator
+                .with(|allocator| allocator.as_mut().unwrap().allocate_extended(6))
+                .unwrap()
+                .unwrap(),
+        );
+
+        for job_id in 1..=stratum_apps::stratum_core::channels_sv2::PAST_PREV_HASHES as u32 + 2 {
+            manager
+                .handle_new_extended_mining_job(None, test_extended_job(42, job_id), None)
+                .await
+                .unwrap();
+            manager
+                .handle_set_new_prev_hash(
+                    None,
+                    SetNewPrevHashOwned {
+                        channel_id: 42,
+                        job_id,
+                        prev_hash: [job_id as u8; 32].into(),
+                        ntime_start: 0,
+                        nbits: 0x207fffff,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            if job_id <= stratum_apps::stratum_core::channels_sv2::PAST_PREV_HASHES as u32 {
+                assert_eq!(reserved(&manager), 1);
+            }
+        }
+        assert_eq!(reserved(&manager), 0);
     }
 
     #[tokio::test]

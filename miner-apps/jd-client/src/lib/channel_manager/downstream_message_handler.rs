@@ -262,6 +262,15 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                 .channel_id_factory
                 .fetch_add(1, Ordering::Relaxed);
 
+            if let Some(error_code) = stratum_apps::utils::open_channel_refusal(
+                &requested_max_target,
+                nominal_hash_rate,
+                self.shares_per_minute,
+            ) {
+                error!(error_code, "Refusing to open a standard channel");
+                return Ok(vec![(downstream_id, build_error(error_code)).into()]);
+            }
+
             let extranonce_prefix = match self
                 .extranonce_allocator
                 .with(|allocator| allocator.allocate_standard())
@@ -488,20 +497,32 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
             } else {
                 let next_extended_channel_id =
                     downstream.channel_id_factory.fetch_add(1, Ordering::Relaxed);
-                let extranonce_prefix = match self
-                    .extranonce_allocator
-                    .with(|allocator| {
-                        allocator.allocate_extended(requested_min_rollable_extranonce_size.into())
-                    })
-                    .map_err(JDCError::shutdown)?
-                {
-                    Ok(prefix) => Some(prefix),
-                    Err(e) => {
-                        error!(?e, "Extranonce prefix error");
-                        let error_code =
-                            extranonce_allocation_error_code(e).map_err(JDCError::shutdown)?;
-                        messages.push((downstream_id, build_error(error_code)).into());
-                        None
+                let extranonce_prefix = if let Some(error_code) =
+                    stratum_apps::utils::open_channel_refusal(
+                        &requested_max_target,
+                        nominal_hash_rate,
+                        self.shares_per_minute,
+                    ) {
+                    error!(error_code, "Refusing to open an extended channel");
+                    messages.push((downstream_id, build_error(error_code)).into());
+                    None
+                } else {
+                    match self
+                        .extranonce_allocator
+                        .with(|allocator| {
+                            allocator
+                                .allocate_extended(requested_min_rollable_extranonce_size.into())
+                        })
+                        .map_err(JDCError::shutdown)?
+                    {
+                        Ok(prefix) => Some(prefix),
+                        Err(e) => {
+                            error!(?e, "Extranonce prefix error");
+                            let error_code =
+                                extranonce_allocation_error_code(e).map_err(JDCError::shutdown)?;
+                            messages.push((downstream_id, build_error(error_code)).into());
+                            None
+                        }
                     }
                 };
 
