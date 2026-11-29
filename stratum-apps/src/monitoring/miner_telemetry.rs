@@ -39,7 +39,9 @@ pub struct MinerTelemetry {
     pub average_temperature_c: Option<f64>,
     /// Total miner system uptime in seconds.
     pub uptime_secs: Option<u64>,
-    /// Whether the miner reports that hashing is currently running.
+    /// Whether mining is enabled on the miner, as far as its firmware reports it: `false` when the
+    /// miner is paused, stopped or sleeping. It can be `true` while the reported hashrate is zero,
+    /// and it is always `true` for firmwares that expose no such state.
     pub is_mining: Option<bool>,
 }
 
