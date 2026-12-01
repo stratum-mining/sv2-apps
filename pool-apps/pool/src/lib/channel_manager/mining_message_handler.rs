@@ -114,7 +114,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
         let request_id = msg.request_id;
-        let user_identity = msg.user_identity.as_utf8_or_hex();
+        let user_identity = msg.user_identity.as_str();
         let downstream_id =
             client_id.expect("client_id must be present for downstream_id extraction");
 
@@ -157,7 +157,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                     ));
                 };
 
-                let payout_mode = match PayoutMode::try_from(user_identity.as_str()) {
+                let payout_mode = match PayoutMode::try_from(user_identity) {
                     Ok(mode) => mode,
                     Err(PayoutModeError::NoPayoutMode(_)) => PayoutMode::FullDonation,
                     Err(_) => {
@@ -396,7 +396,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
         let request_id = msg.request_id;
-        let user_identity = msg.user_identity.as_utf8_or_hex();
+        let user_identity = msg.user_identity.as_str();
         let downstream_id =
             client_id.expect("client_id must be present for downstream_id extraction");
         info!("Received OpenExtendedMiningChannel: {}", msg);
@@ -421,7 +421,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                         .into()]);
                 }
 
-                let payout_mode = match PayoutMode::try_from(user_identity.as_str()) {
+                let payout_mode = match PayoutMode::try_from(user_identity) {
                     Ok(mode) => mode,
                     Err(PayoutModeError::NoPayoutMode(_)) => PayoutMode::FullDonation,
                     Err(_) => {

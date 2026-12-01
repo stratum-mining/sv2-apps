@@ -328,30 +328,31 @@ pub(crate) fn aggregated_upstream_user_identity(user_identity: &str) -> String {
 /// Builds the TLV `UserIdentity` used by extension 0x0002 from an SV1 worker name.
 ///
 /// This is intentionally TLV-specific: the full SV1 username and derived worker
-/// name stay unmodified in translator state, and truncation only happens when
-/// extension 0x0002 has been negotiated and the wire TLV is being built.
+/// name stay unmodified in translator state, and the worker name is only adapted
+/// when extension 0x0002 has been negotiated and the wire TLV is being built.
+///
+/// The TLV only allows printable ASCII (`0x20..=0x7E`), while an SV1 worker name
+/// can be any UTF-8. Every other character is replaced with `_`, and the result
+/// is truncated to [`MAX_USER_IDENTITY_LENGTH`] bytes, so a worker name chosen by
+/// a miner can't stop its shares from being forwarded.
 pub(crate) fn tlv_user_identity_from_sv1_worker_name(
     sv1_worker_name: &str,
 ) -> Result<UserIdentity, TproxyErrorKind> {
-    let len = sv1_worker_name.len();
-    let tlv_user_identity = if len <= MAX_USER_IDENTITY_LENGTH {
-        sv1_worker_name
-    } else {
-        let mut end = MAX_USER_IDENTITY_LENGTH;
-        while end > 0 && !sv1_worker_name.is_char_boundary(end) {
-            end -= 1;
-        }
-        let tlv_user_identity = &sv1_worker_name[..end];
+    let tlv_user_identity: String = sv1_worker_name
+        .chars()
+        .map(|c| if (' '..='~').contains(&c) { c } else { '_' })
+        .take(MAX_USER_IDENTITY_LENGTH)
+        .collect();
+    if tlv_user_identity != sv1_worker_name {
         warn!(
-            "extension 0x0002 negotiated; sv1_worker_name '{}' exceeds {} bytes ({} bytes), \
-             truncating TLV user_identity to '{}'",
-            sv1_worker_name, MAX_USER_IDENTITY_LENGTH, len, tlv_user_identity
+            "extension 0x0002 negotiated; sv1_worker_name {:?} is not printable ASCII or exceeds \
+             {} bytes, using TLV user_identity '{}'",
+            sv1_worker_name, MAX_USER_IDENTITY_LENGTH, tlv_user_identity
         );
-        tlv_user_identity
-    };
+    }
 
-    UserIdentity::new(tlv_user_identity)
-        .map_err(|_| TproxyErrorKind::InvalidUserIdentity(tlv_user_identity.to_string()))
+    UserIdentity::new(&tlv_user_identity)
+        .map_err(|_| TproxyErrorKind::InvalidUserIdentity(tlv_user_identity))
 }
 
 #[cfg(test)]
@@ -386,13 +387,37 @@ mod tests {
     }
 
     #[test]
-    fn truncates_tlv_user_identity_without_splitting_utf8() {
-        let worker_name = format!("{}é", "a".repeat(MAX_USER_IDENTITY_LENGTH - 1));
-        let tlv_user_identity = tlv_user_identity_from_sv1_worker_name(&worker_name)
-            .expect("truncated worker name should build a valid TLV UserIdentity");
-        let expected = "a".repeat(MAX_USER_IDENTITY_LENGTH - 1);
+    fn keeps_printable_ascii_tlv_user_identity_unchanged() {
+        let tlv_user_identity = tlv_user_identity_from_sv1_worker_name("rig-01 ~worker").unwrap();
 
-        assert_eq!(tlv_user_identity.len(), MAX_USER_IDENTITY_LENGTH - 1);
-        assert_eq!(tlv_user_identity.as_str(), Some(expected.as_str()));
+        assert_eq!(tlv_user_identity.as_str(), "rig-01 ~worker");
+    }
+
+    #[test]
+    fn truncates_tlv_user_identity_to_max_length() {
+        let worker_name = "a".repeat(MAX_USER_IDENTITY_LENGTH + 8);
+        let tlv_user_identity = tlv_user_identity_from_sv1_worker_name(&worker_name).unwrap();
+
+        assert_eq!(
+            tlv_user_identity.as_str(),
+            "a".repeat(MAX_USER_IDENTITY_LENGTH)
+        );
+    }
+
+    #[test]
+    fn replaces_non_printable_ascii_in_tlv_user_identity() {
+        let tlv_user_identity = tlv_user_identity_from_sv1_worker_name("rigé\n01\u{7f}").unwrap();
+
+        assert_eq!(tlv_user_identity.as_str(), "rig__01_");
+    }
+
+    #[test]
+    fn truncates_tlv_user_identity_after_replacing_multibyte_characters() {
+        let worker_name = format!("{}é", "a".repeat(MAX_USER_IDENTITY_LENGTH - 1));
+        let tlv_user_identity = tlv_user_identity_from_sv1_worker_name(&worker_name).unwrap();
+        let expected = format!("{}_", "a".repeat(MAX_USER_IDENTITY_LENGTH - 1));
+
+        assert_eq!(tlv_user_identity.len(), MAX_USER_IDENTITY_LENGTH);
+        assert_eq!(tlv_user_identity.as_str(), expected);
     }
 }

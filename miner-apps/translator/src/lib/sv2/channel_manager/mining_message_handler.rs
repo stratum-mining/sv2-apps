@@ -708,7 +708,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
         warn!("Received: {} ❌", m);
-        let error_code = m.error_code.as_utf8_or_hex();
+        let error_code = m.error_code.as_str();
 
         let key = if self.mode.is_aggregated() {
             AGGREGATED_CHANNEL_ID
@@ -718,7 +718,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
 
         // if None, the channel may be closed/missing, so we ignore this accounting update
         self.extended_channels.with_mut(&key, |ch| {
-            ch.on_share_rejection(&error_code);
+            ch.on_share_rejection(error_code);
         });
 
         Ok(())

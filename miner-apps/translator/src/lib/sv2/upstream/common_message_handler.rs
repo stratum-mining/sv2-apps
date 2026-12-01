@@ -68,10 +68,13 @@ impl HandleCommonMessagesFromServerOwnedAsync for Upstream {
         info!("Received: {}", msg);
         // A host tProxy cannot use is handled like an unreachable one: tProxy moves on to the
         // configured upstreams.
-        let new_host = std::str::from_utf8(msg.new_host.as_bytes())
-            .ok()
-            .filter(|host| !host.chars().any(|c| c.is_whitespace() || c.is_control()))
-            .ok_or(TproxyError::fallback(TproxyErrorKind::InvalidReconnectHost))?;
+        let new_host = msg.new_host.as_str();
+        if new_host
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(TproxyError::fallback(TproxyErrorKind::InvalidReconnectHost));
+        }
 
         // The spec forbids reconnecting to a server signed by a different authority key, so the
         // new endpoint keeps this upstream's key, as well as its user identity.
@@ -203,10 +206,8 @@ mod tests {
     async fn reconnect_to_an_unusable_host_falls_back() {
         let mut upstream = upstream();
 
-        for new_host in [
-            Str0255Owned::new(vec![0xff, 0xfe]).unwrap(),
-            "pool .example".try_into().unwrap(),
-        ] {
+        for new_host in ["pool .example", " pool.example", "pool.example "] {
+            let new_host = Str0255Owned::try_from(new_host).unwrap();
             let error = upstream
                 .handle_reconnect(None, reconnect(new_host, 4444), None)
                 .await

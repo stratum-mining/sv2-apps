@@ -232,10 +232,10 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
         // An error answers the request as finally as a success does, and its template goes with
         // it.
         self.take_requested_template(msg.template_id)?;
-        let error_code = msg.error_code.as_utf8_or_hex();
+        let error_code = msg.error_code.as_str();
 
         if matches!(
-            error_code.as_str(),
+            error_code,
             ERROR_CODE_REQUEST_TRANSACTION_DATA_TEMPLATE_ID_NOT_FOUND
                 | ERROR_CODE_REQUEST_TRANSACTION_DATA_STALE_TEMPLATE_ID
         ) {

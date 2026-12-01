@@ -131,7 +131,7 @@ async fn test_extension_negotiation_with_tlv_in_submit_shares() {
     let open_channel_msg = pool_translator_sniffer.next_message_from_downstream();
     match open_channel_msg {
         Some((_, AnyMessageOwned::Mining(MiningOwned::OpenExtendedMiningChannel(msg)))) => {
-            let user_identity = msg.user_identity.as_utf8_or_hex();
+            let user_identity = msg.user_identity.as_str();
             assert_eq!(user_identity, "user_identity.miner1".to_string());
         }
         msg => panic!("received unexpected message: {msg:?}"),

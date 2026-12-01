@@ -13,7 +13,7 @@ use async_channel::{Receiver, Sender, unbounded};
 use stratum_apps::{
     fallback_coordinator::FallbackCoordinator,
     payout::PayoutMode,
-    stratum_core::parsers_sv2::MiningOwned,
+    stratum_core::{binary_sv2::Str0255Owned, parsers_sv2::MiningOwned},
     sync::SharedLock,
     task_manager::TaskManager,
     utils::types::{GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS, InboundFrame, OutboundFrame},
@@ -185,6 +185,17 @@ impl TranslatorRuntime<Init> {
             .map_err(|e| TproxyErrorKind::General(format!("Invalid downstream address: {e}")))?;
 
         let listen_addr = SocketAddr::new(downstream_addr_ip, translator.config.downstream_port);
+
+        // The user_identity goes on the wire as a STR0_255, so reject a value it can't hold here
+        // instead of failing later when the channel is opened.
+        for upstream in &translator.config.upstreams {
+            Str0255Owned::try_from(upstream.user_identity.as_str()).map_err(|_| {
+                TproxyErrorKind::InvalidUserIdentity(format!(
+                    "user_identity `{}` must be printable ASCII and at most 255 bytes",
+                    upstream.user_identity.escape_default()
+                ))
+            })?;
+        }
 
         let upstream_addresses = translator
             .config
