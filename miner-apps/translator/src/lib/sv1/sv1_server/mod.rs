@@ -4862,6 +4862,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn submit_failing_a_session_check_returns_code_20_and_is_not_forwarded() {
+        let (server, _to_server, from_server) = server_with_channels(true);
+        let (_events, responses) =
+            register_test_downstream_with_sv1_receiver(&server, 7, Some(9), 100.0, false);
+        let job = test_sv1_notify("1", false);
+        with_test_jobs(&server, AGGREGATED_CHANNEL_ID, |jobs| {
+            jobs.activate(
+                job.job_id.clone(),
+                StoredSv1Job::upstream(job.clone()),
+                false,
+            );
+        });
+        server
+            .downstreams
+            .with(&7, |downstream| {
+                downstream
+                    .downstream_data
+                    .with(|data| {
+                        data.job_validation_contexts.activate(
+                            job.job_id.clone(),
+                            Sv1JobValidationContext {
+                                extranonce: vec![1, 2, 3, 4].try_into().unwrap(),
+                                extranonce2_len: 16,
+                                target: Target::from_le_bytes([0xff; 32]),
+                            },
+                            false,
+                        );
+                        data.session_state = Sv1SessionState::Ready;
+                        data.sv1_username = "worker".to_string();
+                        data.extranonce2_len = 16;
+                        data.version_rolling_mask = Some(HexU32Be(0x1fffe000));
+                    })
+                    .unwrap();
+            })
+            .unwrap();
+        let submit = |extranonce2: String, version_bits: &str| {
+            serde_json::from_value(serde_json::json!({
+                "id": 4,
+                "method": "mining.submit",
+                "params": ["worker", "1", extranonce2, "00000001", "00000000", version_bits]
+            }))
+            .unwrap()
+        };
+
+        for (extranonce2, version_bits) in [
+            // An extranonce2 that is not the size assigned to the miner.
+            ("00".repeat(8), "00002000"),
+            // Version bits outside the negotiated mask.
+            ("00".repeat(16), "00000020"),
+        ] {
+            receive_request(&server, submit(extranonce2, version_bits))
+                .await
+                .unwrap();
+            let json_rpc::Message::Response(response) = responses.try_recv().unwrap() else {
+                panic!("expected mining.submit error response");
+            };
+            assert_eq!(response.id, Some(Id::from(4u64)));
+            assert_eq!(response.result.unwrap_err().code, 20, "{version_bits}");
+            assert!(from_server.is_empty());
+        }
+
+        // The same submit is accepted and forwarded once it passes both checks.
+        receive_request(&server, submit("00".repeat(16), "00002000"))
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(responses.try_recv().unwrap()).unwrap(),
+            serde_json::json!({"id": 4, "result": true, "error": null})
+        );
+        let (message, _) = from_server.try_recv().unwrap();
+        assert!(matches!(message, MiningOwned::SubmitSharesExtended(_)));
+    }
+
+    #[tokio::test]
     async fn configure_answers_only_the_requested_extensions() {
         let granted = serde_json::json!({
             "version-rolling": true,
