@@ -599,8 +599,9 @@ impl BitcoinCoreSv2JDP {
 /// The list must be short enough to fit in a block and must not name the same transaction twice,
 /// which is what keeps a 32-byte identifier from expanding into repeated copies of one cached
 /// transaction. Every supplied transaction must in turn be an ordinary transaction the list names,
-/// and must be supplied at most once. Wtxids are recomputed here, so a transaction can only ever
-/// be staged under the identifier it actually hashes to.
+/// one that spends at least one input and is not a coinbase, and must be supplied at most once.
+/// Wtxids are recomputed here, so a transaction can only ever be staged under the identifier it
+/// actually hashes to.
 ///
 /// Returns `None` if the declaration breaks any of those rules, logging what broke and why. Both
 /// checks run before the caller looks anything up, so a rejected declaration never clones a cached
@@ -632,6 +633,13 @@ fn stage_missing_txs(
     for tx in missing_txs {
         let wtxid = tx.compute_wtxid();
 
+        // No block can contain a transaction without inputs, and one serializes with the SegWit
+        // marker but no witness data, which Bitcoin Core refuses to deserialize: `checkBlock`
+        // would throw on the assembled block instead of answering.
+        if tx.input.is_empty() {
+            warn!(%wtxid, "Rejecting DeclareMiningJob: supplied transaction has no inputs");
+            return None;
+        }
         if tx.is_coinbase() {
             warn!(%wtxid, "Rejecting DeclareMiningJob: supplied transaction is a coinbase");
             return None;

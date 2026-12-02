@@ -11,6 +11,8 @@
 //! - `DeclareMiningJob` rejects a coinbase that does not carry exactly one input, without tearing
 //!   down the IPC connection.
 //! - `DeclareMiningJob` rejects client-supplied transactions the declaration did not ask for.
+//! - `DeclareMiningJob` rejects a client-supplied transaction that has no inputs, without tearing
+//!   down the IPC connection.
 //! - `DeclareMiningJob` keeps asking for the transactions an incomplete response left out, without
 //!   retaining the ones it did supply.
 //! - `DeclareMiningJob` rejects a declaration that repeats a wtxid, lists more transactions than a
@@ -138,9 +140,10 @@ async fn assert_jdp_io_integration_for_version(version: BitcoinCoreVersion) {
     .await;
 
     // Execute all JDP paths against the same live runtime to keep this test fully end-to-end.
-    // The malformed-coinbase path runs first on purpose: every scenario after it doubles as
-    // proof that rejecting it did not tear down the IPC connection.
+    // The zero-input paths run first on purpose: every scenario after them doubles as proof
+    // that rejecting them did not tear down the IPC connection.
     assert_jdp_invalid_coinbase_input_scenario(&incoming_sender).await;
+    assert_jdp_zero_input_supplied_tx_scenario(&incoming_sender, coinbase_tx.clone()).await;
 
     let missing_wtxid = Wtxid::from_byte_array([0x42; 32]);
     assert_jdp_missing_transactions_scenario(&incoming_sender, coinbase_tx.clone(), missing_wtxid)
@@ -273,7 +276,7 @@ async fn assert_jdp_stale_chain_tip_scenario(
 async fn assert_jdp_invalid_coinbase_input_scenario(incoming_sender: &Sender<JdRequest>) {
     let response = send_declare_mining_job_and_recv_response(
         incoming_sender,
-        build_zero_input_coinbase_tx(),
+        build_zero_input_tx(),
         vec![],
         vec![],
         "jdp/invalid-coinbase-tx-input",
@@ -382,6 +385,35 @@ async fn assert_jdp_supplied_txs_must_match_declaration(
             ),
             response => panic!("expected Error(invalid-job) ({path_name}), got: {response:?}"),
         }
+    }
+}
+
+/// A client-supplied transaction with no inputs must be rejected before block assembly, even
+/// though the declaration named it.
+///
+/// It serializes with the SegWit marker and no witness data, which Bitcoin Core refuses to
+/// deserialize, so `checkBlock` would throw on a block carrying it instead of answering.
+async fn assert_jdp_zero_input_supplied_tx_scenario(
+    incoming_sender: &Sender<JdRequest>,
+    coinbase_tx: Transaction,
+) {
+    let zero_input_tx = build_zero_input_tx();
+
+    let response = send_declare_mining_job_and_recv_response(
+        incoming_sender,
+        coinbase_tx,
+        vec![zero_input_tx.compute_wtxid()],
+        vec![zero_input_tx],
+        "jdp/zero-input-supplied-tx",
+    )
+    .await;
+
+    match response {
+        JdResponse::Error { error_code, .. } => assert_eq!(
+            error_code, ERROR_CODE_DECLARE_MINING_JOB_INVALID_JOB,
+            "expected invalid-job for a zero-input supplied transaction"
+        ),
+        response => panic!("expected Error(invalid-job), got: {response:?}"),
     }
 }
 
@@ -802,7 +834,7 @@ fn coinbase_script_sig_for_height(height: u32) -> ScriptBuf {
     ScriptBuf::from_bytes(script)
 }
 
-fn build_zero_input_coinbase_tx() -> Transaction {
+fn build_zero_input_tx() -> Transaction {
     Transaction {
         version: TxVersion::TWO,
         lock_time: LockTime::ZERO,
