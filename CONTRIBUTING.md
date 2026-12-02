@@ -21,6 +21,7 @@ All types of contributions are encouraged and valued. See the [Table of Contents
 - [I Want To Contribute](#i-want-to-contribute)
   - [Project Structure](#project-structure)
   - [Contribution workflow](#contribution-workflow)
+  - [Companion PRs for stratum changes](#companion-prs-for-stratum-changes)
   - [Monitoring API Schema](#monitoring-api-schema)
   - [Your First Code Contribution](#your-first-code-contribution)
   
@@ -119,6 +120,41 @@ The SRI project follows an open contributor model, where anyone is welcome to co
 7. **Merge and Close**
 
     Once your pull request has been approved and all discussions have been resolved, a project maintainer will merge your changes into the `main` branch. Your contribution will then be officially part of the project. The pull request will be closed, marking the completion of your contribution.
+
+### Companion PRs for stratum changes
+
+This repository builds against the `main` branch of [`stratum`](https://github.com/stratum-mining/stratum), through the `stratum-core` crate. A `stratum` PR that breaks an API used here needs a companion PR on this repository that adapts the applications, and the two are reviewed and merged together (see [Changes that break sv2-apps](https://github.com/stratum-mining/stratum/blob/main/CONTRIBUTING.md#changes-that-break-sv2-apps) on the `stratum` contributing guide).
+
+Until the `stratum` PR is merged, `stratum` `main` does not have the change the companion PR depends on, so the companion PR needs a temporary commit on top that builds `stratum-core` from the branch of the `stratum` PR:
+
+1. Append the following to the root `Cargo.toml`, as the last thing in the file, with the fork and the branch of the `stratum` PR:
+
+    ```toml
+    # Override dependencies with local paths
+    # Temporary: builds against the companion stratum PR's branch until it lands upstream.
+    [patch."https://github.com/stratum-mining/stratum"]
+    stratum-core = { git = "https://github.com/<user>/stratum", branch = "<branch>" }
+    ```
+
+    Keep the first comment line as it is and leave no empty line inside the block: the Integration Tests workflow on `stratum` removes everything from that line down to the next empty line before adding a patch of its own. Leave the `stratum-core` entries in `stratum-apps/Cargo.toml` and `bitcoin-core-sv2/Cargo.toml` untouched, since that patch only applies while they point at `stratum-mining/stratum`. The branch has to be on a fork: cargo refuses a patch that points back at `stratum-mining/stratum`.
+2. Run `cargo update -p stratum-core`, and commit `Cargo.toml` and `Cargo.lock` on their own, with a message that says the commit is temporary, e.g. `TEMP: point stratum-core to companion PR branch <branch>`.
+3. `Cargo.lock` pins one commit of that branch and CI builds with `--locked`, so repeat step 2 and amend the temporary commit every time the `stratum` branch changes.
+
+`semver-check` fails for as long as the temporary commit is in place, whenever the companion PR uses something that only the `stratum` branch has. It builds each crate outside the workspace, where the `[patch]` above does not apply, so it compiles against `stratum` `main`. It gets its first real run once the temporary commit is dropped.
+
+The two PRs point at each other from their descriptions. On the companion PR here, add:
+
+```
+companion https://github.com/stratum-mining/stratum/pull/<number>
+```
+
+and on the `stratum` PR, written exactly like this, since the Integration Tests workflow over there searches the description for it:
+
+```
+companion https://github.com/stratum-mining/sv2-apps/pull/<number>
+```
+
+Integration Tests has to pass on both PRs before either of them is merged. A push here does not re-run it on the `stratum` PR, so a run over there that started before the last push here does not count. The `stratum` PR is merged first. Then drop the temporary commit, run `cargo update -p stratum-core` so that `Cargo.lock` points at `stratum` `main` again, and commit the result, e.g. as `chore(deps): update stratum-core to <short sha>`. The companion PR is merged right after.
 
 ### Monitoring API Schema
 
