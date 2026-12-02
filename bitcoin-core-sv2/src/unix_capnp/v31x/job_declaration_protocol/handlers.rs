@@ -4,6 +4,7 @@ use crate::{
     runtime_api::job_declaration_protocol::io::{JdResponse, ValidationContext},
     unix_capnp::v31x::job_declaration_protocol::{BitcoinCoreSv2JDP, mempool::ResolveError},
 };
+use bitcoin_capnp_types_v31::capnp;
 use std::collections::{HashMap, HashSet};
 use stratum_core::{
     bitcoin::{
@@ -86,8 +87,8 @@ impl BitcoinCoreSv2JDP {
 
             // A coinbase must carry exactly one input. Reject anything else before assembling
             // the block: a zero-input coinbase re-serializes into bytes Bitcoin Core's
-            // deserializer reads as a SegWit marker ("Superfluous witness record"), which comes
-            // back as a capnp remote exception and tears down the whole IPC connection.
+            // deserializer reads as a SegWit marker ("Superfluous witness record"), so
+            // `checkBlock` would throw instead of answering.
             if coinbase_tx.input.len() != 1 {
                 warn!(
                     "Rejecting DeclareMiningJob: declared coinbase has {} inputs, expected exactly 1",
@@ -251,8 +252,17 @@ impl BitcoinCoreSv2JDP {
                         error_code: ERROR_CODE_DECLARE_MINING_JOB_INTERNAL_ERROR,
                         validation_context: initial_validation_context,
                     });
-                    warn!("Terminating Sv2 Bitcoin Core IPC Connection");
-                    self.cancellation_token.cancel();
+                    // The block is built from what a client declared, so an exception Bitcoin
+                    // Core throws while checking it, which arrives as `Failed`, only fails this
+                    // declaration. Any other kind says the request could not be served at all.
+                    if e.kind == capnp::ErrorKind::Failed {
+                        warn!(
+                            "Treating the checkBlock failure as a Bitcoin Core exception; not terminating the IPC connection"
+                        );
+                    } else {
+                        warn!("Terminating Sv2 Bitcoin Core IPC Connection");
+                        self.cancellation_token.cancel();
+                    }
                     return;
                 }
             };

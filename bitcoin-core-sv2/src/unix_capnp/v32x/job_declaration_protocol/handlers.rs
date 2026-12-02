@@ -6,6 +6,7 @@ use crate::{
         BitcoinCoreSv2JDP, error::BitcoinCoreSv2JDPError,
     },
 };
+use bitcoin_capnp_types_v32::capnp;
 use std::collections::{HashMap, HashSet};
 use stratum_core::{
     bitcoin::{
@@ -104,8 +105,8 @@ impl BitcoinCoreSv2JDP {
 
         // A coinbase must carry exactly one input. Reject anything else before assembling the
         // block: a zero-input coinbase re-serializes into bytes Bitcoin Core's deserializer reads
-        // as a SegWit marker ("Superfluous witness record"), which comes back as a capnp remote
-        // exception and tears down the whole IPC connection.
+        // as a SegWit marker ("Superfluous witness record"), so `checkBlock` would throw instead
+        // of answering.
         if coinbase_tx.input.len() != 1 {
             warn!(
                 "Rejecting DeclareMiningJob: declared coinbase has {} inputs, expected exactly 1",
@@ -175,8 +176,24 @@ impl BitcoinCoreSv2JDP {
                     error_code: ERROR_CODE_DECLARE_MINING_JOB_INTERNAL_ERROR,
                     validation_context: initial_validation_context,
                 });
-                warn!("Terminating Sv2 Bitcoin Core IPC Connection");
-                self.cancellation_token.cancel();
+                // The lookup names what a client declared, so an exception Bitcoin Core throws
+                // while serving it, which arrives as `Failed`, only fails this declaration. An
+                // error raised locally while building the request or reading the answer is the
+                // same variant, so a `Failed` one is scoped the same way. Any other kind says
+                // the request could not be served at all, and an answer that does not hold the
+                // transactions asked for says the same of the node.
+                let core_threw = matches!(
+                    &e,
+                    BitcoinCoreSv2JDPError::CapnpError(e) if e.kind == capnp::ErrorKind::Failed
+                );
+                if core_threw {
+                    warn!(
+                        "Treating the transaction lookup failure as a Bitcoin Core exception; not terminating the IPC connection"
+                    );
+                } else {
+                    warn!("Terminating Sv2 Bitcoin Core IPC Connection");
+                    self.cancellation_token.cancel();
+                }
                 return;
             }
         };
@@ -271,8 +288,17 @@ impl BitcoinCoreSv2JDP {
                         error_code: ERROR_CODE_DECLARE_MINING_JOB_INTERNAL_ERROR,
                         validation_context: initial_validation_context,
                     });
-                    warn!("Terminating Sv2 Bitcoin Core IPC Connection");
-                    self.cancellation_token.cancel();
+                    // The block is built from what a client declared, so an exception Bitcoin
+                    // Core throws while checking it, which arrives as `Failed`, only fails this
+                    // declaration. Any other kind says the request could not be served at all.
+                    if e.kind == capnp::ErrorKind::Failed {
+                        warn!(
+                            "Treating the checkBlock failure as a Bitcoin Core exception; not terminating the IPC connection"
+                        );
+                    } else {
+                        warn!("Terminating Sv2 Bitcoin Core IPC Connection");
+                        self.cancellation_token.cancel();
+                    }
                     return;
                 }
             };

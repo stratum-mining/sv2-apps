@@ -20,6 +20,10 @@
 //! - `PushSolution` propagates a solved block to Bitcoin Core, which only v32.x can do.
 //! - bootstrap gives way to cancellation while a peer that accepted the connection never answers.
 //!
+//! Not covered: a declaration Bitcoin Core throws on is answered `internal-error` with the IPC
+//! connection left up, but no known declaration the runtime passes on to Bitcoin Core makes it
+//! throw, so no scenario here reaches those arms.
+//!
 //! File structure:
 //! - top: version-specific `#[tokio::test]` wrappers.
 //! - bottom: shared version-agnostic harness/helpers.
@@ -271,8 +275,7 @@ async fn assert_jdp_stale_chain_tip_scenario(
 /// A coinbase that does not carry exactly one input must be rejected before block assembly.
 ///
 /// A zero-input coinbase re-serializes into bytes Bitcoin Core's deserializer reads as a SegWit
-/// marker, so letting it reach `checkBlock` yields a capnp remote exception, which the handler
-/// answers with `internal-error` and follows by cancelling the whole IPC connection.
+/// marker, so `checkBlock` would throw on a block carrying it instead of answering.
 async fn assert_jdp_invalid_coinbase_input_scenario(incoming_sender: &Sender<JdRequest>) {
     let response = send_declare_mining_job_and_recv_response(
         incoming_sender,
