@@ -39,7 +39,9 @@ pub struct MinerTelemetry {
     pub average_temperature_c: Option<f64>,
     /// Total miner system uptime in seconds.
     pub uptime_secs: Option<u64>,
-    /// Whether the miner reports that hashing is currently running.
+    /// Whether mining is enabled on the miner, as far as its firmware reports it: `false` when the
+    /// miner is paused, stopped or sleeping. It can be `true` while the reported hashrate is zero,
+    /// and it is always `true` for firmwares that expose no such state.
     pub is_mining: Option<bool>,
 }
 
@@ -96,11 +98,19 @@ const MINER_TELEMETRY_EXCLUDED_FIELDS: &[DataField] = &[
     DataField::ExpectedHashrate,
     DataField::Fans,
     DataField::PsuFans,
+    DataField::Psus,
     DataField::FluidTemperature,
+    DataField::OutletFluidTemperature,
+    DataField::TuningPercent,
     DataField::TuningTarget,
+    DataField::TuningCapabilities,
     DataField::LightFlashing,
     DataField::Messages,
     DataField::Pools,
+    DataField::BestShare,
+    DataField::SessionBestShare,
+    DataField::OperatingState,
+    DataField::DevFeeConnected,
 ];
 
 /// Collects miner telemetry and discovers miner management interfaces on configured LAN ranges.
@@ -426,6 +436,7 @@ mod tests {
             }),
             accepted_shares: None,
             rejected_shares: None,
+            last_share_time: None,
             active,
             alive: None,
             user: Some(user.to_string()),

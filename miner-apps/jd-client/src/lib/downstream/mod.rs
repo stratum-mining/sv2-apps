@@ -212,6 +212,36 @@ impl Downstream {
         }
     }
 
+    // A downstream with no connection behind it, for tests that need one registered with the
+    // channel manager.
+    #[cfg(test)]
+    pub(crate) fn for_test(downstream_id: DownstreamId, group_channel: GroupChannel) -> Self {
+        let (channel_manager_sender, _) = unbounded();
+        let (_, channel_manager_receiver) = unbounded();
+        let (downstream_sender, _) = unbounded();
+        let (_, downstream_receiver) = unbounded();
+        Downstream {
+            downstream_io: DownstreamIo {
+                channel_manager_sender,
+                channel_manager_receiver,
+                downstream_sender,
+                downstream_receiver,
+            },
+            #[cfg(feature = "monitoring")]
+            client_kind: SharedLock::new(Sv2ClientKind::Unknown),
+            require_std_job: Arc::new(AtomicBool::new(false)),
+            group_channel: SharedLock::new(group_channel),
+            extended_channels: SharedMap::new(),
+            standard_channels: SharedMap::new(),
+            channel_id_factory: Arc::new(AtomicU32::new(1)),
+            negotiated_extensions: SharedLock::new(Vec::new()),
+            supported_extensions: Vec::new(),
+            required_extensions: Vec::new(),
+            downstream_id,
+            downstream_cancellation_token: CancellationToken::new(),
+        }
+    }
+
     /// Starts the downstream loop.
     ///
     /// Responsibilities:
@@ -263,6 +293,19 @@ impl Downstream {
                     res = self_clone_1.handle_downstream_message() => {
                         if let Err(e) = res {
                             error!(?e, "Error handling downstream message for {downstream_id}");
+                            // A cancelled connection's writer drops the frames still queued, so a
+                            // downstream refused for leaving out a required extension keeps its
+                            // connection for a second, until its RequestExtensionsError has gone
+                            // out, as a refused SetupConnection does. The wait runs here, once the
+                            // select! has picked this branch, because the select! drops a branch
+                            // still waiting as soon as the channel manager sends this downstream a
+                            // message.
+                            if matches!(
+                                e.kind,
+                                JDCErrorKind::ClientDoesNotSupportRequiredExtensions(_)
+                            ) {
+                                tokio::time::sleep(Duration::from_secs(1)).await;
+                            }
                             if let LoopControl::Break = self.handle_error_action(
                                 "Downstream::handle_downstream_message",
                                 &e,

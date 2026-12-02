@@ -18,6 +18,7 @@ use std::{
     sync::PoisonError,
 };
 use stratum_apps::{
+    coinbase_output_constraints::CoinbaseOutputConstraintsError,
     network_helpers,
     stratum_core::{
         binary_sv2, bitcoin,
@@ -39,7 +40,7 @@ use stratum_apps::{
     },
     utils::types::{
         CanDisconnect, CanFallback, CanShutdown, DownstreamId, ExtensionType, JobId, MessageType,
-        RequestId, VardiffKey,
+        VardiffKey,
     },
 };
 use tokio::time::error::Elapsed;
@@ -202,14 +203,10 @@ pub enum JDCErrorKind {
     InvalidSocketAddress(String),
     /// Timeout error
     Timeout,
-    /// Declared job corresponding to request Id not found.
-    LastDeclareJobNotFound(RequestId),
     /// No active job with job id
     ActiveJobNotFound(JobId),
     /// Downstream not found with downstream ID
     DownstreamNotFound(DownstreamId),
-    /// No mining job token queued for work that needs one
-    MiningJobTokenNotFound,
     /// Future template not present
     FutureTemplateNotPresent,
     /// Last new prevhash not found
@@ -222,14 +219,24 @@ pub enum JDCErrorKind {
     FrameConversionError,
     /// Failed to create custom Job
     FailedToCreateCustomJob,
+    /// Failed to build a job declaration
+    FailedToDeclareJob,
     /// Allocate Mining job token coinbase output error
     AllocateMiningJobTokenSuccessCoinbaseOutputsError,
-    /// Channel manager has bad coinbase outputs.
-    ChannelManagerHasBadCoinbaseOutputs,
+    /// `AllocateMiningJobToken.Success` hands out no coinbase output.
+    AllocateMiningJobTokenSuccessNoCoinbaseOutputs,
+    /// `AllocateMiningJobToken.Success` hands out a coinbase output with a nonzero value.
+    AllocateMiningJobTokenSuccessCoinbaseOutputValue,
+    /// `AllocateMiningJobToken.Success` hands out coinbase outputs too big for a job's coinbase.
+    AllocateMiningJobTokenSuccessCoinbaseOutputsTooLarge,
+    /// Coinbase outputs need more room than `CoinbaseOutputConstraints` can reserve.
+    CoinbaseOutputConstraints(CoinbaseOutputConstraintsError),
     /// Extranonce size is too large
     ExtranonceSizeTooLarge,
     /// Extranonce size is too small
     ExtranonceSizeTooSmall,
+    /// An upstream opened a channel with a target easier than the requested `max_target`.
+    InitialTargetAboveMaxTarget,
     /// Could not create group channel
     FailedToCreateGroupChannel(GroupChannelError),
     ///Channel Errors
@@ -246,6 +253,8 @@ pub enum JDCErrorKind {
     RequiredExtensionsNotSupported(Vec<u16>),
     /// Server requires extensions that the translator doesn't support
     ServerRequiresUnsupportedExtensions(Vec<u16>),
+    /// Client does not support required extensions
+    ClientDoesNotSupportRequiredExtensions(Vec<u16>),
     /// BitcoinCoreSv2TDP cancellation token activated
     BitcoinCoreSv2TDPCancellationTokenActivated,
     /// Failed to create BitcoinCoreSv2TDP tokio runtime
@@ -270,8 +279,6 @@ pub enum JDCErrorKind {
     CustomJobError,
     /// Could not initiate subsystem
     CouldNotInitiateSystem,
-    /// Invalid key
-    InvalidKey,
     /// Upstream not found
     UpstreamNotFound,
     /// Cannot determine Bitcoin data directory
@@ -309,9 +316,6 @@ impl fmt::Display for JDCErrorKind {
             BitcoinEncodeError(_) => write!(f, "Error generated during encoding"),
             InvalidSocketAddress(s) => write!(f, "Invalid socket address: {s}"),
             Timeout => write!(f, "Time out error"),
-            LastDeclareJobNotFound(request_id) => {
-                write!(f, "last declare job not found for request id: {request_id}")
-            }
             ActiveJobNotFound(request_id) => {
                 write!(f, "Active Job not found for request_id: {request_id}")
             }
@@ -320,9 +324,6 @@ impl fmt::Display for JDCErrorKind {
                     f,
                     "Downstream not found with downstream_id: {downstream_id}"
                 )
-            }
-            MiningJobTokenNotFound => {
-                write!(f, "No mining job token queued for work that needs one")
             }
             FutureTemplateNotPresent => {
                 write!(f, "Future template not present")
@@ -342,21 +343,44 @@ impl fmt::Display for JDCErrorKind {
             FailedToCreateCustomJob => {
                 write!(f, "failed to create custom job")
             }
+            FailedToDeclareJob => {
+                write!(f, "failed to build job declaration")
+            }
             AllocateMiningJobTokenSuccessCoinbaseOutputsError => {
                 write!(
                     f,
                     "AllocateMiningJobToken.Success coinbase outputs are not deserializable"
                 )
             }
-            ChannelManagerHasBadCoinbaseOutputs => {
-                write!(f, "Channel Manager coinbase outputs are not deserializable")
+            AllocateMiningJobTokenSuccessNoCoinbaseOutputs => {
+                write!(
+                    f,
+                    "AllocateMiningJobToken.Success hands out no coinbase output"
+                )
             }
+            AllocateMiningJobTokenSuccessCoinbaseOutputsTooLarge => {
+                write!(
+                    f,
+                    "AllocateMiningJobToken.Success hands out coinbase outputs too big for a job's coinbase"
+                )
+            }
+            AllocateMiningJobTokenSuccessCoinbaseOutputValue => {
+                write!(
+                    f,
+                    "AllocateMiningJobToken.Success hands out a coinbase output with a nonzero value"
+                )
+            }
+            CoinbaseOutputConstraints(e) => write!(f, "{e}"),
             ExtranonceSizeTooLarge => {
                 write!(f, "Extranonce size too large")
             }
             ExtranonceSizeTooSmall => {
                 write!(f, "Extranonce size too small")
             }
+            InitialTargetAboveMaxTarget => write!(
+                f,
+                "upstream opened a channel with a target easier than the requested max_target"
+            ),
             FailedToCreateGroupChannel(e) => {
                 write!(f, "Failed to create group channel: {e:?}")
             }
@@ -396,6 +420,12 @@ impl fmt::Display for JDCErrorKind {
                     "Server requires extensions that the translator doesn't support: {extensions:?}"
                 )
             }
+            ClientDoesNotSupportRequiredExtensions(extensions) => {
+                write!(
+                    f,
+                    "Client does not support required extensions: {extensions:?}"
+                )
+            }
             BitcoinCoreSv2TDPCancellationTokenActivated => {
                 write!(f, "BitcoinCoreSv2TDP cancellation token activated")
             }
@@ -420,7 +450,6 @@ impl fmt::Display for JDCErrorKind {
             CloseChannel => write!(f, "channel closed by upstream"),
             CustomJobError => write!(f, "Custom job not acknowledged"),
             CouldNotInitiateSystem => write!(f, "Could not initiate subsystem"),
-            InvalidKey => write!(f, "Invalid key used during noise handshake"),
             UpstreamNotFound => write!(f, "Upstream not found"),
             InvalidBitcoinDataDir => write!(
                 f,

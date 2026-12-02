@@ -21,12 +21,12 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
+    time::Instant,
 };
 use stratum_apps::{
     bitcoin_core_sv2::CancellationToken,
     config_helpers::CoinbaseRewardScript,
-    key_utils::{Secp256k1PublicKey, Secp256k1SecretKey},
-    network_helpers::accept_noise_connection,
+    network_helpers::{ResponderCredentials, accept_noise_connection},
     stratum_core::{
         handlers_sv2::HandleJobDeclarationMessagesFromClientOwnedAsync,
         mining_sv2::{
@@ -63,8 +63,10 @@ pub mod token_management;
 /// Shared JDP payload exchanged between Job Declarator and downstreams.
 type JobDeclarationMessage = (JobDeclarationOwned, Option<Vec<Tlv>>);
 
-/// Shared JDP payload sent from downstreams to Job Declarator, tagged with downstream id.
-type DownstreamJobDeclarationMessage = (DownstreamId, JobDeclarationOwned, Option<Vec<Tlv>>);
+/// Shared JDP payload sent from downstreams to Job Declarator, tagged with downstream id and
+/// with when the downstream received it.
+type DownstreamJobDeclarationMessage =
+    (DownstreamId, JobDeclarationOwned, Option<Vec<Tlv>>, Instant);
 
 /// The response produced by [`JobDeclarator::handle_set_custom_mining_job`].
 ///
@@ -115,6 +117,10 @@ pub struct JobDeclarator {
     coinbase_reward_script: CoinbaseRewardScript,
     downstream_clients: SharedMap<DownstreamId, Downstream>,
     downstream_id_factory: Arc<AtomicUsize>,
+    // When the downstream received the JDP message being handled. Messages wait in the fan-in
+    // channel until the ones ahead of them are handled, so this is earlier than when handling
+    // starts.
+    message_received_at: Instant,
 }
 
 /// Constructor of `JobDeclarator` with a pluggable [`JobValidationEngine`] backend.
@@ -144,6 +150,7 @@ impl JobDeclarator {
             coinbase_reward_script,
             downstream_clients: SharedMap::new(),
             downstream_id_factory: Arc::new(AtomicUsize::new(0)),
+            message_received_at: Instant::now(),
         })
     }
 }
@@ -181,9 +188,7 @@ impl JobDeclarator {
     #[allow(clippy::too_many_arguments)]
     pub async fn start_downstream_server(
         self,
-        authority_public_key: Secp256k1PublicKey,
-        authority_secret_key: Secp256k1SecretKey,
-        cert_validity_sec: u64,
+        credentials: ResponderCredentials,
         listening_address: SocketAddr,
         task_manager: Arc<TaskManager>,
         cancellation_token: CancellationToken,
@@ -191,6 +196,14 @@ impl JobDeclarator {
         required_extensions: Vec<u16>,
     ) -> JDSResult<(), error::JobDeclarator> {
         info!("Starting downstream server at {listening_address}");
+        let (static_public_key, certificate) = credentials.check().await.map_err(|e| {
+            JDSError::shutdown(crate::error::JDSErrorKind::InvalidConfig(e.to_string()))
+        })?;
+        info!(
+            static_public_key = %static_public_key,
+            not_valid_after = certificate.not_valid_after(),
+            "Noise server certificate loaded (not_valid_after is unix time)"
+        );
         let server = TcpListener::bind(listening_address)
             .await
             .map_err(|e| {
@@ -218,15 +231,11 @@ impl JobDeclarator {
                                 let task_manager_inner = task_manager_clone.clone();
                                 let supported_extensions_inner = supported_extensions.clone();
                                 let required_extensions_inner = required_extensions.clone();
+                                let credentials_inner = credentials.clone();
 
                                 task_manager_clone.spawn(async move {
                                     let noise_stream = tokio::select! {
-                                        result = accept_noise_connection(
-                                            stream,
-                                            authority_public_key,
-                                            authority_secret_key,
-                                            cert_validity_sec,
-                                        ) => {
+                                        result = accept_noise_connection(stream, &credentials_inner) => {
                                             match result {
                                                 Ok(r) => r,
                                                 Err(e) => {
@@ -277,6 +286,10 @@ impl JobDeclarator {
                             }
                             Err(e) => {
                                 error!(error = ?e, "Failed to accept new downstream connection");
+                                // accept() fails without consuming the pending connection when descriptors or
+                                // socket buffers run out, so the listener stays readable and an immediate retry
+                                // fails again. Pace the retries so the loop neither spins nor floods the log.
+                                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                             }
                         }
                     }
@@ -373,13 +386,14 @@ impl JobDeclarator {
     /// Receives and dispatches a single JDP message from the fan-in channel.
     async fn handle_jdp_message(&mut self) -> JDSResult<(), error::JobDeclarator> {
         let receiver = self.job_declarator_io.job_declarator_receiver.clone();
-        let (downstream_id, jd_message, tlv_fields) = match receiver.recv().await {
+        let (downstream_id, jd_message, tlv_fields, received_at) = match receiver.recv().await {
             Ok(msg) => msg,
             Err(e) => {
                 error!("Error receiving message: {:?}", e);
                 return Err(error::JDSError::shutdown(e));
             }
         };
+        self.message_received_at = received_at;
 
         self.handle_job_declaration_message_from_client(
             Some(downstream_id),
@@ -510,17 +524,23 @@ mod tests {
     use super::*;
     use job_validation::DeclareMiningJobResult;
     use std::sync::atomic::AtomicUsize;
-    use stratum_apps::stratum_core::job_declaration_sv2::{
-        DeclareMiningJobOwned, ProvideMissingTransactionsSuccessOwned, PushSolutionOwned,
+    use stratum_apps::{
+        stratum_core::job_declaration_sv2::{
+            DeclareMiningJobOwned, ERROR_CODE_DECLARE_MINING_JOB_MISSING_TXS,
+            ProvideMissingTransactionsSuccessOwned, PushSolutionOwned,
+        },
+        utils::types::RequestId,
     };
 
     /// Counts calls to `handle_set_custom_mining_job` so tests can tell "correctly rejected
     /// by the identity check" apart from "coincidentally failed for an unrelated reason" —
     /// e.g. a token that's never found returns the same error code via a different, earlier
-    /// branch, without the identity comparison ever running.
+    /// branch, without the identity comparison ever running. Counts `cleanup_declaration` calls
+    /// too, so a test can tell a refusal reached the validator.
     #[derive(Default)]
     struct CountingEngine {
         handle_set_custom_mining_job_calls: AtomicUsize,
+        cleanup_declaration_calls: AtomicUsize,
     }
 
     #[async_trait::async_trait]
@@ -553,6 +573,16 @@ mod tests {
         }
 
         fn cleanup_downstream(&self, _downstream_id: DownstreamId) {}
+
+        fn cleanup_declaration(
+            &self,
+            _downstream_id: DownstreamId,
+            _request_id: RequestId,
+            _allocated_token: JdToken,
+        ) {
+            self.cleanup_declaration_calls
+                .fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     fn dummy_set_custom_mining_job(
@@ -659,5 +689,29 @@ mod tests {
             1,
             "a matching identity must reach the validator exactly once"
         );
+    }
+
+    // A refusal the JDS makes without validating again releases the token and the validator's
+    // state for the declaration, and answers with the given code.
+    #[tokio::test]
+    async fn refusing_a_declaration_releases_its_token_and_validator_state() {
+        let engine = Arc::new(CountingEngine::default());
+        let jd = new_test_job_declarator(engine.clone()).await;
+        let token = jd.token_manager.allocate(0, "farm_01".to_string());
+
+        let refusal = jd.refuse_declaration(0, 7, token, ERROR_CODE_DECLARE_MINING_JOB_MISSING_TXS);
+
+        assert!(!jd.token_manager.is_allocated(token, 0));
+        assert_eq!(engine.cleanup_declaration_calls.load(Ordering::SeqCst), 1);
+        match refusal {
+            JobDeclarationOwned::DeclareMiningJobError(err) => {
+                assert_eq!(err.request_id, 7);
+                assert_eq!(
+                    err.error_code.as_utf8_or_hex(),
+                    ERROR_CODE_DECLARE_MINING_JOB_MISSING_TXS
+                );
+            }
+            other => panic!("expected DeclareMiningJobError, got {other:?}"),
+        }
     }
 }

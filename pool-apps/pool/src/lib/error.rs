@@ -7,6 +7,7 @@ use std::{
 use stratum_apps::stratum_core::parsers_sv2::MiningOwned;
 
 use stratum_apps::{
+    coinbase_output_constraints::CoinbaseOutputConstraintsError,
     stratum_core::{
         binary_sv2, bitcoin,
         channels_sv2::{
@@ -183,6 +184,8 @@ pub enum PoolErrorKind {
     FailedToCreateBitcoinCoreTokioRuntime,
     /// Failed to send CoinbaseOutputConstraints message
     FailedToSendCoinbaseOutputConstraints,
+    /// Coinbase outputs need more room than `CoinbaseOutputConstraints` can reserve.
+    CoinbaseOutputConstraints(CoinbaseOutputConstraintsError),
     /// BitcoinCoreSv2TDP cancellation token activated
     BitcoinCoreSv2TDPCancellationTokenActivated,
     /// Unsupported Protocol
@@ -197,8 +200,6 @@ pub enum PoolErrorKind {
     Configuration(String),
     /// Job not found
     JobNotFound,
-    /// Invalid Key
-    InvalidKey,
     ///Error when parsing the PayoutMode for Solo Mining Mode
     PayoutModeError(String),
     /// JDS error (from embedded Job Declaration Server)
@@ -277,6 +278,7 @@ impl std::fmt::Display for PoolErrorKind {
             FailedToSendCoinbaseOutputConstraints => {
                 write!(f, "Failed to send CoinbaseOutputConstraints message")
             }
+            CoinbaseOutputConstraints(e) => write!(f, "{e}"),
             BitcoinCoreSv2TDPCancellationTokenActivated => {
                 write!(f, "BitcoinCoreSv2TDP cancellation token activated")
             }
@@ -290,7 +292,6 @@ impl std::fmt::Display for PoolErrorKind {
             CouldNotInitiateSystem => write!(f, "Could not initiate subsystem"),
             Configuration(e) => write!(f, "Configuration error: {e}"),
             JobNotFound => write!(f, "Job not found"),
-            InvalidKey => write!(f, "Invalid key used during noise handshake"),
             PayoutModeError(e) => write!(f, "Unable to parse the PayoutMode: {e}"),
             Jds(e) => write!(f, "JDS error: {e:?}"),
             Timeout => write!(f, "Time out error"),

@@ -16,11 +16,9 @@ use std::{
     time::{Duration, Instant},
 };
 use stratum_apps::{
-    key_utils::{Secp256k1PublicKey, Secp256k1SecretKey},
     network_helpers::noise_connection::Connection,
     stratum_core::{
-        framing_sv2::framing::MessageFrame,
-        noise_sv2::{Initiator, Responder},
+        noise_sv2::Initiator,
         parsers_sv2::{
             AnyMessage, AnyMessageOwned, ExtensionsNegotiationOwned, ExtensionsOwned, IsSv2Message,
             Tlv, message_type_to_name, parse_message_frame_with_tlvs,
@@ -128,6 +126,9 @@ pub const PROCESS_READY_TIMEOUT: Duration = Duration::from_secs(30);
 /// intercept setup, so startup retains the original one-second delay until the role exposes an
 /// internal readiness signal.
 pub const ROLE_STARTUP_DELAY: Duration = Duration::from_secs(1);
+
+/// How long a test waits for a message that must never be sent.
+pub const ABSENCE_WINDOW: Duration = Duration::from_millis(2000);
 
 /// Joins `thread` once it finishes, panicking if it has not done so within `timeout`.
 pub async fn join_within<T>(thread: std::thread::JoinHandle<T>, timeout: Duration) -> T {
@@ -239,25 +240,21 @@ pub async fn wait_for_client(listen_socket: SocketAddr) -> tokio::net::TcpStream
     stream
 }
 
-pub async fn create_downstream(
+/// Performs the Noise handshake as the server on `stream`. Cancelling `cancellation_token` closes
+/// the connection.
+pub async fn handshake_as_server(
     stream: tokio::net::TcpStream,
+    cancellation_token: CancellationToken,
 ) -> Option<(Receiver<InboundFrame>, Sender<OutboundFrame>)> {
-    let pub_key = "9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72"
-        .to_string()
-        .parse::<Secp256k1PublicKey>()
-        .unwrap()
-        .into_bytes();
-    let prv_key = "mkDLTBBRxdBv998612qipDYoTK3YUrqLe8uWw7gu3iXbSrn2n"
-        .to_string()
-        .parse::<Secp256k1SecretKey>()
-        .unwrap()
-        .into_bytes();
-    let responder =
-        Responder::from_authority_kp(&pub_key, &prv_key, std::time::Duration::from_secs(10000))
-            .unwrap();
+    // The sniffer stands in for the server its client pins, so it presents what the servers
+    // under test present.
+    let responder = crate::test_responder_credentials()
+        .responder()
+        .await
+        .unwrap();
 
     if let Ok((receiver_from_client, sender_to_client)) =
-        Connection::accept::<OutboundFrame>(stream, responder, CancellationToken::new()).await
+        Connection::accept::<OutboundFrame>(stream, responder, cancellation_token).await
     {
         Some((receiver_from_client, sender_to_client))
     } else {
@@ -265,11 +262,20 @@ pub async fn create_downstream(
     }
 }
 
-pub async fn create_upstream(
+/// Performs the Noise handshake as the client on `stream`. Cancelling `cancellation_token` closes
+/// the connection.
+pub async fn handshake_as_client(
     stream: tokio::net::TcpStream,
+    cancellation_token: CancellationToken,
 ) -> Option<(Receiver<InboundFrame>, Sender<OutboundFrame>)> {
-    let initiator = Initiator::without_pk().expect("This fn call can not fail");
-    Connection::connect::<OutboundFrame>(stream, initiator, CancellationToken::new())
+    // Every server the harness connects to presents a certificate from the test authority.
+    let initiator = Initiator::new(
+        crate::TEST_AUTHORITY_PUBLIC_KEY
+            .parse::<stratum_apps::key_utils::Secp256k1PublicKey>()
+            .expect("valid key")
+            .0,
+    );
+    Connection::connect::<OutboundFrame>(stream, initiator, cancellation_token)
         .await
         .ok()
 }
@@ -316,19 +322,15 @@ pub async fn recv_from_down_send_to_up(
                     continue;
                 }
                 InterceptAction::ReplaceMessage(intercept_message) => {
-                    let intercept_frame = MessageFrame::from_message(
-                        intercept_message.replacement_message.clone(),
-                        intercept_message.replacement_message.message_type(),
-                        0,
-                        false,
-                    )
-                    .expect("Failed to create the frame");
+                    let intercept_frame =
+                        OutboundFrame::from_message(intercept_message.replacement_message.clone())
+                            .expect("Failed to create the frame");
                     downstream_messages.add_message_with_tlvs(
                         intercept_message.replacement_message.message_type(),
                         intercept_message.replacement_message.clone(),
                         None,
                     );
-                    send.send(intercept_frame.into())
+                    send.send(intercept_frame)
                         .await
                         .map_err(|_| SnifferError::UpstreamClosed)?;
                     tracing::info!(
@@ -398,19 +400,15 @@ pub async fn recv_from_up_send_to_down(
                     continue;
                 }
                 InterceptAction::ReplaceMessage(intercept_message) => {
-                    let intercept_frame = MessageFrame::from_message(
-                        intercept_message.replacement_message.clone(),
-                        intercept_message.replacement_message.message_type(),
-                        0,
-                        false,
-                    )
-                    .expect("Failed to create the frame");
+                    let intercept_frame =
+                        OutboundFrame::from_message(intercept_message.replacement_message.clone())
+                            .expect("Failed to create the frame");
                     upstream_messages.add_message_with_tlvs(
                         intercept_message.replacement_message.message_type(),
                         intercept_message.replacement_message.clone(),
                         None,
                     );
-                    send.send(intercept_frame.into())
+                    send.send(intercept_frame)
                         .await
                         .map_err(|_| SnifferError::DownstreamClosed)?;
                     tracing::info!(
@@ -465,18 +463,20 @@ pub fn message_from_frame_with_tlvs(
     }
 
     // Fallback to standard parsing without TLV support
+    let Some((msg_type, message)) = try_message_from_frame(frame) else {
+        println!("Received frame with invalid payload or message type: {frame:?}");
+        panic!();
+    };
+    (msg_type, message, None)
+}
+
+/// Parses `frame` without TLV support, or returns `None` if its payload or message type is
+/// invalid.
+pub fn try_message_from_frame(frame: &mut InboundFrame) -> Option<(MsgType, AnyMessageOwned)> {
+    let header = frame.header();
     let mut payload = frame.payload().to_vec();
-    let message: Result<AnyMessage<'_>, _> = (header, payload.as_mut_slice()).try_into();
-    match message {
-        Ok(message) => {
-            let message = into_owned(message);
-            (header.msg_type(), message, None)
-        }
-        _ => {
-            println!("Received frame with invalid payload or message type: {frame:?}");
-            panic!();
-        }
-    }
+    let message: AnyMessage<'_> = (header, payload.as_mut_slice()).try_into().ok()?;
+    Some((header.msg_type(), into_owned(message)))
 }
 
 pub fn into_owned(m: AnyMessage<'_>) -> AnyMessageOwned {

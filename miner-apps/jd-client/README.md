@@ -71,11 +71,11 @@ The configuration file contains the following information:
 
 1. The downstream socket information, which includes the listening IP address (`downstream_address`) and port (`downstream_port`).
 2. The maximum and minimum protocol versions (`max_supported_version` and `min_supported_version`) with size as (`min_extranonce2_size`)
-3. The authentication keys used for the downstream connections (`authority_public_key`, `authority_secret_key`)
+3. The keys JDC presents to downstreams in the Noise handshake, see [Server keys](#server-keys).
 4. The `template_provider_type` section, which determines how the pool obtains block templates. There are two options:
    - `[template_provider_type.Sv2Tp]` - Connects to an SV2 Template Provider, with the following parameters:
      - `address` - The Template Provider's network address
-     - `public_key` - (Optional) The TP's authority public key for connection verification
+     - `public_key` - The TP's authority public key, which its certificate must verify against
    - `[template_provider_type.BitcoinCoreIpc]` - Connects directly to Bitcoin Core via IPC, with the following parameters:
      - `version` - Required Bitcoin Core IPC schema major version (`30` or `31`, any other value fails startup)
      - `network` - Bitcoin network (mainnet, testnet4, signet, regtest) for determining socket path
@@ -83,7 +83,7 @@ The configuration file contains the following information:
      - `fee_threshold` - Minimum fee threshold to trigger new templates
      - `min_interval` - Minimum interval between template updates in seconds
 
-For connections with a Sv2 Template Provider, you may want to verify that your TP connection is authentic. You can get the `public_key` from the logs of your TP, for example:
+`public_key` is the authority key your TP prints at startup, for example:
 
 ```
 # 2024-02-13T14:59:24Z Template Provider authority key: EguTM8URcZDQVeEBsM4B5vg9weqEUnufA8pm85fG4bZd
@@ -112,6 +112,30 @@ user_identity = "your_primary_username_here"
 separate operator: the account you hold at your primary pool is not the account you hold at your
 backup. It is mandatory, and JDC exits with an error if any entry omits it. Solo mining mode has no
 upstreams (`upstreams = []`) and therefore no `user_identity`.
+
+When the Pool or JDS in use stops being usable, JDC falls back: it moves to the next upstream in the
+list, and mines solo once none is left. A token answer from the JDS whose coinbase outputs JDC can't
+use is one such case: the outputs don't deserialize, there are none, one carries a value (the JDS
+hands every output out at 0 sats, and JDC puts the template's reward in the first), they need more
+room or sigops than `CoinbaseOutputConstraints` can reserve, or they're too big for a job's coinbase
+to fit the messages that carry it. An answer to a token request JDC
+never sent, or a second answer to one already answered, is ignored instead.
+
+Answers to declarations and custom jobs follow the same split. A `SetCustomMiningJob.Error` with any
+code but `stale-chain-tip`, a `DeclareMiningJob.Error` with any code but `stale-chain-tip` or
+`missing-txs`, or a Pool answer naming another channel than the custom job it answers, makes JDC
+fall back. An answer to a declaration or custom job JDC never sent, a second answer to one, or an
+answer for a job JDC released when the chain tip moved past its template, is ignored.
+
+A `DeclareMiningJob.Error` with `missing-txs` is most often the work of RBF: while the JDS validates
+a declaration, a transaction of the template is replaced in the mempool of the JDS's node, which
+then no longer holds it. The JDS asks JDC for the transactions it lacks, and refuses the declaration
+if its node keeps losing some between one request and the next. The template was valid when JDC
+declared it, so JDC drops that declaration, keeps its Pool and JDS, and declares its next template
+as usual. Shares found on the refused template don't reach the Pool.
+
+JDC still leaves a JDS that keeps refusing: ten declarations in a row refused with
+`stale-chain-tip` or `missing-txs`, with none accepted in between, make it fall back.
 
 ### Miner Telemetry
 
@@ -144,6 +168,71 @@ Keep pool usernames/worker names unique for connected miners. If two connected m
 name, telemetry is not assigned to either of them and the monitoring API reports
 `duplicate_worker_name`.
 
+### Protocol Extensions
+
+JDC negotiates protocol extensions on both of its sides, with a pair of settings for each:
+
+- `supported_extensions` and `required_extensions` are for the Pool. JDC asks the Pool for the
+  required ones, and moves to the next upstream when the Pool doesn't support them all. When the
+  Pool requires extensions itself, JDC agrees to the ones in `supported_extensions` and moves on
+  otherwise.
+- `supported_downstream_extensions` and `required_downstream_extensions` are for downstreams. JDC
+  grants a downstream the supported ones it asks for, and refuses and disconnects a downstream
+  that leaves out a required one.
+
+All four are empty by default.
+
+### Server keys
+
+A downstream verifies the JDC by the authority public key it pins (`authority_pubkey` in its
+upstream config). The JDC proves it holds that identity with a certificate over its static key,
+issued where the authority secret key is kept: the JDC host never sees that key. It gets the
+certificate in one of two ways:
+
+- `static_private_key` and `certificate` in its configuration, loaded once at startup.
+- `active_static_key` pointing at a TOML file holding the same fields. The file is read before
+  every handshake, so replacing it (or the symlink it is) rotates the static key without a restart
+  and without disturbing open connections.
+
+An optional `authority_public_key` makes the JDC check the certificate against it at startup and
+before every handshake, so a wrong file fails with a reason. For the file, an
+`authority_public_key` inside the file is checked as well.
+
+Precedence. Each of these fields can come from the TOML file or from the environment
+(`JDC__STATIC_PRIVATE_KEY`, `JDC__CERTIFICATE`, `JDC__ACTIVE_STATIC_KEY`,
+`JDC__AUTHORITY_PUBLIC_KEY`), and the environment overrides the TOML field by field, as for
+every other setting. On the merged result:
+
+1. `static_private_key` and `certificate` set: they are used, and `active_static_key` is ignored.
+2. Otherwise `active_static_key` set: the file is used.
+3. Neither: the JDC refuses to start.
+
+So an inline pair in the TOML still wins over `JDC__ACTIVE_STATIC_KEY` from the environment:
+the environment overrides fields, not the choice between inline and file. To use the file, leave the
+inline pair unset in both places. Half an inline pair, and `authority_secret_key` or
+`cert_validity_sec` anywhere, are refused with a reason.
+
+The example configs ship a throwaway static key with a certificate from the development authority
+`9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72`, whose secret key is public, so they start out of the
+box and prove nothing to anyone else. Issue your own on the machine that holds your authority
+secret key with the `sv2-certificate` binary from `stratum-apps`:
+
+```bash
+# once: an authority keypair; publish the public key, keep the secret key off every server
+cargo run -p stratum-apps --features cli --bin sv2-certificate -- keygen
+# per rotation: a fresh static key and a certificate over it, as the file `active_static_key`
+# points at and/or as `JDC__*` environment variables. The authority secret key is read from
+# SV2_AUTHORITY_SECRET_KEY; typed at a silent prompt it stays out of the shell history and of
+# `ps` output
+read -rs SV2_AUTHORITY_SECRET_KEY && export SV2_AUTHORITY_SECRET_KEY
+cargo run -p stratum-apps --features cli --bin sv2-certificate -- issue-certificate --valid-for 93600 \
+    --toml key_2.toml --env key_2.env --env-prefix JDC
+cargo run -p stratum-apps --features cli --bin sv2-certificate -- inspect-certificate <CERTIFICATE>
+```
+
+Make a certificate valid from before the moment it goes live and until after the next rotation,
+so a late rotation never breaks handshakes.
+
 ### Environment Variables
 
 Every configuration value can also be supplied through the environment. Variables are prefixed
@@ -156,12 +245,17 @@ source, JDC exits with an error.
 
 ```bash
 JDC__LISTENING_ADDRESS=0.0.0.0:34265
+# Server keys (see above); `sv2-certificate issue-certificate --env <file> --env-prefix JDC` writes these three:
+JDC__STATIC_PRIVATE_KEY=...
+JDC__CERTIFICATE=...
+JDC__AUTHORITY_PUBLIC_KEY=...
 # Tagged enums (template_provider_type) take the variant as a path segment,
 # matched case-insensitively. If the file selects a different variant, the
 # environment's variant replaces it; set only one variant in the environment:
-JDC__TEMPLATE_PROVIDER_TYPE__BITCOINCOREIPC__VERSION=31
+JDC__TEMPLATE_PROVIDER_TYPE__BITCOINCOREIPC__VERSION=32
 JDC__TEMPLATE_PROVIDER_TYPE__BITCOINCOREIPC__NETWORK=mainnet
-# List fields (supported_extensions, required_extensions) are comma-separated.
+# List fields (supported_extensions, required_extensions and their downstream counterparts) are
+# comma-separated.
 # A lone value is read as a 1-element list:
 JDC__SUPPORTED_EXTENSIONS=2,3
 # Nested list fields work the same way (see Miner Telemetry above):

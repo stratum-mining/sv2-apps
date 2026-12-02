@@ -13,7 +13,6 @@ use stratum_apps::stratum_core::{
 
 use stratum_apps::{
     stratum_core::{
-        binary_sv2::Str0255,
         bitcoin::{Target, hashes::sha256d},
         channels_sv2::{
             Vardiff, VardiffState, client,
@@ -28,7 +27,7 @@ use stratum_apps::{
         extensions_sv2::{
             EXTENSION_TYPE_WORKER_HASHRATE_TRACKING, TLV_FIELD_TYPE_USER_IDENTITY, UserIdentity,
         },
-        handlers_sv2::{HandleMiningMessagesFromClientOwnedAsync, SupportedChannelTypes},
+        handlers_sv2::HandleMiningMessagesFromClientOwnedAsync,
         mining_sv2::*,
         parsers_sv2::{
             AnyMessageOwned, JobDeclarationOwned, MiningOwned, TemplateDistributionOwned, Tlv,
@@ -45,7 +44,7 @@ use crate::{
         ChannelManager, ChannelManagerIo, SOLO_FULL_EXTRANONCE_SIZE, SharesOrderedByDiff,
     },
     error::{self, JDCError, JDCErrorKind},
-    utils::{add_share_to_cache, create_close_channel_msg},
+    utils::{add_share_to_cache, create_close_channel_msg, upstream_channel_update},
 };
 
 fn extranonce_allocation_error_code(
@@ -174,23 +173,9 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
         })
     }
 
-    fn get_channel_type_for_client(&self, _client_id: Option<usize>) -> SupportedChannelTypes {
-        SupportedChannelTypes::GroupAndExtended
-    }
-    fn is_work_selection_enabled_for_client(&self, _client_id: Option<usize>) -> bool {
-        false
-    }
-    fn is_client_authorized(
-        &self,
-        _client_id: Option<usize>,
-        _user_identity: &Str0255,
-    ) -> Result<bool, Self::Error> {
-        Ok(true)
-    }
-
     // Handles a `CloseChannel` message:
     // - Look up the downstream associated with the given `channel_id`.
-    // - If found, remove the channel from its `extended_channels` and `standard_channels`.
+    // - If found, release the channel and what JDC keeps for it (see `release_downstream_channel`).
     // - If not found, return an appropriate error.
     async fn handle_close_channel(
         &mut self,
@@ -202,19 +187,8 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
         let downstream_id =
             client_id.expect("client_id must be present for downstream_id extraction");
         self.with_registered_downstream(downstream_id, |downstream| {
-            downstream
-                .group_channel
-                .with(|gc| {
-                    if gc.has_channel_id(msg.channel_id) {
-                        gc.remove_channel_id(msg.channel_id);
-                    }
-                })
-                .map_err(JDCError::shutdown)?;
-            downstream.extended_channels.remove(&msg.channel_id);
-            downstream.standard_channels.remove(&msg.channel_id);
-            Ok(())
+            self.release_downstream_channel(downstream, msg.channel_id)
         })?;
-        self.vardiff.remove(&(downstream_id, msg.channel_id).into());
         Ok(())
     }
 
@@ -706,7 +680,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
     // Workflow:
     // 1. Update the target for the corresponding downstream channel (standard or extended).
     //    - On success, reply with a `SetTarget`.
-    //    - On failure, return an `UpdateChannelError`.
+    //    - On failure, reply with an `UpdateChannelError`, and stop there.
     // 2. Recompute aggregate downstream state:
     //    - Sum all downstream nominal hashrates.
     //    - Determine the minimum target across all downstream channels.
@@ -735,8 +709,9 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                 error_code: code.to_string().try_into().expect("valid error code"),
             })
         };
-        let mut messages = self.with_registered_downstream(downstream_id, |downstream| {
-            let channel_messages = if let Some(messages_) =
+        // The messages for an update the channel accepted, or the error for one it refused.
+        let update = self.with_registered_downstream(downstream_id, |downstream| {
+            let update: Result<Vec<RouteMessageTo>, RouteMessageTo> = if let Some(update) =
                 downstream
                     .standard_channels
                     .with_mut(&channel_id, |standard_channel| {
@@ -753,7 +728,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                                 _ => "internal-error",
                             };
                             if err_code != "internal-error" {
-                                return vec![(downstream_id, build_error(err_code)).into()];
+                                return Err((downstream_id, build_error(err_code)).into());
                             }
                             warn!("Failed to update standard channel {channel_id}");
                         }
@@ -768,10 +743,10 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                             )
                                 .into(),
                         );
-                        messages
+                        Ok(messages)
                     }) {
-                messages_
-            } else if let Some(messages_) =
+                update
+            } else if let Some(update) =
                 downstream
                     .extended_channels
                     .with_mut(&channel_id, |extended_channel| {
@@ -788,7 +763,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                                 _ => "internal-error",
                             };
                             if err_code != "internal-error" {
-                                return vec![(downstream_id, build_error(err_code)).into()];
+                                return Err((downstream_id, build_error(err_code)).into());
                             }
                             warn!("Failed to update extended channel {channel_id}");
                         }
@@ -803,38 +778,33 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                             )
                                 .into(),
                         );
-                        messages
+                        Ok(messages)
                     })
             {
-                messages_
+                update
             } else {
-                vec![
-                    (
-                        downstream_id,
-                        build_error(ERROR_CODE_UPDATE_CHANNEL_INVALID_CHANNEL_ID),
-                    )
-                        .into(),
-                ]
+                Err((
+                    downstream_id,
+                    build_error(ERROR_CODE_UPDATE_CHANNEL_INVALID_CHANNEL_ID),
+                )
+                    .into())
             };
-            Ok(channel_messages)
+            Ok(update)
         })?;
 
-        let mut downstream_hashrate = 0.0;
-        let mut min_target = Target::from_le_bytes([0xff; 32]);
-        self.downstream.for_each(|_, downstream| {
-            let mut update_from_channel = |hashrate: f32, target: &Target| {
-                downstream_hashrate += hashrate;
-                min_target = std::cmp::min(*target, min_target);
-            };
+        // A refused update changes no channel, so the downstream that sent it gets its error and
+        // nothing else happens: no other channel, the upstream channel or the Pool hears of it.
+        let mut messages = match update {
+            Ok(messages) => messages,
+            Err(error) => {
+                if let Err(e) = error.forward(&self.channel_manager_io).await {
+                    tracing::error!("Failed to forward message {e:?}");
+                }
+                return Ok(());
+            }
+        };
 
-            downstream.standard_channels.for_each(|_, channel| {
-                update_from_channel(channel.get_nominal_hashrate(), channel.get_target());
-            });
-
-            downstream.extended_channels.for_each(|_, channel| {
-                update_from_channel(channel.get_nominal_hashrate(), channel.get_target());
-            });
-        });
+        let (downstream_hashrate, min_target) = upstream_channel_update(self.downstream_channels());
 
         self.upstream_channel
             .with(|upstream_channel| {
@@ -999,8 +969,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                 let template_id = self
                     .downstream_channel_id_and_job_id_to_template_id
                     .get_cloned(&mapping_key);
-                let upstream_job_id = template_id
-                    .and_then(|tid| self.template_id_to_upstream_job_id.get_cloned(&tid));
+                let upstream_job_id = self.upstream_job_id_for(template_id)?;
 
                 self.upstream_channel
                     .with(|maybe_upstream_channel| -> Result<(), Self::Error> {
@@ -1118,6 +1087,8 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                         })
                         .is_none()
                     {
+                        // The channel JDC tells the downstream is closed is released here too.
+                        self.release_downstream_channel(downstream, channel_id)?;
                         return Ok(vec![(
                             downstream_id,
                             MiningOwned::CloseChannel(create_close_channel_msg(
@@ -1295,8 +1266,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                 let template_id = self
                     .downstream_channel_id_and_job_id_to_template_id
                     .get_cloned(&mapping_key);
-                let upstream_job_id = template_id
-                    .and_then(|tid| self.template_id_to_upstream_job_id.get_cloned(&tid));
+                let upstream_job_id = self.upstream_job_id_for(template_id)?;
 
                 self.upstream_channel
                     .with(|maybe_upstream_channel| -> Result<(), Self::Error> {
@@ -1421,6 +1391,8 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                         })
                         .is_none()
                     {
+                        // The channel JDC tells the downstream is closed is released here too.
+                        self.release_downstream_channel(downstream, channel_id)?;
                         return Ok(vec![(
                             downstream_id,
                             MiningOwned::CloseChannel(create_close_channel_msg(

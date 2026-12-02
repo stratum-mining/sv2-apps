@@ -1,7 +1,7 @@
 #[cfg(feature = "monitoring")]
 use std::net::IpAddr;
 use std::{
-    collections::{BinaryHeap, VecDeque},
+    collections::{BinaryHeap, HashMap, HashSet, VecDeque},
     net::SocketAddr,
     sync::{
         Arc, OnceLock,
@@ -11,7 +11,10 @@ use std::{
 use stratum_apps::stratum_core::{
     job_declaration_sv2::{AllocateMiningJobTokenOwned, AllocateMiningJobTokenSuccessOwned},
     mining_sv2::{OpenExtendedMiningChannelOwned, SetTargetOwned, UpdateChannelOwned},
-    template_distribution_sv2::{RequestTransactionDataOwned, RequestTransactionDataSuccessOwned},
+    template_distribution_sv2::{
+        CoinbaseOutputConstraintsOwned, RequestTransactionDataOwned,
+        RequestTransactionDataSuccessOwned,
+    },
 };
 
 use async_channel::{Receiver, Sender, unbounded};
@@ -20,16 +23,15 @@ use stratum_apps::{
     channel_utils::ReceiverCleanup,
     coinbase_output_constraints::coinbase_output_constraints_message,
     fallback_coordinator::FallbackCoordinator,
-    key_utils::{Secp256k1PublicKey, Secp256k1SecretKey},
-    network_helpers::accept_noise_connection,
+    network_helpers::{ResponderCredentials, accept_noise_connection},
     stratum_core::{
         bitcoin::{Amount, Target, TxOut, consensus},
         channels_sv2::{
             Vardiff, VardiffState,
-            client::extended::ExtendedChannel,
+            client::{error::ExtendedChannelError, extended::ExtendedChannel},
             extranonce_manager::{ExtranonceAllocator, bytes_needed},
-            outputs::deserialize_outputs,
             server::{group::GroupChannel, jobs::factory::JobFactory, standard::StandardChannel},
+            target::hash_rate_to_target,
         },
         handlers_sv2::{
             HandleExtensionsFromServerOwnedAsync, HandleJobDeclarationMessagesFromServerOwnedAsync,
@@ -48,8 +50,8 @@ use stratum_apps::{
     utils::{
         protocol_message_type::{MessageType, protocol_message_type},
         types::{
-            ChannelId, DownstreamId, InboundFrame, OutboundFrame, RequestId, SharesBatchSize,
-            SharesPerMinute, TemplateId, UpstreamJobId, VardiffKey,
+            ChannelId, DownstreamId, Hashrate, InboundFrame, OutboundFrame, RequestId,
+            SharesBatchSize, SharesPerMinute, TemplateId, UpstreamJobId, VardiffKey,
         },
     },
 };
@@ -64,7 +66,7 @@ use crate::{
     jd_mode::JDMode,
     utils::{
         AtomicUpstreamState, DownstreamChannelJobId, DownstreamMessage, PendingChannelRequest,
-        SharesOrderedByDiff, UpstreamState,
+        SharesOrderedByDiff, UpstreamState, upstream_channel_update,
     },
 };
 #[cfg(feature = "monitoring")]
@@ -113,6 +115,10 @@ const JDC_LOCAL_PREFIX_BYTES: u8 = bytes_needed(JDC_MAX_CHANNELS);
 /// ```
 pub const SOLO_FULL_EXTRANONCE_SIZE: u8 = 20;
 
+// The request ID of the `OpenExtendedMiningChannel` JDC sends upstream. JDC opens one upstream
+// channel, and waits for its answer in `UpstreamState::Pending`.
+const UPSTREAM_CHANNEL_REQUEST_ID: u32 = 1;
+
 // How many templates can wait for their transaction data at once. A Template Provider answers a
 // request within moments, so normally one or two wait; the cap only matters against one that
 // keeps sending templates without answering. Past it, the oldest request is released.
@@ -124,25 +130,268 @@ const MAX_REQUESTED_TEMPLATES: usize = 16;
 // coming. Past it, the oldest is dropped: its downstreams have already moved on to the newer ones.
 const MAX_WAITING_FOR_TOKEN: usize = 4;
 
-/// A `DeclaredJob` encapsulates all the relevant data associated with a single
-/// job declaration, including its template, optional messages, coinbase output,
-/// and transaction list.
+// How many declarations in a row the JDS can refuse with `stale-chain-tip` or `missing-txs`,
+// accepting none in between, before JDC falls back. Neither refusal says anything against the JDS
+// on its own: a chain tip or a mempool that moved refuses the declarations JDC has waiting on the
+// JDS together. A JDS that accepts none of ten declarations in a row is one JDC gets no work
+// through, whatever the reason.
+const MAX_CONSECUTIVE_DECLARATION_REFUSALS: u32 = 10;
+
+// The custom job of one template, from its declaration in full-template mode to the Pool's
+// acknowledgement. Its `DeclareMiningJob` and its `SetCustomMiningJob` carry the same request ID.
 #[derive(Clone, Debug)]
-pub struct DeclaredJob {
-    // The original `DeclareMiningJob` message associated with this job,
-    // if one was sent.
-    declare_mining_job: Option<DeclareMiningJobOwned>,
-    // The template associated with the declared job.
+struct CustomJob {
+    request_id: RequestId,
     template: NewTemplateOwned,
-    // The `SetNewPrevHashTdp` message associated with this job, if available.
-    prev_hash: Option<SetNewPrevHashTdp>,
-    // The `SetCustomMiningJob` message associated with this job,
-    // if a custom job was created.
-    set_custom_mining_job: Option<SetCustomMiningJobOwned>,
-    // The coinbase output for this job.
-    coinbase_output: Vec<u8>,
-    // The list of transactions included in the job’s template.
-    tx_list: Vec<Vec<u8>>,
+    // The outputs the job's coinbase pays.
+    coinbase_outputs: Vec<TxOut>,
+    stage: CustomJobStage,
+}
+
+// How far a custom job has got. Each message about a job moves it on from the stage that message
+// answers, once.
+#[derive(Clone, Debug)]
+enum CustomJobStage {
+    // A declaration built for a template no prevhash has activated yet. The prevhash that does
+    // sends it.
+    Undeclared {
+        declaration: DeclareMiningJobOwned,
+        transactions: Vec<Vec<u8>>,
+    },
+    // A declaration sent and not answered yet, on the chain tip `prev_hash`. Each of its
+    // template's transactions is kept, at its position in the declaration, until it is
+    // disclosed to the JDS.
+    Declared {
+        prev_hash: SetNewPrevHashTdp,
+        transactions: Vec<Option<Vec<u8>>>,
+    },
+    // A custom job sent and not answered yet.
+    Proposed {
+        custom_job: SetCustomMiningJobOwned,
+    },
+    // A custom job acknowledged under `upstream_job_id`, the job ID its shares go upstream with.
+    Acknowledged {
+        upstream_job_id: UpstreamJobId,
+    },
+}
+
+// The custom jobs of the templates JDC sends upstream, one per template, until the chain tip
+// moves past their template.
+#[derive(Debug, Default)]
+struct CustomJobs(HashMap<TemplateId, CustomJob>);
+
+// What the Pool's answer to a custom job finds among the custom jobs.
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
+enum ProposalAnswer {
+    // The `Proposed` job it answers, taken out, with the custom job it was proposed as.
+    Answers(CustomJob, SetCustomMiningJobOwned),
+    // A `Proposed` job with its request ID, proposed on another channel than the answer names.
+    OtherChannel,
+    // No `Proposed` job has its request ID.
+    Unknown,
+}
+
+impl ProposalAnswer {
+    // The proposed job the Pool's `answer` is for, with the custom job it was proposed as. An
+    // answer naming another channel than its custom job went on is one JDC can't use, and makes it
+    // fall back; one for no proposed job answers nothing JDC is waiting for, and is ignored.
+    #[allow(clippy::result_large_err)]
+    fn into_proposed(
+        self,
+        answer: &str,
+        request_id: RequestId,
+        channel_id: u32,
+    ) -> JDCResult<Option<(CustomJob, SetCustomMiningJobOwned)>, error::ChannelManager> {
+        match self {
+            ProposalAnswer::Answers(job, custom_job) => Ok(Some((job, custom_job))),
+            ProposalAnswer::OtherChannel => {
+                warn!(
+                    request_id,
+                    channel_id, "{answer} names another channel than its custom job went on"
+                );
+                Err(JDCError::fallback(ExtendedChannelError::ChannelIdMismatch))
+            }
+            ProposalAnswer::Unknown => {
+                warn!(
+                    request_id,
+                    channel_id, "Ignoring {answer} for a custom job JDC is not waiting on"
+                );
+                Ok(None)
+            }
+        }
+    }
+}
+
+impl CustomJobs {
+    // Keeps `job` as its template's custom job. A template has one at a time: every caller has
+    // checked that it has none, or puts back the job it took out.
+    fn insert(&mut self, job: CustomJob) {
+        let replaced = self.0.insert(job.template.template_id, job);
+        debug_assert!(replaced.is_none(), "template already has a custom job");
+    }
+
+    fn contains(&self, template_id: TemplateId) -> bool {
+        self.0.contains_key(&template_id)
+    }
+
+    // Declares the `Undeclared` job of the template `prev_hash` activates: the job becomes
+    // `Declared` on that chain tip, and its declaration is returned to send. A template whose job
+    // is past `Undeclared`, or has none, returns `None`.
+    fn declare(&mut self, prev_hash: &SetNewPrevHashTdp) -> Option<DeclareMiningJobOwned> {
+        let job = self.0.get_mut(&prev_hash.template_id)?;
+        let CustomJobStage::Undeclared {
+            declaration,
+            transactions,
+        } = &mut job.stage
+        else {
+            return None;
+        };
+        let declaration = declaration.clone();
+        let transactions = std::mem::take(transactions);
+        job.stage = CustomJobStage::Declared {
+            prev_hash: prev_hash.clone(),
+            transactions: transactions.into_iter().map(Some).collect(),
+        };
+        job.template.future_template = false;
+        Some(declaration)
+    }
+
+    // Hands out the transactions at `positions` of the `Declared` job of `request_id`, in that
+    // order: a declaration's transactions are disclosed only between sending it and the JDS's
+    // answer, each one once, however many requests that takes. An answer has to list every
+    // transaction its request names, so a request naming a position with no transaction left, or
+    // naming one twice, hands out nothing.
+    fn missing_transactions(
+        &mut self,
+        request_id: RequestId,
+        positions: &[u16],
+    ) -> Option<Vec<Vec<u8>>> {
+        self.0.values_mut().find_map(|job| match &mut job.stage {
+            CustomJobStage::Declared { transactions, .. } if job.request_id == request_id => {
+                let mut named = HashSet::with_capacity(positions.len());
+                let answerable = positions.iter().all(|&position| {
+                    named.insert(position)
+                        && matches!(transactions.get(position as usize), Some(Some(_)))
+                });
+                answerable.then(|| {
+                    positions
+                        .iter()
+                        .filter_map(|&position| transactions.get_mut(position as usize)?.take())
+                        .collect()
+                })
+            }
+            _ => None,
+        })
+    }
+
+    // Takes the `Declared` job of `request_id` out, for the answer to its declaration, with the
+    // chain tip it was declared on.
+    fn declaration_answered(
+        &mut self,
+        request_id: RequestId,
+    ) -> Option<(CustomJob, SetNewPrevHashTdp)> {
+        let (template_id, prev_hash) = self.0.values().find_map(|job| match &job.stage {
+            CustomJobStage::Declared { prev_hash, .. } if job.request_id == request_id => {
+                Some((job.template.template_id, prev_hash.clone()))
+            }
+            _ => None,
+        })?;
+        self.0.remove(&template_id).map(|job| (job, prev_hash))
+    }
+
+    // Takes the `Proposed` job of `request_id` out, for the Pool's answer to its custom job, if
+    // that custom job went on `channel_id`. A `Proposed` job of `request_id` on another channel
+    // stays.
+    fn proposal_answered(&mut self, request_id: RequestId, channel_id: u32) -> ProposalAnswer {
+        let proposed = self.0.values().find_map(|job| match &job.stage {
+            CustomJobStage::Proposed { custom_job } if job.request_id == request_id => {
+                Some((job.template.template_id, custom_job.clone()))
+            }
+            _ => None,
+        });
+        match proposed {
+            None => ProposalAnswer::Unknown,
+            Some((_, custom_job)) if custom_job.channel_id != channel_id => {
+                ProposalAnswer::OtherChannel
+            }
+            Some((template_id, custom_job)) => self
+                .0
+                .remove(&template_id)
+                .map_or(ProposalAnswer::Unknown, |job| {
+                    ProposalAnswer::Answers(job, custom_job)
+                }),
+        }
+    }
+
+    // A new chain tip activating `template_id`. Every other template's job, whatever its stage, was
+    // for the previous chain tip or for a future template this tip doesn't activate, so its shares
+    // can no longer count: it is released. Returns how many were.
+    fn on_chain_tip(&mut self, template_id: TemplateId) -> usize {
+        let before = self.0.len();
+        self.0.retain(|kept, _| *kept == template_id);
+        before - self.0.len()
+    }
+
+    // The job ID shares on `template_id` go upstream with, once its custom job is acknowledged.
+    fn upstream_job_id(&self, template_id: TemplateId) -> Option<UpstreamJobId> {
+        match self.0.get(&template_id)?.stage {
+            CustomJobStage::Acknowledged { upstream_job_id } => Some(upstream_job_id),
+            _ => None,
+        }
+    }
+}
+
+// The mining job tokens JDC asks the JDS for, from the request to the job that spends the token.
+// An answer is accepted only if it takes its request out, so the JDS can't add tokens or change
+// outputs JDC never asked for. A fallback builds a channel manager with no requests, so answers
+// to requests sent before it are never accepted either.
+#[derive(Debug, Default)]
+struct MiningJobTokens {
+    // Token requests sent to the JDS and not answered yet.
+    requests: HashSet<RequestId>,
+    // The tokens the answers brought, oldest first, each with the outputs the JDS sent along. A
+    // job takes the oldest token that came with the outputs it pays, or the oldest of all (see
+    // `peek_for`), to minimize the risk of JDS-side expiration. JDC keeps no token's age (#335):
+    // once the JDS changes its outputs, a token that came with the old ones is skipped while
+    // matching tokens are queued, and can outlive the time the JDS keeps it valid.
+    queue: VecDeque<AllocateMiningJobTokenSuccessOwned>,
+}
+
+impl MiningJobTokens {
+    // Records a token request JDC sends the JDS.
+    fn request(&mut self, request_id: RequestId) {
+        self.requests.insert(request_id);
+    }
+
+    // Takes out the request an answer with `request_id` answers, and returns whether there was
+    // one: an answer to a request JDC never sent, or a second answer to one, finds none.
+    fn answered(&mut self, request_id: RequestId) -> bool {
+        self.requests.remove(&request_id)
+    }
+
+    // Keeps the token `answer` brings until a job spends it.
+    fn queue(&mut self, answer: AllocateMiningJobTokenSuccessOwned) {
+        self.queue.push_back(answer);
+    }
+
+    // The token a job paying the serialized `outputs` spends, left in the queue until the job is
+    // built: the oldest token whose answer carried `outputs`, or the oldest token if none did. A
+    // JDS that ties its tokens to the outputs it sent along gets the two together whenever JDC
+    // still holds such a token, and otherwise the job still goes out, so that the work it carries
+    // counts with a JDS that doesn't.
+    fn peek_for(&self, outputs: &[u8]) -> Option<&AllocateMiningJobTokenSuccessOwned> {
+        self.queue
+            .iter()
+            .find(|token| token.coinbase_outputs.as_bytes() == outputs)
+            .or(self.queue.front())
+    }
+
+    // Takes out the token the answer to `request_id` brought, once a job built with it is sent.
+    // Each queued token came with the answer to a request of its own, so the ID names one token.
+    fn spend(&mut self, request_id: RequestId) {
+        self.queue.retain(|token| token.request_id != request_id);
+    }
 }
 
 // Work on a template that was ready to go upstream while JDC held no token to pay for it.
@@ -226,6 +475,143 @@ impl WaitingForToken {
             None => {}
         }
         dropped
+    }
+}
+
+// A set of coinbase outputs JDC puts in the downstream jobs of the templates it hands out.
+#[derive(Debug)]
+struct OutputSet {
+    // The first template handed out with these outputs, once there is one.
+    first_template: Option<TemplateId>,
+    outputs: Vec<TxOut>,
+    // `outputs` serialized, as a token answer carries them.
+    serialized: Vec<u8>,
+    // Whether these are the miner's own outputs, which JDC uses until the JDS's first answer:
+    // work handed out with them is solo mining, and never goes upstream.
+    miners_own: bool,
+}
+
+impl OutputSet {
+    fn new(outputs: Vec<TxOut>, miners_own: bool) -> Self {
+        Self {
+            first_template: None,
+            serialized: consensus::serialize(&outputs),
+            outputs,
+            miners_own,
+        }
+    }
+}
+
+// The coinbase outputs of the templates JDC has handed out, oldest first. A template from the
+// Template Provider carries none of them: JDC adds the outputs it holds when it builds the
+// template's downstream jobs, which is what handing the template out means here. The template
+// keeps those outputs whatever the JDS hands out later, so that the job JDC sends upstream for it
+// pays what its downstream jobs pay. Template IDs strictly increase (sv2-spec 07, `NewTemplate`),
+// so each set covers the templates from its first one up to the next set's, and a new chain tip
+// drops the sets no template from the one it activates on can be paying.
+//
+// The sets also keep the room the Template Provider reserves in its templates for the outputs, so
+// the two change together. The room starts sized for the miner's own outputs, as JDC asks for it at
+// startup. No template pays those once the JDS answers, so the JDS's first outputs get constraints
+// of their own, whatever their size. From then on it only grows: new constraints can make the
+// Template Provider start over, as the in-tree one does with a new template and prevhash, which
+// ends the work JDC has waiting, so JDC keeps the larger reservation rather than give room back.
+#[derive(Debug)]
+struct OutputSets {
+    sets: VecDeque<OutputSet>,
+    // The room reserved for the JDS's outputs, once JDC asked for it: `None` while the miner's own
+    // outputs are the current ones.
+    room: Option<CoinbaseOutputConstraintsOwned>,
+}
+
+impl OutputSets {
+    // The miner's own `outputs`, paid until the JDS hands out its own.
+    fn new(outputs: Vec<TxOut>) -> Self {
+        Self {
+            sets: VecDeque::from([OutputSet::new(outputs, true)]),
+            room: None,
+        }
+    }
+
+    // The outputs the next template is handed out with.
+    fn current(&self) -> &OutputSet {
+        self.sets.back().expect("there is always a set of outputs")
+    }
+
+    // Takes `outputs` from a JDS answer, which need `needed` in the Template Provider's templates,
+    // as the ones the next template is handed out with. Returns the constraints to send the
+    // Template Provider when the room it reserves doesn't fit `needed` yet: the larger of the room
+    // and `needed` in each field, which the room becomes. A set no template was handed out with is
+    // replaced rather than kept.
+    fn update(
+        &mut self,
+        outputs: Vec<TxOut>,
+        needed: CoinbaseOutputConstraintsOwned,
+    ) -> Option<CoinbaseOutputConstraintsOwned> {
+        let current = self.current();
+        if current.miners_own {
+            info!("Templates are handed out with the JDS's coinbase outputs from now on");
+        } else if current.outputs == outputs {
+            return None;
+        } else {
+            info!("The JDS's coinbase outputs changed");
+        }
+        if current.first_template.is_none() {
+            self.sets.pop_back();
+        }
+        self.sets.push_back(OutputSet::new(outputs, false));
+
+        let room = match self.room {
+            Some(room)
+                if needed.coinbase_output_max_additional_size
+                    <= room.coinbase_output_max_additional_size
+                    && needed.coinbase_output_max_additional_sigops
+                        <= room.coinbase_output_max_additional_sigops =>
+            {
+                return None;
+            }
+            Some(room) => CoinbaseOutputConstraintsOwned {
+                coinbase_output_max_additional_size: room
+                    .coinbase_output_max_additional_size
+                    .max(needed.coinbase_output_max_additional_size),
+                coinbase_output_max_additional_sigops: room
+                    .coinbase_output_max_additional_sigops
+                    .max(needed.coinbase_output_max_additional_sigops),
+            },
+            None => needed,
+        };
+        self.room = Some(room);
+        Some(room)
+    }
+
+    // Records that `template_id` is handed out with the current outputs.
+    fn hand_out(&mut self, template_id: TemplateId) {
+        let current = self
+            .sets
+            .back_mut()
+            .expect("there is always a set of outputs");
+        current.first_template.get_or_insert(template_id);
+    }
+
+    // The set `template_id` was handed out with.
+    fn of(&self, template_id: TemplateId) -> &OutputSet {
+        self.sets
+            .iter()
+            .rev()
+            .find(|set| set.first_template.is_some_and(|first| first <= template_id))
+            .unwrap_or_else(|| self.sets.front().expect("there is always a set of outputs"))
+    }
+
+    // A new chain tip activating `template_id`: only the set it was handed out with, and newer
+    // ones, can still be paid.
+    fn on_chain_tip(&mut self, template_id: TemplateId) {
+        while self.sets.len() > 1
+            && self.sets[1]
+                .first_template
+                .is_some_and(|first| first <= template_id)
+        {
+            self.sets.pop_front();
+        }
     }
 }
 
@@ -356,9 +742,8 @@ pub struct ChannelManager {
     pub last_future_template: SharedLock<Option<NewTemplateOwned>>,
     // The last new-prevhash received from the template provider.
     pub last_new_prev_hash: SharedLock<Option<SetNewPrevHashTdp>>,
-    // FIFO buffer of allocation tokens received from the JDS.
-    // Oldest token is consumed first to minimize risk of JDS-side expiration.
-    pub allocate_tokens: SharedLock<VecDeque<AllocateMiningJobTokenSuccessOwned>>,
+    // The token requests JDC sent the JDS, and the tokens it holds.
+    mining_job_tokens: SharedLock<MiningJobTokens>,
     // Templates whose transaction data has been requested from the Template Provider and not
     // received yet, oldest first. Nothing else reads a stored template, so one is kept only for
     // its request: solo and coinbase-only modes keep none. The answer to the request, a new chain
@@ -367,16 +752,17 @@ pub struct ChannelManager {
     // Work that was ready to go upstream while JDC held no token, until a token arrives to pay
     // for it.
     waiting_for_token: SharedLock<WaitingForToken>,
-    // Stores the last declared job, keyed by the request ID used
-    // when declaring the job to the JDS.
-    pub last_declare_job_store: SharedMap<RequestId, DeclaredJob>,
-    // Maps a template ID to the corresponding upstream job ID.
-    pub template_id_to_upstream_job_id: SharedMap<TemplateId, UpstreamJobId>,
+    // The custom job of each template JDC sends upstream (see `CustomJob`).
+    custom_jobs: SharedLock<CustomJobs>,
+    // How many declarations the JDS has refused with `stale-chain-tip` or `missing-txs` since it
+    // last accepted one (see `MAX_CONSECUTIVE_DECLARATION_REFUSALS`).
+    declaration_refusals: Arc<AtomicU32>,
     // Maps a downstream ID + channel ID + job ID to the corresponding template ID.
     pub downstream_channel_id_and_job_id_to_template_id:
         SharedMap<DownstreamChannelJobId, TemplateId>,
-    // The coinbase outputs currently in use.
-    pub coinbase_outputs: SharedLock<Vec<u8>>,
+    // The coinbase outputs templates are handed out with, and the room the Template Provider
+    // reserves for them.
+    output_sets: SharedLock<OutputSets>,
     // The active upstream extended channel (client-side instance), if any.
     pub upstream_channel: SharedLock<Option<ExtendedChannel>>,
     // Optional "pool tag" string identifying the upstream pool.
@@ -384,6 +770,9 @@ pub struct ChannelManager {
     // Pending downstream open-channel requests buffered while JDC is
     // bringing up or re-establishing the upstream channel.
     pub pending_downstream_requests: SharedLock<VecDeque<PendingChannelRequest>>,
+    // The `OpenExtendedMiningChannel` JDC last sent upstream: while the upstream state is
+    // `Pending`, the open JDC waits for an answer to.
+    upstream_open: SharedLock<Option<OpenExtendedMiningChannelOwned>>,
     // Factory used to create custom mining jobs, when available.
     pub job_factory: SharedLock<Option<JobFactory>>,
     // Mapping of `(downstream_id, channel_id)` -> vardiff controller.
@@ -391,9 +780,9 @@ pub struct ChannelManager {
     pub vardiff: SharedMap<VardiffKey, VardiffState>,
     /// Extensions that have been successfully negotiated with the upstream server.
     pub negotiated_extensions: SharedLock<Vec<u16>>,
-    /// Extensions that the JDC supports.
+    /// Extensions JDC agrees to use with its upstream when the upstream requires them.
     pub supported_extensions: Vec<u16>,
-    /// Extensions that the JDC requires.
+    /// Extensions JDC requires its upstream to support.
     pub required_extensions: Vec<u16>,
     /// Cached shares waiting for `SetCustomMiningJob.Success` before they can be
     /// validated again and propagated upstream.
@@ -488,7 +877,7 @@ impl ChannelManager {
         tp_sender: Sender<TemplateDistributionOwned>,
         tp_receiver: Receiver<TemplateDistributionOwned>,
         downstream_receiver: Receiver<(DownstreamId, MiningOwned, Option<Vec<Tlv>>)>,
-        coinbase_outputs: Vec<u8>,
+        coinbase_outputs: Vec<TxOut>,
         supported_extensions: Vec<u16>,
         required_extensions: Vec<u16>,
         mode: JDMode,
@@ -528,16 +917,17 @@ impl ChannelManager {
             sequence_number_factory: Arc::new(AtomicU32::new(1)),
             last_future_template: SharedLock::new(None),
             last_new_prev_hash: SharedLock::new(None),
-            allocate_tokens: SharedLock::new(VecDeque::new()),
+            mining_job_tokens: SharedLock::new(MiningJobTokens::default()),
             requested_templates: SharedLock::new(VecDeque::new()),
             waiting_for_token: SharedLock::new(WaitingForToken::default()),
-            last_declare_job_store: SharedMap::new(),
-            template_id_to_upstream_job_id: SharedMap::new(),
+            custom_jobs: SharedLock::new(CustomJobs::default()),
+            declaration_refusals: Arc::new(AtomicU32::new(0)),
             downstream_channel_id_and_job_id_to_template_id: SharedMap::new(),
-            coinbase_outputs: SharedLock::new(coinbase_outputs),
+            output_sets: SharedLock::new(OutputSets::new(coinbase_outputs)),
             upstream_channel: SharedLock::new(None),
             pool_tag_string: SharedLock::new(None),
             pending_downstream_requests: SharedLock::new(VecDeque::new()),
+            upstream_open: SharedLock::new(None),
             job_factory: SharedLock::new(None),
             vardiff: SharedMap::new(),
             negotiated_extensions: SharedLock::new(vec![]),
@@ -571,6 +961,45 @@ impl ChannelManager {
 
     fn user_identity(&self) -> &str {
         self.user_identity.get().expect("identity should be set")
+    }
+
+    // Sends `open`, the `OpenExtendedMiningChannel` of JDC's single upstream channel, and keeps
+    // it for the answer (see `pending_upstream_open`).
+    async fn open_upstream_channel(
+        &self,
+        open: OpenExtendedMiningChannelOwned,
+    ) -> JDCResult<(), error::ChannelManager> {
+        self.upstream_open
+            .set(Some(open.clone()))
+            .map_err(JDCError::shutdown)?;
+        let message = MiningOwned::OpenExtendedMiningChannel(open);
+        // The encoder serializes this frame in the writer task, which has no way to answer the
+        // downstream, so a value `binary_sv2` refuses to serialize costs JDC the upstream
+        // connection. Downstream opens are screened in `handle_downstream_message`, so a field
+        // added to this open later needs the same screening there.
+        let sv2_frame = OutboundFrame::from_message(AnyMessageOwned::Mining(message))
+            .map_err(JDCError::shutdown)?;
+        self.channel_manager_io
+            .upstream_sender
+            .send(sv2_frame)
+            .await
+            .map_err(|_| JDCError::fallback(JDCErrorKind::ChannelErrorSender))
+    }
+
+    // The open JDC sent upstream, if an answer with `request_id` is the one JDC waits for. JDC
+    // opens one upstream channel and waits for its answer in `UpstreamState::Pending`, so an
+    // answer for another request, or one arriving outside `Pending`, answers nothing JDC asked
+    // for.
+    #[allow(clippy::result_large_err)]
+    fn pending_upstream_open(
+        &self,
+        request_id: u32,
+    ) -> JDCResult<Option<OpenExtendedMiningChannelOwned>, error::ChannelManager> {
+        if self.upstream_state.get() != UpstreamState::Pending {
+            return Ok(None);
+        }
+        let open = self.upstream_open.get().map_err(JDCError::shutdown)?;
+        Ok(open.filter(|open| open.request_id == request_id))
     }
 
     // Bootstraps a group channel with the given parameters.
@@ -652,20 +1081,19 @@ impl ChannelManager {
         Some(group_channel)
     }
 
-    /// Starts the downstream server, and accepts new connection request.
+    /// Starts the downstream server, and accepts new connection request. Each downstream negotiates
+    /// extensions against `supported_downstream_extensions` and `required_downstream_extensions`.
     #[allow(clippy::too_many_arguments)]
     pub async fn start_downstream_server(
         self,
-        authority_public_key: Secp256k1PublicKey,
-        authority_secret_key: Secp256k1SecretKey,
-        cert_validity_sec: u64,
+        credentials: ResponderCredentials,
         listening_address: SocketAddr,
         task_manager: Arc<TaskManager>,
         cancellation_token: CancellationToken,
         fallback_coordinator: FallbackCoordinator,
         channel_manager_sender: Sender<(DownstreamId, MiningOwned, Option<Vec<Tlv>>)>,
-        supported_extensions: Vec<u16>,
-        required_extensions: Vec<u16>,
+        supported_downstream_extensions: Vec<u16>,
+        required_downstream_extensions: Vec<u16>,
     ) -> JDCResult<(), error::ChannelManager> {
         // todo: let start downstream accept channel manager as `Arc`, instead of clone
         let this = Arc::new(self);
@@ -676,6 +1104,13 @@ impl ChannelManager {
         // propagate. Everything after this point (waiting for the first template, then accepting)
         // runs in a background task, so bootstrap is never held hostage by the Template Provider.
         info!("Starting downstream server at {listening_address}");
+        let (static_public_key, certificate) =
+            credentials.check().await.map_err(JDCError::shutdown)?;
+        info!(
+            static_public_key = %static_public_key,
+            not_valid_after = certificate.not_valid_after(),
+            "Noise server certificate loaded (not_valid_after is unix time)"
+        );
         let server = TcpListener::bind(listening_address).await.map_err(|e| {
             error!(error = ?e, "Failed to bind downstream server at {listening_address}");
             JDCError::shutdown(e)
@@ -745,8 +1180,11 @@ impl ChannelManager {
                                 let fallback_coordinator_inner = fallback_coordinator.clone();
                                 let channel_manager_sender_inner = channel_manager_sender.clone();
                                 let task_manager_inner = task_manager_clone.clone();
-                                let supported_extensions_inner = supported_extensions.clone();
-                                let required_extensions_inner = required_extensions.clone();
+                                let supported_extensions_inner =
+                                    supported_downstream_extensions.clone();
+                                let required_extensions_inner =
+                                    required_downstream_extensions.clone();
+                                let credentials_inner = credentials.clone();
 
                                 // Tracked from the handshake on, so a connection accepted by this
                                 // generation is never set up after fallback has completed; the
@@ -762,7 +1200,7 @@ impl ChannelManager {
                                             info!("Fallback received during handshake, dropping connection");
                                             return;
                                         }
-                                        result = accept_noise_connection(stream, authority_public_key, authority_secret_key, cert_validity_sec) => {
+                                        result = accept_noise_connection(stream, &credentials_inner) => {
                                             match result {
                                                 Ok(r) => r,
                                                 Err(e) => {
@@ -822,6 +1260,10 @@ impl ChannelManager {
 
                                 Err(e) => {
                                     error!(error = ?e, "Failed to accept new downstream connection");
+                                    // accept() fails without consuming the pending connection when descriptors or
+                                    // socket buffers run out, so the listener stays readable and an immediate retry
+                                    // fails again. Pace the retries so the loop neither spins nor floods the log.
+                                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                                 }
                             }
                     }
@@ -959,6 +1401,28 @@ impl ChannelManager {
             .remove(&downstream_id);
     }
 
+    // Releases what JDC keeps for `downstream`'s channel `channel_id` once the channel closes,
+    // whichever side closed it: the channel, its place in the downstream's group, its vardiff
+    // state and the routing entries of its jobs. The downstream's other channels keep theirs.
+    #[allow(clippy::result_large_err)]
+    fn release_downstream_channel(
+        &self,
+        downstream: &Downstream,
+        channel_id: ChannelId,
+    ) -> JDCResult<(), error::ChannelManager> {
+        let downstream_id = downstream.downstream_id;
+        downstream
+            .group_channel
+            .with(|group_channel| group_channel.remove_channel_id(channel_id))
+            .map_err(JDCError::shutdown)?;
+        downstream.extended_channels.remove(&channel_id);
+        downstream.standard_channels.remove(&channel_id);
+        self.vardiff.remove(&(downstream_id, channel_id).into());
+        self.downstream_channel_id_and_job_id_to_template_id
+            .retain(|key, _| key.downstream_id != downstream_id || key.channel_id != channel_id);
+        Ok(())
+    }
+
     /// Handles messages received from the JDS subsystem.  
     ///  
     /// This method listens for incoming frames on the `jd_receiver` channel.  
@@ -1077,6 +1541,26 @@ impl ChannelManager {
 
         match message {
             MiningOwned::OpenExtendedMiningChannel(downstream_channel_request) => {
+                // The channel constructor refuses this request on its hashrate or max target, and
+                // forwarding it upstream would cost JDC the connection it is bootstrapping.
+                // Answer the downstream with the error code the constructor builds instead.
+                if hash_rate_to_target(
+                    downstream_channel_request.nominal_hash_rate.into(),
+                    self.shares_per_minute.into(),
+                )
+                .is_err()
+                    || Target::from_le_bytes(downstream_channel_request.max_target.to_array())
+                        == Target::ZERO
+                {
+                    self.handle_mining_message_from_client(
+                        Some(downstream_id),
+                        MiningOwned::OpenExtendedMiningChannel(downstream_channel_request),
+                        tlvs.as_deref(),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+
                 let downstream_msg = downstream_channel_request.clone();
 
                 match self.upstream_state.get() {
@@ -1096,7 +1580,7 @@ impl ChannelManager {
                             let identity = self.user_identity().to_string();
                             upstream_message.user_identity =
                                 identity.as_str().try_into().map_err(JDCError::shutdown)?;
-                            upstream_message.request_id = 1;
+                            upstream_message.request_id = UPSTREAM_CHANNEL_REQUEST_ID;
                             // The upstream extended channel is opened once and its
                             // `extranonce_size` is fixed. Size its rollable region to fit:
                             //   - JDC's own `local_index` (JDC_LOCAL_PREFIX_BYTES), plus
@@ -1113,19 +1597,7 @@ impl ChannelManager {
                                 std::cmp::max(reserved_downstream_rollable, downstream_min),
                             );
                             upstream_message.min_extranonce_size = upstream_min as u16;
-                            let upstream_message =
-                                MiningOwned::OpenExtendedMiningChannel(upstream_message);
-                            let sv2_frame = OutboundFrame::from_message(AnyMessageOwned::Mining(
-                                upstream_message,
-                            ))
-                            .map_err(JDCError::shutdown)?;
-                            self.channel_manager_io
-                                .upstream_sender
-                                .send(sv2_frame)
-                                .await
-                                .map_err(|_| {
-                                    JDCError::fallback(JDCErrorKind::ChannelErrorSender)
-                                })?;
+                            self.open_upstream_channel(upstream_message).await?;
                         }
                     }
                     UpstreamState::Pending => {
@@ -1154,6 +1626,26 @@ impl ChannelManager {
                 }
             }
             MiningOwned::OpenStandardMiningChannel(downstream_channel_request) => {
+                // The channel constructor refuses this request on its hashrate or max target, and
+                // forwarding it upstream would cost JDC the connection it is bootstrapping.
+                // Answer the downstream with the error code the constructor builds instead.
+                if hash_rate_to_target(
+                    downstream_channel_request.nominal_hash_rate.into(),
+                    self.shares_per_minute.into(),
+                )
+                .is_err()
+                    || Target::from_le_bytes(downstream_channel_request.max_target.to_array())
+                        == Target::ZERO
+                {
+                    self.handle_mining_message_from_client(
+                        Some(downstream_id),
+                        MiningOwned::OpenStandardMiningChannel(downstream_channel_request),
+                        tlvs.as_deref(),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+
                 let downstream_msg = downstream_channel_request.clone();
 
                 match self.upstream_state.get() {
@@ -1178,23 +1670,12 @@ impl ChannelManager {
                             let identity = self.user_identity().to_string();
                             let upstream_open = OpenExtendedMiningChannelOwned {
                                 user_identity: identity.as_str().try_into().unwrap(),
-                                request_id: 1,
+                                request_id: UPSTREAM_CHANNEL_REQUEST_ID,
                                 nominal_hash_rate: downstream_channel_request.nominal_hash_rate,
                                 max_target: downstream_channel_request.max_target,
                                 min_extranonce_size: upstream_min_extranonce_size,
                             };
-
-                            let message = MiningOwned::OpenExtendedMiningChannel(upstream_open);
-                            let sv2_frame =
-                                OutboundFrame::from_message(AnyMessageOwned::Mining(message))
-                                    .map_err(JDCError::shutdown)?;
-                            self.channel_manager_io
-                                .upstream_sender
-                                .send(sv2_frame)
-                                .await
-                                .map_err(|_| {
-                                    JDCError::fallback(JDCErrorKind::ChannelErrorSender)
-                                })?;
+                            self.open_upstream_channel(upstream_open).await?;
                         }
                     }
                     UpstreamState::Pending => {
@@ -1234,7 +1715,8 @@ impl ChannelManager {
     }
 
     /// Sends a transaction-data request for `template`, and keeps the template until the request
-    /// is answered.
+    /// is answered. Solo work, handed out with the miner's own outputs, is never declared, so a
+    /// template carrying it gets no request.
     ///
     /// Only call this when the response can be consumed (i.e., `UpstreamState::Connected`
     /// in full-template mode). Of the templates received before the upstream channel opens,
@@ -1243,6 +1725,9 @@ impl ChannelManager {
         &self,
         template: &NewTemplateOwned,
     ) -> JDCResult<(), error::ChannelManager> {
+        if !self.goes_upstream(template)? {
+            return Ok(());
+        }
         let template_id = template.template_id;
         let released = self
             .requested_templates
@@ -1327,6 +1812,9 @@ impl ChannelManager {
 
         for i in 0..token_to_allocate {
             let request_id = self.request_id_factory.fetch_add(1, Ordering::Relaxed);
+            self.mining_job_tokens
+                .with(|tokens| tokens.request(request_id))
+                .map_err(JDCError::shutdown)?;
 
             debug!(
                 request_id,
@@ -1359,19 +1847,69 @@ impl ChannelManager {
         Ok(())
     }
 
-    // The coinbase outputs a job built from `template` pays: the outputs the JDS handed out, with
-    // everything the template leaves for the coinbase in the first one.
+    // The coinbase outputs a job built from `template` pays: the outputs JDC put in the template's
+    // downstream jobs, with everything the template leaves for the coinbase in the first one.
     #[allow(clippy::result_large_err)]
     fn coinbase_outputs_for(
         &self,
         template: &NewTemplateOwned,
     ) -> JDCResult<Vec<TxOut>, error::ChannelManager> {
-        let mut outputs = deserialize_outputs(
-            self.coinbase_outputs.get().map_err(JDCError::shutdown)?,
-        )
-        .map_err(|_| JDCError::shutdown(JDCErrorKind::ChannelManagerHasBadCoinbaseOutputs))?;
+        let mut outputs = self
+            .output_sets
+            .with(|output_sets| output_sets.of(template.template_id).outputs.clone())
+            .map_err(JDCError::shutdown)?;
         outputs[0].value = Amount::from_sat(template.coinbase_tx_value_remaining);
         Ok(outputs)
+    }
+
+    // Whether work on `template` can go upstream: a template handed out with the miner's own
+    // outputs, before the JDS's first answer, is solo work.
+    #[allow(clippy::result_large_err)]
+    fn goes_upstream(&self, template: &NewTemplateOwned) -> JDCResult<bool, error::ChannelManager> {
+        self.output_sets
+            .with(|output_sets| !output_sets.of(template.template_id).miners_own)
+            .map_err(JDCError::shutdown)
+    }
+
+    // The token for `template`'s upstream job, left in the queue: the oldest token whose
+    // `AllocateMiningJobToken.Success` carried the outputs JDC put in the template's downstream
+    // jobs, or the oldest token if none did (see `MiningJobTokens::peek_for`). The tokens this
+    // skips grow older.
+    #[allow(clippy::result_large_err)]
+    fn token_for(
+        &self,
+        template: &NewTemplateOwned,
+    ) -> JDCResult<Option<AllocateMiningJobTokenSuccessOwned>, error::ChannelManager> {
+        let outputs = self.serialized_outputs_of(template)?;
+        self.mining_job_tokens
+            .with(|tokens| tokens.peek_for(&outputs).cloned())
+            .map_err(JDCError::shutdown)
+    }
+
+    // The outputs JDC put in `template`'s downstream jobs, serialized as a token answer carries
+    // them.
+    #[allow(clippy::result_large_err)]
+    fn serialized_outputs_of(
+        &self,
+        template: &NewTemplateOwned,
+    ) -> JDCResult<Vec<u8>, error::ChannelManager> {
+        self.output_sets
+            .with(|output_sets| output_sets.of(template.template_id).serialized.clone())
+            .map_err(JDCError::shutdown)
+    }
+
+    // The job ID shares on `template_id` go upstream with, once its custom job is acknowledged.
+    #[allow(clippy::result_large_err)]
+    fn upstream_job_id_for(
+        &self,
+        template_id: Option<TemplateId>,
+    ) -> JDCResult<Option<UpstreamJobId>, error::ChannelManager> {
+        let Some(template_id) = template_id else {
+            return Ok(None);
+        };
+        self.custom_jobs
+            .with(|jobs| jobs.upstream_job_id(template_id))
+            .map_err(JDCError::shutdown)
     }
 
     // Builds the coinbase-only custom job that puts `template` on the upstream channel, paying
@@ -1379,9 +1917,11 @@ impl ChannelManager {
     //
     // Returns `None` while there is no upstream channel, chain tip for the template, job factory
     // or token to build the job with, and an error when the job factory rejects the template. A
-    // future template has a chain tip only once a prevhash activates it. The token is taken
-    // from the queue only once the job is built. With everything but a token in place, the
-    // template waits for one (see `wait_for_token`), and the token that arrives builds the job.
+    // future template has a chain tip only once a prevhash activates it, and a template handed
+    // out with the miner's own outputs is solo work, so it gets no job either, nor does a template
+    // whose custom job was built already. The token is taken from the queue only once the job is
+    // built. With everything but a token in place, the template waits for one (see
+    // `wait_for_token`), and the token that arrives builds the job.
     async fn build_coinbase_only_custom_job(
         &self,
         template: &NewTemplateOwned,
@@ -1407,14 +1947,19 @@ impl ChannelManager {
             .job_factory
             .with(|job_factory| job_factory.is_some())
             .map_err(JDCError::shutdown)?;
-        if !has_job_factory {
+        if !has_job_factory || !self.goes_upstream(template)? {
             return Ok(None);
         }
-        let Some(token) = self
-            .allocate_tokens
-            .with(|tokens| tokens.front().map(|token| token.mining_job_token.clone()))
+        // A template has a single custom job: the upstream channel opening, or a token arriving
+        // for a template, finds its job built already.
+        if self
+            .custom_jobs
+            .with(|jobs| jobs.contains(template.template_id))
             .map_err(JDCError::shutdown)?
-        else {
+        {
+            return Ok(None);
+        }
+        let Some(token) = self.token_for(template)? else {
             self.wait_for_token(WaitingWork::CustomJob {
                 template: template.clone(),
             })
@@ -1422,7 +1967,6 @@ impl ChannelManager {
             return Ok(None);
         };
         let coinbase_outputs = self.coinbase_outputs_for(template)?;
-        let coinbase_output = consensus::serialize(&coinbase_outputs);
 
         let custom_job = self
             .job_factory
@@ -1431,10 +1975,10 @@ impl ChannelManager {
                     job_factory.new_custom_job(
                         upstream_channel_id,
                         self.request_id_factory.fetch_add(1, Ordering::Relaxed),
-                        token,
+                        token.mining_job_token.clone(),
                         prev_hash.clone().into(),
                         template.clone(),
-                        coinbase_outputs,
+                        coinbase_outputs.clone(),
                         full_extranonce_size,
                     )
                 })
@@ -1455,20 +1999,21 @@ impl ChannelManager {
             JDCError::shutdown(JDCErrorKind::FailedToCreateCustomJob)
         })?;
 
-        self.allocate_tokens
-            .with(|tokens| tokens.pop_front())
+        self.mining_job_tokens
+            .with(|tokens| tokens.spend(token.request_id))
             .map_err(JDCError::shutdown)?;
-        self.last_declare_job_store.insert(
-            custom_job.request_id,
-            DeclaredJob {
-                declare_mining_job: None,
-                template: template.clone(),
-                prev_hash: Some(prev_hash),
-                set_custom_mining_job: Some(custom_job.clone()),
-                coinbase_output,
-                tx_list: Vec::new(),
-            },
-        );
+        self.custom_jobs
+            .with(|jobs| {
+                jobs.insert(CustomJob {
+                    request_id: custom_job.request_id,
+                    template: template.clone(),
+                    coinbase_outputs,
+                    stage: CustomJobStage::Proposed {
+                        custom_job: custom_job.clone(),
+                    },
+                })
+            })
+            .map_err(JDCError::shutdown)?;
         Ok(Some(custom_job))
     }
 
@@ -1633,23 +2178,8 @@ impl ChannelManager {
         }
 
         if !messages.is_empty() {
-            let mut downstream_hashrate = 0.0;
-            let mut min_target = [0xff; 32];
-
-            self.downstream.for_each(|_, downstream| {
-                let mut update_from_channel = |hashrate: f32, target: &Target| {
-                    downstream_hashrate += hashrate;
-                    min_target = std::cmp::min(target.to_le_bytes(), min_target);
-                };
-
-                downstream.standard_channels.for_each(|_, channel| {
-                    update_from_channel(channel.get_nominal_hashrate(), channel.get_target());
-                });
-
-                downstream.extended_channels.for_each(|_, channel| {
-                    update_from_channel(channel.get_nominal_hashrate(), channel.get_target());
-                });
-            });
+            let (downstream_hashrate, min_target) =
+                upstream_channel_update(self.downstream_channels());
 
             self.upstream_channel
                 .with(|maybe_upstream_channel| {
@@ -1668,7 +2198,7 @@ impl ChannelManager {
                             MiningOwned::UpdateChannel(UpdateChannelOwned {
                                 channel_id: upstream_channel.get_channel_id(),
                                 nominal_hash_rate: downstream_hashrate,
-                                max_target: min_target.into(),
+                                max_target: min_target.to_le_bytes().into(),
                             })
                             .into(),
                         );
@@ -1688,6 +2218,20 @@ impl ChannelManager {
 
         info!("Vardiff update cycle complete");
         Ok(())
+    }
+
+    // The nominal hashrate and target of every downstream channel, standard and extended.
+    fn downstream_channels(&self) -> Vec<(Hashrate, Target)> {
+        let mut channels = Vec::new();
+        self.downstream.for_each(|_, downstream| {
+            downstream.standard_channels.for_each(|_, channel| {
+                channels.push((channel.get_nominal_hashrate(), *channel.get_target()));
+            });
+            downstream.extended_channels.for_each(|_, channel| {
+                channels.push((channel.get_nominal_hashrate(), *channel.get_target()));
+            });
+        });
+        channels
     }
 
     /// Runs `f` while holding the downstream map entry guard.
@@ -1733,7 +2277,10 @@ impl ChannelManager {
         &self,
         coinbase_outputs: Vec<TxOut>,
     ) -> JDCResult<(), error::ChannelManager> {
-        let msg = coinbase_output_constraints_message(coinbase_outputs);
+        let msg = coinbase_output_constraints_message(coinbase_outputs).map_err(|e| {
+            error!(error = %e, "Configured coinbase outputs don't fit CoinbaseOutputConstraints");
+            JDCError::shutdown(JDCErrorKind::CoinbaseOutputConstraints(e))
+        })?;
 
         self.channel_manager_io
             .tp_sender

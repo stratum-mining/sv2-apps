@@ -2,7 +2,7 @@ use stratum_apps::stratum_core::parsers_sv2::{AnyMessageOwned, JobDeclarationOwn
 // This file contains integration tests for the `JDC/S` module.
 use integration_tests_sv2::{
     interceptor::{IgnoreMessage, MessageDirection, ReplaceMessage},
-    mock_roles::{MockDownstream, WithSetup},
+    mocks::{ClientSetupConnection, MockClient},
     start_jdc_with_user_identities,
     template_provider::DifficultyLevel,
     *,
@@ -83,11 +83,10 @@ async fn multiple_jdc_sessions() {
         false,
         Some(jd_client_sv2::config::ConfigJDCMode::SoloMining),
     );
-    let _solo_downstream = MockDownstream::new(
+    let _solo_downstream = MockClient::new(
         solo_jdc_addr,
-        WithSetup::yes_with_defaults(Protocol::MiningProtocol, 0),
+        Some(ClientSetupConnection::new(Protocol::MiningProtocol)),
     )
-    .start()
     .await;
 
     solo_tp_sniffer
@@ -185,25 +184,19 @@ async fn jds_reject_setup_connection_with_non_job_declaration_protocol() {
     let (tp, _tp_addr) = start_template_provider(None, DifficultyLevel::Low);
     let (pool, _pool_addr, jds_addr, _) =
         start_pool_with_jds(tp.bitcoin_core(), vec![], vec![], false).await;
-    let (sniffer, sniffer_addr) = start_sniffer("mock-jds", jds_addr, false, vec![], None);
-    let _mock_downstream = MockDownstream::new(
-        sniffer_addr,
-        WithSetup::yes_with_defaults(Protocol::TemplateDistributionProtocol, 0),
+    let mock_downstream = MockClient::new(
+        jds_addr,
+        Some(ClientSetupConnection::new(
+            Protocol::TemplateDistributionProtocol,
+        )),
     )
-    .start()
     .await;
 
-    sniffer
-        .wait_for_message_type(MessageDirection::ToUpstream, MESSAGE_TYPE_SETUP_CONNECTION)
-        .await;
-    sniffer
-        .wait_for_message_type(
-            MessageDirection::ToDownstream,
-            MESSAGE_TYPE_SETUP_CONNECTION_ERROR,
-        )
+    mock_downstream
+        .wait_for_message_type(MESSAGE_TYPE_SETUP_CONNECTION_ERROR)
         .await;
 
-    let setup_connection_error = sniffer.next_message_from_upstream();
+    let setup_connection_error = mock_downstream.next_message();
     let setup_connection_error = match setup_connection_error {
         Some((
             _,
@@ -227,25 +220,17 @@ async fn jds_reject_setup_connection_without_declare_tx_data_flag() {
     let (tp, _tp_addr) = start_template_provider(None, DifficultyLevel::Low);
     let (pool, _pool_addr, jds_addr, _) =
         start_pool_with_jds(tp.bitcoin_core(), vec![], vec![], false).await;
-    let (sniffer, sniffer_addr) = start_sniffer("mock-jds", jds_addr, false, vec![], None);
-    let _mock_downstream = MockDownstream::new(
-        sniffer_addr,
-        WithSetup::yes_with_defaults(Protocol::JobDeclarationProtocol, 0),
+    let mock_downstream = MockClient::new(
+        jds_addr,
+        Some(ClientSetupConnection::new(Protocol::JobDeclarationProtocol)),
     )
-    .start()
     .await;
 
-    sniffer
-        .wait_for_message_type(MessageDirection::ToUpstream, MESSAGE_TYPE_SETUP_CONNECTION)
-        .await;
-    sniffer
-        .wait_for_message_type(
-            MessageDirection::ToDownstream,
-            MESSAGE_TYPE_SETUP_CONNECTION_ERROR,
-        )
+    mock_downstream
+        .wait_for_message_type(MESSAGE_TYPE_SETUP_CONNECTION_ERROR)
         .await;
 
-    let setup_connection_error = sniffer.next_message_from_upstream();
+    let setup_connection_error = mock_downstream.next_message();
     let setup_connection_error = match setup_connection_error {
         Some((
             _,
@@ -271,36 +256,21 @@ async fn jds_reject_setup_connection_with_unsupported_version() {
     let (tp, _tp_addr) = start_template_provider(None, DifficultyLevel::Low);
     let (pool, _pool_addr, jds_addr, _) =
         start_pool_with_jds(tp.bitcoin_core(), vec![], vec![], false).await;
-    let (sniffer, sniffer_addr) = start_sniffer("mock-jds", jds_addr, false, vec![], None);
-    let _mock_downstream = MockDownstream::new(
-        sniffer_addr,
-        WithSetup::yes(SetupConnectionOwned {
-            protocol: Protocol::JobDeclarationProtocol,
+    let mock_downstream = MockClient::new(
+        jds_addr,
+        Some(ClientSetupConnection {
             min_version: 3,
             max_version: 3,
-            flags: 0,
-            endpoint_host: "0.0.0.0".try_into().unwrap(),
-            endpoint_port: 0,
-            vendor: "integration-test".try_into().unwrap(),
-            hardware_version: "".try_into().unwrap(),
-            firmware: "".try_into().unwrap(),
-            device_id: "".try_into().unwrap(),
+            ..ClientSetupConnection::new(Protocol::JobDeclarationProtocol)
         }),
     )
-    .start()
     .await;
 
-    sniffer
-        .wait_for_message_type(MessageDirection::ToUpstream, MESSAGE_TYPE_SETUP_CONNECTION)
-        .await;
-    sniffer
-        .wait_for_message_type(
-            MessageDirection::ToDownstream,
-            MESSAGE_TYPE_SETUP_CONNECTION_ERROR,
-        )
+    mock_downstream
+        .wait_for_message_type(MESSAGE_TYPE_SETUP_CONNECTION_ERROR)
         .await;
 
-    let setup_connection_error = sniffer.next_message_from_upstream();
+    let setup_connection_error = mock_downstream.next_message();
     let setup_connection_error = match setup_connection_error {
         Some((
             _,
@@ -334,36 +304,21 @@ async fn jdc_reject_downstream_setup_connection_with_unsupported_version() {
         false,
         None,
     );
-    let (sniffer, sniffer_addr) = start_sniffer("mock-jdc", jdc_addr, false, vec![], None);
-    let _mock_downstream = MockDownstream::new(
-        sniffer_addr,
-        WithSetup::yes(SetupConnectionOwned {
-            protocol: Protocol::MiningProtocol,
+    let mock_downstream = MockClient::new(
+        jdc_addr,
+        Some(ClientSetupConnection {
             min_version: 3,
             max_version: 3,
-            flags: 0,
-            endpoint_host: "0.0.0.0".try_into().unwrap(),
-            endpoint_port: 0,
-            vendor: "integration-test".try_into().unwrap(),
-            hardware_version: "".try_into().unwrap(),
-            firmware: "".try_into().unwrap(),
-            device_id: "".try_into().unwrap(),
+            ..ClientSetupConnection::new(Protocol::MiningProtocol)
         }),
     )
-    .start()
     .await;
 
-    sniffer
-        .wait_for_message_type(MessageDirection::ToUpstream, MESSAGE_TYPE_SETUP_CONNECTION)
-        .await;
-    sniffer
-        .wait_for_message_type(
-            MessageDirection::ToDownstream,
-            MESSAGE_TYPE_SETUP_CONNECTION_ERROR,
-        )
+    mock_downstream
+        .wait_for_message_type(MESSAGE_TYPE_SETUP_CONNECTION_ERROR)
         .await;
 
-    let setup_connection_error = sniffer.next_message_from_upstream();
+    let setup_connection_error = mock_downstream.next_message();
     let setup_connection_error = match setup_connection_error {
         Some((
             _,
@@ -430,26 +385,18 @@ async fn jds_reject_declare_mining_job_with_invalid_mining_job_token() {
     let (tp, _tp_addr) = start_template_provider(None, DifficultyLevel::Low);
     let (pool, _pool_addr, jds_addr, _) =
         start_pool_with_jds(tp.bitcoin_core(), vec![], vec![], false).await;
-    let (sniffer, sniffer_addr) = start_sniffer("mock-jds", jds_addr, false, vec![], None);
-    let send_to_jds = MockDownstream::new(
-        sniffer_addr,
-        WithSetup::yes_with_defaults(Protocol::JobDeclarationProtocol, 0b0001),
+    let mock_downstream = MockClient::new(
+        jds_addr,
+        Some(ClientSetupConnection {
+            flags: 0b0001,
+            ..ClientSetupConnection::new(Protocol::JobDeclarationProtocol)
+        }),
     )
-    .start()
     .await;
 
     // complete SetupConnection handshake
-    sniffer
-        .wait_for_message_type_and_clean_queue(
-            MessageDirection::ToUpstream,
-            MESSAGE_TYPE_SETUP_CONNECTION,
-        )
-        .await;
-    sniffer
-        .wait_for_message_type_and_clean_queue(
-            MessageDirection::ToDownstream,
-            MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS,
-        )
+    mock_downstream
+        .wait_for_message_type_and_clean_queue(MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS)
         .await;
 
     // Deliberately send a malformed token (1 byte instead of 8-byte JdToken) to exercise
@@ -465,24 +412,15 @@ async fn jds_reject_declare_mining_job_with_invalid_mining_job_token() {
             excess_data: Vec::<u8>::new().try_into().unwrap(),
         }),
     );
-    send_to_jds.send(malformed_token_declare).await.unwrap();
+    mock_downstream.send(malformed_token_declare).await;
 
-    sniffer
-        .wait_for_message_type_and_clean_queue(
-            MessageDirection::ToUpstream,
-            MESSAGE_TYPE_DECLARE_MINING_JOB,
-        )
-        .await;
-    sniffer
-        .wait_for_message_type(
-            MessageDirection::ToDownstream,
-            MESSAGE_TYPE_DECLARE_MINING_JOB_ERROR,
-        )
+    mock_downstream
+        .wait_for_message_type(MESSAGE_TYPE_DECLARE_MINING_JOB_ERROR)
         .await;
 
     // Even with an undecodable token, JDS should respond with a protocol-level error
     // (not disconnect or panic) so downstream gets an explicit rejection reason.
-    let malformed_token_error = sniffer.next_message_from_upstream();
+    let malformed_token_error = mock_downstream.next_message();
     let malformed_token_error = match malformed_token_error {
         Some((
             _,
@@ -499,8 +437,7 @@ async fn jds_reject_declare_mining_job_with_invalid_mining_job_token() {
         "DeclareMiningJobError should use invalid-mining-job-token for malformed token"
     );
 
-    sniffer.clean_queue(MessageDirection::ToUpstream);
-    sniffer.clean_queue(MessageDirection::ToDownstream);
+    mock_downstream.clean_queue();
 
     // Send a well-formed but never-allocated token to exercise the ownership/allocation
     // validation branch (distinct from malformed token parsing).
@@ -515,22 +452,13 @@ async fn jds_reject_declare_mining_job_with_invalid_mining_job_token() {
             excess_data: Vec::<u8>::new().try_into().unwrap(),
         }),
     );
-    send_to_jds.send(unallocated_token_declare).await.unwrap();
+    mock_downstream.send(unallocated_token_declare).await;
 
-    sniffer
-        .wait_for_message_type_and_clean_queue(
-            MessageDirection::ToUpstream,
-            MESSAGE_TYPE_DECLARE_MINING_JOB,
-        )
-        .await;
-    sniffer
-        .wait_for_message_type(
-            MessageDirection::ToDownstream,
-            MESSAGE_TYPE_DECLARE_MINING_JOB_ERROR,
-        )
+    mock_downstream
+        .wait_for_message_type(MESSAGE_TYPE_DECLARE_MINING_JOB_ERROR)
         .await;
 
-    let unallocated_token_error = sniffer.next_message_from_upstream();
+    let unallocated_token_error = mock_downstream.next_message();
     let unallocated_token_error = match unallocated_token_error {
         Some((
             _,
@@ -558,49 +486,39 @@ async fn jds_accepts_multiple_identities_on_one_connection() {
     let (tp, _tp_addr) = start_template_provider(None, DifficultyLevel::Low);
     let (pool, _pool_addr, jds_addr, _) =
         start_pool_with_jds(tp.bitcoin_core(), vec![], vec![], false).await;
-    let (sniffer, sniffer_addr) = start_sniffer("mock-jds", jds_addr, false, vec![], None);
-    let send_to_jds = MockDownstream::new(
-        sniffer_addr,
-        WithSetup::yes_with_defaults(Protocol::JobDeclarationProtocol, 0b0001),
+    let mock_downstream = MockClient::new(
+        jds_addr,
+        Some(ClientSetupConnection {
+            flags: 0b0001,
+            ..ClientSetupConnection::new(Protocol::JobDeclarationProtocol)
+        }),
     )
-    .start()
     .await;
 
-    sniffer
-        .wait_for_message_type_and_clean_queue(
-            MessageDirection::ToUpstream,
-            MESSAGE_TYPE_SETUP_CONNECTION,
-        )
-        .await;
-    sniffer
-        .wait_for_message_type_and_clean_queue(
-            MessageDirection::ToDownstream,
-            MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS,
-        )
+    mock_downstream
+        .wait_for_message_type_and_clean_queue(MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS)
         .await;
 
-    send_to_jds
+    mock_downstream
         .send(AnyMessageOwned::JobDeclaration(
             parsers_sv2::JobDeclarationOwned::AllocateMiningJobToken(AllocateMiningJobTokenOwned {
                 request_id: 1,
                 user_identifier: "farm_01".try_into().unwrap(),
             }),
         ))
-        .await
-        .unwrap();
-    send_to_jds
+        .await;
+    mock_downstream
         .send(AnyMessageOwned::JobDeclaration(
             parsers_sv2::JobDeclarationOwned::AllocateMiningJobToken(AllocateMiningJobTokenOwned {
                 request_id: 2,
                 user_identifier: "farm_02".try_into().unwrap(),
             }),
         ))
-        .await
-        .unwrap();
+        .await;
 
     let mut allocate_success_request_ids = Vec::new();
     while allocate_success_request_ids.len() < 2 {
-        match sniffer.next_message_from_upstream() {
+        match mock_downstream.next_message() {
             Some((
                 _,
                 AnyMessageOwned::JobDeclaration(
@@ -608,7 +526,7 @@ async fn jds_accepts_multiple_identities_on_one_connection() {
                 ),
             )) => allocate_success_request_ids.push(msg.request_id),
             Some(_) => continue,
-            // Yield so the sniffer's own task gets a chance to run and populate the
+            // Yield so the mock's own task gets a chance to run and populate the
             // queue, instead of busy-spinning the executor while nothing has arrived yet.
             None => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
         }
@@ -672,29 +590,17 @@ async fn pool_rejects_reused_set_custom_mining_job_token() {
     // used, and replay the same SetCustomMiningJob on that channel. With a known channel and a
     // matching identity, the only reason left to reject it is the already-consumed token.
     // Expected result: JDS rejects it as invalid-mining-job-token.
-    let (mock_pool_sniffer, mock_pool_sniffer_addr) =
-        start_sniffer("mock-pool", pool_addr, false, vec![], None);
-    let send_to_pool = MockDownstream::new(
-        mock_pool_sniffer_addr,
-        WithSetup::yes_with_defaults(Protocol::MiningProtocol, 0),
+    let mock_downstream = MockClient::new(
+        pool_addr,
+        Some(ClientSetupConnection::new(Protocol::MiningProtocol)),
     )
-    .start()
     .await;
 
-    mock_pool_sniffer
-        .wait_for_message_type_and_clean_queue(
-            MessageDirection::ToUpstream,
-            MESSAGE_TYPE_SETUP_CONNECTION,
-        )
-        .await;
-    mock_pool_sniffer
-        .wait_for_message_type_and_clean_queue(
-            MessageDirection::ToDownstream,
-            MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS,
-        )
+    mock_downstream
+        .wait_for_message_type_and_clean_queue(MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS)
         .await;
 
-    send_to_pool
+    mock_downstream
         .send(AnyMessageOwned::Mining(
             MiningOwned::OpenExtendedMiningChannel(OpenExtendedMiningChannelOwned {
                 request_id: 1,
@@ -704,16 +610,12 @@ async fn pool_rejects_reused_set_custom_mining_job_token() {
                 min_extranonce_size: 0,
             }),
         ))
-        .await
-        .unwrap();
-    mock_pool_sniffer
-        .wait_for_message_type(
-            MessageDirection::ToDownstream,
-            MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS,
-        )
+        .await;
+    mock_downstream
+        .wait_for_message_type(MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS)
         .await;
     let mock_channel_id = loop {
-        match mock_pool_sniffer.next_message_from_upstream() {
+        match mock_downstream.next_message() {
             Some((
                 _,
                 AnyMessageOwned::Mining(MiningOwned::OpenExtendedMiningChannelSuccess(msg)),
@@ -726,20 +628,14 @@ async fn pool_rejects_reused_set_custom_mining_job_token() {
     replayed.channel_id = mock_channel_id;
     let replayed_set_custom_mining_job =
         AnyMessageOwned::Mining(MiningOwned::SetCustomMiningJob(replayed));
-    send_to_pool
-        .send(replayed_set_custom_mining_job)
-        .await
-        .unwrap();
+    mock_downstream.send(replayed_set_custom_mining_job).await;
 
-    mock_pool_sniffer
-        .wait_for_message_type(
-            MessageDirection::ToDownstream,
-            MESSAGE_TYPE_SET_CUSTOM_MINING_JOB_ERROR,
-        )
+    mock_downstream
+        .wait_for_message_type(MESSAGE_TYPE_SET_CUSTOM_MINING_JOB_ERROR)
         .await;
 
     let set_custom_mining_job_error = loop {
-        match mock_pool_sniffer.next_message_from_upstream() {
+        match mock_downstream.next_message() {
             Some((_, AnyMessageOwned::Mining(MiningOwned::SetCustomMiningJobError(msg)))) => {
                 break msg;
             }
@@ -802,13 +698,12 @@ async fn pool_rejects_set_custom_mining_job_with_mismatched_user_identity() {
 
     // A mock downstream opening a channel on JDC is enough to trigger job declaration, and
     // unlike a real miner it never finds a block, so the recorded job stays valid.
-    let send_to_jdc = MockDownstream::new(
+    let jdc_downstream = MockClient::new(
         jdc_addr,
-        WithSetup::yes_with_defaults(Protocol::MiningProtocol, 0),
+        Some(ClientSetupConnection::new(Protocol::MiningProtocol)),
     )
-    .start()
     .await;
-    send_to_jdc
+    jdc_downstream
         .send(AnyMessageOwned::Mining(
             MiningOwned::OpenExtendedMiningChannel(OpenExtendedMiningChannelOwned {
                 request_id: 1,
@@ -818,8 +713,7 @@ async fn pool_rejects_set_custom_mining_job_with_mismatched_user_identity() {
                 min_extranonce_size: 0,
             }),
         ))
-        .await
-        .unwrap();
+        .await;
 
     jdc_pool_record_sniffer
         .wait_for_message_type(
@@ -836,23 +730,17 @@ async fn pool_rejects_set_custom_mining_job_with_mismatched_user_identity() {
 
     // Present JDC's still-active token from a separate connection, on a channel opened under
     // a different identity.
-    let (mock_pool_sniffer, mock_pool_sniffer_addr) =
-        start_sniffer("mock-pool", pool_addr, false, vec![], None);
-    let send_to_pool = MockDownstream::new(
-        mock_pool_sniffer_addr,
-        WithSetup::yes_with_defaults(Protocol::MiningProtocol, 0),
+    let pool_downstream = MockClient::new(
+        pool_addr,
+        Some(ClientSetupConnection::new(Protocol::MiningProtocol)),
     )
-    .start()
     .await;
 
-    mock_pool_sniffer
-        .wait_for_message_type_and_clean_queue(
-            MessageDirection::ToDownstream,
-            MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS,
-        )
+    pool_downstream
+        .wait_for_message_type_and_clean_queue(MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS)
         .await;
 
-    send_to_pool
+    pool_downstream
         .send(AnyMessageOwned::Mining(
             MiningOwned::OpenExtendedMiningChannel(OpenExtendedMiningChannelOwned {
                 request_id: 1,
@@ -862,16 +750,12 @@ async fn pool_rejects_set_custom_mining_job_with_mismatched_user_identity() {
                 min_extranonce_size: 0,
             }),
         ))
-        .await
-        .unwrap();
-    mock_pool_sniffer
-        .wait_for_message_type(
-            MessageDirection::ToDownstream,
-            MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS,
-        )
+        .await;
+    pool_downstream
+        .wait_for_message_type(MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS)
         .await;
     let mock_channel_id = loop {
-        match mock_pool_sniffer.next_message_from_upstream() {
+        match pool_downstream.next_message() {
             Some((
                 _,
                 AnyMessageOwned::Mining(MiningOwned::OpenExtendedMiningChannelSuccess(msg)),
@@ -882,21 +766,17 @@ async fn pool_rejects_set_custom_mining_job_with_mismatched_user_identity() {
 
     let mut mismatched = jdc_set_custom_mining_job.clone();
     mismatched.channel_id = mock_channel_id;
-    send_to_pool
+    pool_downstream
         .send(AnyMessageOwned::Mining(MiningOwned::SetCustomMiningJob(
             mismatched,
         )))
-        .await
-        .unwrap();
+        .await;
 
-    mock_pool_sniffer
-        .wait_for_message_type(
-            MessageDirection::ToDownstream,
-            MESSAGE_TYPE_SET_CUSTOM_MINING_JOB_ERROR,
-        )
+    pool_downstream
+        .wait_for_message_type(MESSAGE_TYPE_SET_CUSTOM_MINING_JOB_ERROR)
         .await;
     let set_custom_mining_job_error = loop {
-        match mock_pool_sniffer.next_message_from_upstream() {
+        match pool_downstream.next_message() {
             Some((_, AnyMessageOwned::Mining(MiningOwned::SetCustomMiningJobError(msg)))) => {
                 break msg;
             }
@@ -914,7 +794,7 @@ async fn pool_rejects_set_custom_mining_job_with_mismatched_user_identity() {
     );
 
     // Same token and job, only the channel identity changes.
-    send_to_pool
+    pool_downstream
         .send(AnyMessageOwned::Mining(
             MiningOwned::OpenExtendedMiningChannel(OpenExtendedMiningChannelOwned {
                 request_id: 2,
@@ -924,16 +804,12 @@ async fn pool_rejects_set_custom_mining_job_with_mismatched_user_identity() {
                 min_extranonce_size: 0,
             }),
         ))
-        .await
-        .unwrap();
-    mock_pool_sniffer
-        .wait_for_message_type(
-            MessageDirection::ToDownstream,
-            MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS,
-        )
+        .await;
+    pool_downstream
+        .wait_for_message_type(MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS)
         .await;
     let matching_channel_id = loop {
-        match mock_pool_sniffer.next_message_from_upstream() {
+        match pool_downstream.next_message() {
             Some((
                 _,
                 AnyMessageOwned::Mining(MiningOwned::OpenExtendedMiningChannelSuccess(msg)),
@@ -944,21 +820,17 @@ async fn pool_rejects_set_custom_mining_job_with_mismatched_user_identity() {
 
     let mut matching = jdc_set_custom_mining_job.clone();
     matching.channel_id = matching_channel_id;
-    send_to_pool
+    pool_downstream
         .send(AnyMessageOwned::Mining(MiningOwned::SetCustomMiningJob(
             matching,
         )))
-        .await
-        .unwrap();
+        .await;
 
-    mock_pool_sniffer
-        .wait_for_message_type(
-            MessageDirection::ToDownstream,
-            MESSAGE_TYPE_SET_CUSTOM_MINING_JOB_SUCCESS,
-        )
+    pool_downstream
+        .wait_for_message_type(MESSAGE_TYPE_SET_CUSTOM_MINING_JOB_SUCCESS)
         .await;
     let set_custom_mining_job_success = loop {
-        match mock_pool_sniffer.next_message_from_upstream() {
+        match pool_downstream.next_message() {
             Some((_, AnyMessageOwned::Mining(MiningOwned::SetCustomMiningJobSuccess(msg)))) => {
                 break msg;
             }
@@ -1173,7 +1045,310 @@ async fn jds_wont_exit_upon_receiving_unexpected_txids_in_provide_missing_transa
     shutdown_all!(translator, jdc, pool);
 }
 
-// This test launches a JDC and leverages a MockDownstream to test the correct functionalities of
+// A transaction the JDS's node holds when a declaration is first validated can be gone from its
+// mempool, replaced here through RBF, by the time the client's answer is validated. The JDS asks
+// for it in one more round instead of refusing the declaration, and accepts the declaration once
+// it is supplied.
+#[tokio::test]
+async fn jds_asks_again_for_a_transaction_its_node_lost_between_rounds() {
+    start_tracing();
+    let (tp, _tp_addr) = start_template_provider(None, DifficultyLevel::Low);
+    let core = tp.bitcoin_core();
+    // One mature coinbase per transaction below, so each spends a confirmed coin of its own and
+    // either can be replaced on its own.
+    core.fund_wallet().unwrap();
+    core.generate_blocks(1);
+    let (_, held_txid) = core.create_mempool_transaction().unwrap();
+    let (_, unknown_txid) = core.create_mempool_transaction().unwrap();
+    let held_tx = core.mempool_transaction(held_txid).unwrap();
+    let unknown_tx = core.mempool_transaction(unknown_txid).unwrap();
+    // Replaced before the declaration, so the node never holds it: the first round asks for it.
+    core.replace_mempool_transaction(unknown_txid).unwrap();
+
+    let (pool, _pool_addr, jds_addr, _) = start_pool_with_jds(core, vec![], vec![], false).await;
+    let mock_jdc = connect_mock_jdc(jds_addr).await;
+
+    declare(core, &mock_jdc, 2, &[held_tx.clone(), unknown_tx.clone()]).await;
+    assert_eq!(next_unknown_tx_positions(&mock_jdc).await, (2, vec![1]));
+
+    // The node loses the transaction it held while the client answers.
+    core.replace_mempool_transaction(held_txid).unwrap();
+    supply(&mock_jdc, 2, &[unknown_tx]).await;
+    assert_eq!(next_unknown_tx_positions(&mock_jdc).await, (2, vec![0]));
+
+    supply(&mock_jdc, 2, &[held_tx]).await;
+    assert_eq!(next_declare_mining_job_success(&mock_jdc).await, 2);
+
+    shutdown_all!(pool);
+}
+
+// A client that moved on to a new chain tip has dropped the declarations it made at the previous
+// one and never answers for them. Here that is a second-round request, with the first round's
+// transactions already supplied. The JDS refuses the waiting declaration with stale-chain-tip
+// once it validates a declaration at the new tip.
+#[tokio::test]
+async fn jds_refuses_a_declaration_left_waiting_across_a_chain_tip() {
+    start_tracing();
+    let (tp, _tp_addr) = start_template_provider(None, DifficultyLevel::Low);
+    let core = tp.bitcoin_core();
+    core.fund_wallet().unwrap();
+    core.generate_blocks(1);
+    let (_, held_txid) = core.create_mempool_transaction().unwrap();
+    let (_, unknown_txid) = core.create_mempool_transaction().unwrap();
+    let held_tx = core.mempool_transaction(held_txid).unwrap();
+    let unknown_tx = core.mempool_transaction(unknown_txid).unwrap();
+    core.replace_mempool_transaction(unknown_txid).unwrap();
+
+    let (pool, _pool_addr, jds_addr, _) = start_pool_with_jds(core, vec![], vec![], false).await;
+    let mock_jdc = connect_mock_jdc(jds_addr).await;
+
+    declare(core, &mock_jdc, 2, &[held_tx, unknown_tx.clone()]).await;
+    assert_eq!(next_unknown_tx_positions(&mock_jdc).await, (2, vec![1]));
+    core.replace_mempool_transaction(held_txid).unwrap();
+    supply(&mock_jdc, 2, &[unknown_tx]).await;
+    assert_eq!(next_unknown_tx_positions(&mock_jdc).await, (2, vec![0]));
+
+    // The chain tip moves while the client is asked again, and the client never answers. The JDS
+    // hears of the new tip from its node a moment later, so the declarations made at it until
+    // then are answered stale-chain-tip themselves.
+    core.generate_blocks(1);
+    let (_, fresh_txid) = core.create_mempool_transaction().unwrap();
+    let fresh_tx = core.mempool_transaction(fresh_txid).unwrap();
+    let mut refused_with = None;
+    let mut accepted = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    for request_id in 3.. {
+        declare(core, &mock_jdc, request_id, &[fresh_tx.clone()]).await;
+        loop {
+            match next_jds_answer(&mock_jdc).await {
+                JobDeclarationOwned::DeclareMiningJobSuccess(msg)
+                    if msg.request_id == request_id =>
+                {
+                    accepted = true;
+                    break;
+                }
+                JobDeclarationOwned::DeclareMiningJobError(msg) if msg.request_id == 2 => {
+                    refused_with = Some(msg.error_code.as_utf8_or_hex().to_string());
+                }
+                JobDeclarationOwned::DeclareMiningJobError(msg) if msg.request_id == request_id => {
+                    assert_eq!(
+                        msg.error_code.as_utf8_or_hex(),
+                        ERROR_CODE_DECLARE_MINING_JOB_STALE_CHAIN_TIP
+                    );
+                    break;
+                }
+                msg => panic!("unexpected answer from the JDS: {msg:?}"),
+            }
+        }
+        if accepted || std::time::Instant::now() > deadline {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    assert!(
+        accepted,
+        "the JDS never accepted a declaration at the new tip"
+    );
+    assert_eq!(
+        refused_with.as_deref(),
+        Some(ERROR_CODE_DECLARE_MINING_JOB_STALE_CHAIN_TIP)
+    );
+
+    shutdown_all!(pool);
+}
+
+// The next message the JDS sends, waited for up to a minute.
+async fn next_jds_answer(mock_jdc: &MockClient) -> JobDeclarationOwned {
+    let started = std::time::Instant::now();
+    loop {
+        if let Some((_, AnyMessageOwned::JobDeclaration(msg))) = mock_jdc.next_message() {
+            return msg;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(60),
+            "timed out waiting for the JDS's next answer"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+// A client of the JDS at `jds_addr`, past its SetupConnection handshake.
+async fn connect_mock_jdc(jds_addr: std::net::SocketAddr) -> MockClient {
+    let mock_jdc = MockClient::new(
+        jds_addr,
+        Some(ClientSetupConnection {
+            flags: 0b0001,
+            ..ClientSetupConnection::new(Protocol::JobDeclarationProtocol)
+        }),
+    )
+    .await;
+    mock_jdc
+        .wait_for_message_type_and_clean_queue(MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS)
+        .await;
+    mock_jdc
+}
+
+// Allocates a token under `request_id` and declares `declared` with it under the same request
+// id. The coinbase is one Bitcoin Core's checkBlock accepts at `core`'s next height: the BIP34
+// height push, the outputs the token hands out, and the witness commitment the declared
+// transactions need since they carry witnesses.
+async fn declare(
+    core: &integration_tests_sv2::template_provider::BitcoinCore,
+    mock_jdc: &MockClient,
+    request_id: u32,
+    declared: &[stratum_apps::stratum_core::bitcoin::Transaction],
+) {
+    use stratum_apps::stratum_core::bitcoin::{
+        Amount, Block, CompactTarget, OutPoint, ScriptBuf, Sequence, Transaction, TxIn,
+        TxMerkleNode, TxOut, Witness,
+        block::{Header, Version as BlockVersion},
+        consensus::{deserialize, serialize},
+        hashes::Hash,
+        script::Builder,
+        transaction::Version as TxVersion,
+    };
+
+    mock_jdc
+        .send(AnyMessageOwned::JobDeclaration(
+            parsers_sv2::JobDeclarationOwned::AllocateMiningJobToken(AllocateMiningJobTokenOwned {
+                request_id,
+                user_identifier: "farm_01".try_into().unwrap(),
+            }),
+        ))
+        .await;
+    mock_jdc
+        .wait_for_message_type(MESSAGE_TYPE_ALLOCATE_MINING_JOB_TOKEN_SUCCESS)
+        .await;
+    let token = match mock_jdc.next_message() {
+        Some((
+            _,
+            AnyMessageOwned::JobDeclaration(
+                parsers_sv2::JobDeclarationOwned::AllocateMiningJobTokenSuccess(msg),
+            ),
+        )) => msg,
+        msg => panic!("Expected AllocateMiningJobTokenSuccess message, found: {msg:?}"),
+    };
+
+    // The commitment leaves the coinbase itself out, so it is computed before the coinbase is
+    // complete.
+    let next_height = core.get_blockchain_info().unwrap().blocks + 1;
+    let mut coinbase_tx = Transaction {
+        version: TxVersion::TWO,
+        lock_time: stratum_apps::stratum_core::bitcoin::absolute::LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint::null(),
+            script_sig: Builder::new().push_int(next_height).into_script(),
+            sequence: Sequence::MAX,
+            witness: Witness::from_slice(&[[0u8; 32]]),
+        }],
+        output: deserialize(token.coinbase_outputs.as_ref()).unwrap(),
+    };
+    let block = Block {
+        header: Header {
+            version: BlockVersion::TWO,
+            prev_blockhash: Hash::all_zeros(),
+            merkle_root: TxMerkleNode::all_zeros(),
+            time: 0,
+            bits: CompactTarget::from_consensus(0),
+            nonce: 0,
+        },
+        txdata: std::iter::once(coinbase_tx.clone())
+            .chain(declared.iter().cloned())
+            .collect(),
+    };
+    let commitment = Block::compute_witness_commitment(&block.witness_root().unwrap(), &[0u8; 32]);
+    let mut commitment_script = vec![0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed];
+    commitment_script.extend_from_slice(commitment.as_ref());
+    coinbase_tx.output.push(TxOut {
+        value: Amount::ZERO,
+        script_pubkey: ScriptBuf::from_bytes(commitment_script),
+    });
+    // The JDS reads the scriptSig length at byte 43 of the prefix and fills what the prefix
+    // leaves of the scriptSig with the extranonce: none, here.
+    let serialized_coinbase = serialize(&coinbase_tx);
+    let prefix_len = 43 + 1 + coinbase_tx.input[0].script_sig.len();
+    let (coinbase_tx_prefix, coinbase_tx_suffix) = serialized_coinbase.split_at(prefix_len);
+
+    mock_jdc
+        .send(AnyMessageOwned::JobDeclaration(
+            parsers_sv2::JobDeclarationOwned::DeclareMiningJob(DeclareMiningJobOwned {
+                request_id,
+                mining_job_token: token.mining_job_token.clone(),
+                version: 0x2000_0000,
+                coinbase_tx_prefix: coinbase_tx_prefix.to_vec().try_into().unwrap(),
+                coinbase_tx_suffix: coinbase_tx_suffix.to_vec().try_into().unwrap(),
+                wtxid_list: Seq064KOwned::new(
+                    declared
+                        .iter()
+                        .map(|tx| U256Owned::from(tx.compute_wtxid().to_byte_array()))
+                        .collect(),
+                )
+                .unwrap(),
+                excess_data: Vec::<u8>::new().try_into().unwrap(),
+            }),
+        ))
+        .await;
+}
+
+// Answers the JDS's last `ProvideMissingTransactions` for `request_id` with `transactions`.
+async fn supply(
+    mock_jdc: &MockClient,
+    request_id: u32,
+    transactions: &[stratum_apps::stratum_core::bitcoin::Transaction],
+) {
+    use stratum_apps::stratum_core::bitcoin::consensus::serialize;
+
+    mock_jdc
+        .send(AnyMessageOwned::JobDeclaration(
+            parsers_sv2::JobDeclarationOwned::ProvideMissingTransactionsSuccess(
+                ProvideMissingTransactionsSuccessOwned {
+                    request_id,
+                    transaction_list: Seq064KOwned::new(
+                        transactions
+                            .iter()
+                            .map(|tx| serialize(tx).try_into().unwrap())
+                            .collect(),
+                    )
+                    .unwrap(),
+                },
+            ),
+        ))
+        .await;
+}
+
+// The request id and positions of the next `ProvideMissingTransactions` the JDS sends.
+async fn next_unknown_tx_positions(mock_jdc: &MockClient) -> (u32, Vec<u16>) {
+    mock_jdc
+        .wait_for_message_type(MESSAGE_TYPE_PROVIDE_MISSING_TRANSACTIONS)
+        .await;
+    match mock_jdc.next_message() {
+        Some((
+            _,
+            AnyMessageOwned::JobDeclaration(
+                parsers_sv2::JobDeclarationOwned::ProvideMissingTransactions(msg),
+            ),
+        )) => (msg.request_id, msg.unknown_tx_position_list.into_inner()),
+        msg => panic!("Expected ProvideMissingTransactions message, found: {msg:?}"),
+    }
+}
+
+// The request id of the next `DeclareMiningJob.Success` the JDS sends.
+async fn next_declare_mining_job_success(mock_jdc: &MockClient) -> u32 {
+    mock_jdc
+        .wait_for_message_type(MESSAGE_TYPE_DECLARE_MINING_JOB_SUCCESS)
+        .await;
+    match mock_jdc.next_message() {
+        Some((
+            _,
+            AnyMessageOwned::JobDeclaration(
+                parsers_sv2::JobDeclarationOwned::DeclareMiningJobSuccess(msg),
+            ),
+        )) => msg.request_id,
+        msg => panic!("Expected DeclareMiningJobSuccess message, found: {msg:?}"),
+    }
+}
+
+// This test launches a JDC and leverages a MockClient to test the correct functionalities of
 // grouping extended channels.
 #[tokio::test]
 async fn jdc_group_extended_channels() {
@@ -1193,19 +1368,14 @@ async fn jdc_group_extended_channels() {
         None,
     );
 
-    let (sniffer, sniffer_addr) = start_sniffer("sniffer", jdc_addr, false, vec![], None);
+    let mock_downstream = MockClient::new(
+        jdc_addr,
+        Some(ClientSetupConnection::new(Protocol::MiningProtocol)),
+    )
+    .await;
 
-    let mock_downstream = MockDownstream::new(
-        sniffer_addr,
-        WithSetup::yes_with_defaults(Protocol::MiningProtocol, 0),
-    );
-    let send_to_jdc = mock_downstream.start().await;
-
-    sniffer
-        .wait_for_message_type_and_clean_queue(
-            MessageDirection::ToDownstream,
-            MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS,
-        )
+    mock_downstream
+        .wait_for_message_type_and_clean_queue(MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS)
         .await;
 
     const NUM_EXTENDED_CHANNELS: u32 = 10;
@@ -1221,22 +1391,16 @@ async fn jdc_group_extended_channels() {
                 min_extranonce_size: 0,
             }),
         );
-        send_to_jdc
-            .send(open_extended_mining_channel)
-            .await
-            .unwrap();
+        mock_downstream.send(open_extended_mining_channel).await;
 
-        sniffer
-            .wait_for_message_type(
-                MessageDirection::ToDownstream,
-                MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS,
-            )
+        mock_downstream
+            .wait_for_message_type(MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS)
             .await;
 
         // loop until we get the OpenExtendedMiningChannelSuccess message
         // if we get any other message (e.g.: NewExtendedMiningJob), just continue the loop
         let (channel_id, group_channel_id) = loop {
-            match sniffer.next_message_from_upstream() {
+            match mock_downstream.next_message() {
                 Some((
                     _,
                     AnyMessageOwned::Mining(MiningOwned::OpenExtendedMiningChannelSuccess(msg)),
@@ -1258,17 +1422,11 @@ async fn jdc_group_extended_channels() {
         );
 
         // also assert the correct message sequence after OpenExtendedMiningChannelSuccess
-        sniffer
-            .wait_for_message_type(
-                MessageDirection::ToDownstream,
-                MESSAGE_TYPE_NEW_EXTENDED_MINING_JOB,
-            )
+        mock_downstream
+            .wait_for_message_type(MESSAGE_TYPE_NEW_EXTENDED_MINING_JOB)
             .await;
-        sniffer
-            .wait_for_message_type_and_clean_queue(
-                MessageDirection::ToDownstream,
-                MESSAGE_TYPE_MINING_SET_NEW_PREV_HASH,
-            )
+        mock_downstream
+            .wait_for_message_type_and_clean_queue(MESSAGE_TYPE_MINING_SET_NEW_PREV_HASH)
             .await;
     }
 
@@ -1280,15 +1438,12 @@ async fn jdc_group_extended_channels() {
     tp.create_mempool_transaction().unwrap();
 
     // wait for a NewExtendedMiningJob message
-    sniffer
-        .wait_for_message_type(
-            MessageDirection::ToDownstream,
-            MESSAGE_TYPE_NEW_EXTENDED_MINING_JOB,
-        )
+    mock_downstream
+        .wait_for_message_type(MESSAGE_TYPE_NEW_EXTENDED_MINING_JOB)
         .await;
 
     // assert that the NewExtendedMiningJob message is directed to the correct group channel ID
-    let new_extended_mining_job_msg = sniffer.next_message_from_upstream();
+    let new_extended_mining_job_msg = mock_downstream.next_message();
     let new_extended_mining_job_msg = match new_extended_mining_job_msg {
         Some((_, AnyMessageOwned::Mining(MiningOwned::NewExtendedMiningJob(msg)))) => msg,
         msg => panic!("Expected NewExtendedMiningJob message, found: {:?}", msg),
@@ -1304,9 +1459,8 @@ async fn jdc_group_extended_channels() {
 
     // make sure there's no extra NewExtendedMiningJob messages
     assert!(
-        sniffer
+        mock_downstream
             .assert_message_not_present(
-                MessageDirection::ToDownstream,
                 MESSAGE_TYPE_NEW_EXTENDED_MINING_JOB,
                 std::time::Duration::from_secs(1),
             )
@@ -1319,21 +1473,15 @@ async fn jdc_group_extended_channels() {
 
     tp.generate_blocks(1);
 
-    sniffer
-        .wait_for_message_type_and_clean_queue(
-            MessageDirection::ToDownstream,
-            MESSAGE_TYPE_NEW_EXTENDED_MINING_JOB,
-        )
+    mock_downstream
+        .wait_for_message_type_and_clean_queue(MESSAGE_TYPE_NEW_EXTENDED_MINING_JOB)
         .await;
 
-    sniffer
-        .wait_for_message_type(
-            MessageDirection::ToDownstream,
-            MESSAGE_TYPE_MINING_SET_NEW_PREV_HASH,
-        )
+    mock_downstream
+        .wait_for_message_type(MESSAGE_TYPE_MINING_SET_NEW_PREV_HASH)
         .await;
 
-    let set_new_prev_hash_msg = sniffer.next_message_from_upstream();
+    let set_new_prev_hash_msg = mock_downstream.next_message();
     let set_new_prev_hash_msg = match set_new_prev_hash_msg {
         Some((_, AnyMessageOwned::Mining(MiningOwned::SetNewPrevHash(msg)))) => msg,
         msg => panic!("Expected SetNewPrevHash message, found: {:?}", msg),
@@ -1349,9 +1497,8 @@ async fn jdc_group_extended_channels() {
 
     // make sure there's no extra SetNewPrevHash messages
     assert!(
-        sniffer
+        mock_downstream
             .assert_message_not_present(
-                MessageDirection::ToDownstream,
                 MESSAGE_TYPE_SET_NEW_PREV_HASH,
                 std::time::Duration::from_secs(1),
             )
@@ -1361,7 +1508,7 @@ async fn jdc_group_extended_channels() {
     shutdown_all!(jdc, pool);
 }
 
-// This test launches a JDC and leverages a MockDownstream to test the correct functionalities of
+// This test launches a JDC and leverages a MockClient to test the correct functionalities of
 // grouping standard channels.
 #[tokio::test]
 async fn jdc_group_standard_channels() {
@@ -1381,19 +1528,14 @@ async fn jdc_group_standard_channels() {
         None,
     );
 
-    let (sniffer, sniffer_addr) = start_sniffer("sniffer", jdc_addr, false, vec![], None);
+    let mock_downstream = MockClient::new(
+        jdc_addr,
+        Some(ClientSetupConnection::new(Protocol::MiningProtocol)),
+    )
+    .await;
 
-    let mock_downstream = MockDownstream::new(
-        sniffer_addr,
-        WithSetup::yes_with_defaults(Protocol::MiningProtocol, 0),
-    );
-    let send_to_jdc = mock_downstream.start().await;
-
-    sniffer
-        .wait_for_message_type_and_clean_queue(
-            MessageDirection::ToDownstream,
-            MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS,
-        )
+    mock_downstream
+        .wait_for_message_type_and_clean_queue(MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS)
         .await;
 
     const NUM_STANDARD_CHANNELS: u32 = 10;
@@ -1409,22 +1551,16 @@ async fn jdc_group_standard_channels() {
             }),
         );
 
-        send_to_jdc
-            .send(open_standard_mining_channel)
-            .await
-            .unwrap();
+        mock_downstream.send(open_standard_mining_channel).await;
 
-        sniffer
-            .wait_for_message_type(
-                MessageDirection::ToDownstream,
-                MESSAGE_TYPE_OPEN_STANDARD_MINING_CHANNEL_SUCCESS,
-            )
+        mock_downstream
+            .wait_for_message_type(MESSAGE_TYPE_OPEN_STANDARD_MINING_CHANNEL_SUCCESS)
             .await;
 
         // loop until we get the OpenStandardMiningChannelSuccess message
         // if we get any other message (e.g.: NewExtendedMiningJob), just continue the loop
         let (channel_id, group_channel_id) = loop {
-            match sniffer.next_message_from_upstream() {
+            match mock_downstream.next_message() {
                 Some((
                     _,
                     AnyMessageOwned::Mining(MiningOwned::OpenStandardMiningChannelSuccess(msg)),
@@ -1446,14 +1582,11 @@ async fn jdc_group_standard_channels() {
         );
 
         // also assert the correct message sequence after OpenStandardMiningChannelSuccess
-        sniffer
-            .wait_for_message_type(MessageDirection::ToDownstream, MESSAGE_TYPE_NEW_MINING_JOB)
+        mock_downstream
+            .wait_for_message_type(MESSAGE_TYPE_NEW_MINING_JOB)
             .await;
-        sniffer
-            .wait_for_message_type_and_clean_queue(
-                MessageDirection::ToDownstream,
-                MESSAGE_TYPE_MINING_SET_NEW_PREV_HASH,
-            )
+        mock_downstream
+            .wait_for_message_type_and_clean_queue(MESSAGE_TYPE_MINING_SET_NEW_PREV_HASH)
             .await;
     }
 
@@ -1465,15 +1598,12 @@ async fn jdc_group_standard_channels() {
     tp.create_mempool_transaction().unwrap();
 
     // wait for a NewExtendedMiningJob message targeted to the correct group channel ID
-    sniffer
-        .wait_for_message_type(
-            MessageDirection::ToDownstream,
-            MESSAGE_TYPE_NEW_EXTENDED_MINING_JOB,
-        )
+    mock_downstream
+        .wait_for_message_type(MESSAGE_TYPE_NEW_EXTENDED_MINING_JOB)
         .await;
 
     // assert that the NewExtendedMiningJob message is directed to the correct group channel ID
-    let new_extended_mining_job_msg = sniffer.next_message_from_upstream();
+    let new_extended_mining_job_msg = mock_downstream.next_message();
     let new_extended_mining_job_msg = match new_extended_mining_job_msg {
         Some((_, AnyMessageOwned::Mining(MiningOwned::NewExtendedMiningJob(msg)))) => msg,
         msg => panic!("Expected NewExtendedMiningJob message, found: {:?}", msg),
@@ -1489,9 +1619,8 @@ async fn jdc_group_standard_channels() {
 
     // make sure there's no extra NewExtendedMiningJob messages
     assert!(
-        sniffer
+        mock_downstream
             .assert_message_not_present(
-                MessageDirection::ToDownstream,
                 MESSAGE_TYPE_NEW_EXTENDED_MINING_JOB,
                 std::time::Duration::from_secs(1),
             )
@@ -1501,9 +1630,8 @@ async fn jdc_group_standard_channels() {
 
     // make sure there's no NewMiningJob message
     assert!(
-        sniffer
+        mock_downstream
             .assert_message_not_present(
-                MessageDirection::ToDownstream,
                 MESSAGE_TYPE_NEW_MINING_JOB,
                 std::time::Duration::from_secs(1)
             )
@@ -1516,21 +1644,15 @@ async fn jdc_group_standard_channels() {
 
     tp.generate_blocks(1);
 
-    sniffer
-        .wait_for_message_type_and_clean_queue(
-            MessageDirection::ToDownstream,
-            MESSAGE_TYPE_NEW_EXTENDED_MINING_JOB,
-        )
+    mock_downstream
+        .wait_for_message_type_and_clean_queue(MESSAGE_TYPE_NEW_EXTENDED_MINING_JOB)
         .await;
 
-    sniffer
-        .wait_for_message_type(
-            MessageDirection::ToDownstream,
-            MESSAGE_TYPE_MINING_SET_NEW_PREV_HASH,
-        )
+    mock_downstream
+        .wait_for_message_type(MESSAGE_TYPE_MINING_SET_NEW_PREV_HASH)
         .await;
 
-    let set_new_prev_hash_msg = sniffer.next_message_from_upstream();
+    let set_new_prev_hash_msg = mock_downstream.next_message();
     let set_new_prev_hash_msg = match set_new_prev_hash_msg {
         Some((_, AnyMessageOwned::Mining(MiningOwned::SetNewPrevHash(msg)))) => msg,
         msg => panic!("Expected SetNewPrevHash message, found: {:?}", msg),
@@ -1546,9 +1668,8 @@ async fn jdc_group_standard_channels() {
 
     // make sure there's no extra SetNewPrevHash messages
     assert!(
-        sniffer
+        mock_downstream
             .assert_message_not_present(
-                MessageDirection::ToDownstream,
                 MESSAGE_TYPE_SET_NEW_PREV_HASH,
                 std::time::Duration::from_secs(1),
             )
@@ -1558,7 +1679,7 @@ async fn jdc_group_standard_channels() {
     shutdown_all!(jdc, pool);
 }
 
-// This test launches a JDC and leverages a MockDownstream to test the correct functionalities of
+// This test launches a JDC and leverages a MockClient to test the correct functionalities of
 // NOT grouping standard channels when REQUIRES_STANDARD_JOBS is set.
 #[tokio::test]
 async fn jdc_require_standard_jobs_set_does_not_group_standard_channels() {
@@ -1578,19 +1699,17 @@ async fn jdc_require_standard_jobs_set_does_not_group_standard_channels() {
         None,
     );
 
-    let (sniffer, sniffer_addr) = start_sniffer("sniffer", jdc_addr, false, vec![], None);
+    let mock_downstream = MockClient::new(
+        jdc_addr,
+        Some(ClientSetupConnection {
+            flags: 0b0001,
+            ..ClientSetupConnection::new(Protocol::MiningProtocol)
+        }),
+    )
+    .await;
 
-    let mock_downstream = MockDownstream::new(
-        sniffer_addr,
-        WithSetup::yes_with_defaults(Protocol::MiningProtocol, 0b0001),
-    );
-    let send_to_jdc = mock_downstream.start().await;
-
-    sniffer
-        .wait_for_message_type_and_clean_queue(
-            MessageDirection::ToDownstream,
-            MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS,
-        )
+    mock_downstream
+        .wait_for_message_type_and_clean_queue(MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS)
         .await;
 
     const NUM_STANDARD_CHANNELS: u32 = 10;
@@ -1606,22 +1725,16 @@ async fn jdc_require_standard_jobs_set_does_not_group_standard_channels() {
             }),
         );
 
-        send_to_jdc
-            .send(open_standard_mining_channel)
-            .await
-            .unwrap();
+        mock_downstream.send(open_standard_mining_channel).await;
 
-        sniffer
-            .wait_for_message_type(
-                MessageDirection::ToDownstream,
-                MESSAGE_TYPE_OPEN_STANDARD_MINING_CHANNEL_SUCCESS,
-            )
+        mock_downstream
+            .wait_for_message_type(MESSAGE_TYPE_OPEN_STANDARD_MINING_CHANNEL_SUCCESS)
             .await;
 
         // loop until we get the OpenStandardMiningChannelSuccess message
         // if we get any other message (e.g.: NewExtendedMiningJob), just continue the loop
         let (channel_id, group_channel_id) = loop {
-            match sniffer.next_message_from_upstream() {
+            match mock_downstream.next_message() {
                 Some((
                     _,
                     AnyMessageOwned::Mining(MiningOwned::OpenStandardMiningChannelSuccess(msg)),
@@ -1643,14 +1756,11 @@ async fn jdc_require_standard_jobs_set_does_not_group_standard_channels() {
         );
 
         // also assert the correct message sequence after OpenStandardMiningChannelSuccess
-        sniffer
-            .wait_for_message_type(MessageDirection::ToDownstream, MESSAGE_TYPE_NEW_MINING_JOB)
+        mock_downstream
+            .wait_for_message_type(MESSAGE_TYPE_NEW_MINING_JOB)
             .await;
-        sniffer
-            .wait_for_message_type_and_clean_queue(
-                MessageDirection::ToDownstream,
-                MESSAGE_TYPE_MINING_SET_NEW_PREV_HASH,
-            )
+        mock_downstream
+            .wait_for_message_type_and_clean_queue(MESSAGE_TYPE_MINING_SET_NEW_PREV_HASH)
             .await;
     }
 
@@ -1662,12 +1772,12 @@ async fn jdc_require_standard_jobs_set_does_not_group_standard_channels() {
     tp.create_mempool_transaction().unwrap();
 
     for _i in 0..NUM_STANDARD_CHANNELS {
-        sniffer
-            .wait_for_message_type(MessageDirection::ToDownstream, MESSAGE_TYPE_NEW_MINING_JOB)
+        mock_downstream
+            .wait_for_message_type(MESSAGE_TYPE_NEW_MINING_JOB)
             .await;
 
         let channel_id = loop {
-            match sniffer.next_message_from_upstream() {
+            match mock_downstream.next_message() {
                 Some((_, AnyMessageOwned::Mining(MiningOwned::NewMiningJob(msg)))) => {
                     break msg.channel_id;
                 }
@@ -1687,12 +1797,12 @@ async fn jdc_require_standard_jobs_set_does_not_group_standard_channels() {
     tp.generate_blocks(1);
 
     for _i in 0..NUM_STANDARD_CHANNELS {
-        sniffer
-            .wait_for_message_type(MessageDirection::ToDownstream, MESSAGE_TYPE_NEW_MINING_JOB)
+        mock_downstream
+            .wait_for_message_type(MESSAGE_TYPE_NEW_MINING_JOB)
             .await;
 
         let channel_id = loop {
-            match sniffer.next_message_from_upstream() {
+            match mock_downstream.next_message() {
                 Some((_, AnyMessageOwned::Mining(MiningOwned::NewMiningJob(msg)))) => {
                     break msg.channel_id;
                 }
@@ -1707,15 +1817,12 @@ async fn jdc_require_standard_jobs_set_does_not_group_standard_channels() {
     }
 
     for _i in 0..NUM_STANDARD_CHANNELS {
-        sniffer
-            .wait_for_message_type(
-                MessageDirection::ToDownstream,
-                MESSAGE_TYPE_MINING_SET_NEW_PREV_HASH,
-            )
+        mock_downstream
+            .wait_for_message_type(MESSAGE_TYPE_MINING_SET_NEW_PREV_HASH)
             .await;
 
         let channel_id = loop {
-            match sniffer.next_message_from_upstream() {
+            match mock_downstream.next_message() {
                 Some((_, AnyMessageOwned::Mining(MiningOwned::SetNewPrevHash(msg)))) => {
                     break msg.channel_id;
                 }
@@ -1754,19 +1861,18 @@ async fn jdc_require_standard_jobs_set_rejects_open_extended_mining_channel() {
         None,
     );
 
-    let (sniffer, sniffer_addr) = start_sniffer("sniffer", jdc_addr, false, vec![], None);
     // SetupConnection flags: 0b0001 == REQUIRES_STANDARD_JOBS.
-    let mock_downstream = MockDownstream::new(
-        sniffer_addr,
-        WithSetup::yes_with_defaults(Protocol::MiningProtocol, 0b0001),
-    );
-    let send_to_jdc = mock_downstream.start().await;
+    let mock_downstream = MockClient::new(
+        jdc_addr,
+        Some(ClientSetupConnection {
+            flags: 0b0001,
+            ..ClientSetupConnection::new(Protocol::MiningProtocol)
+        }),
+    )
+    .await;
 
-    sniffer
-        .wait_for_message_type_and_clean_queue(
-            MessageDirection::ToDownstream,
-            MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS,
-        )
+    mock_downstream
+        .wait_for_message_type_and_clean_queue(MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS)
         .await;
 
     let open_extended_mining_channel = AnyMessageOwned::Mining(
@@ -1778,20 +1884,14 @@ async fn jdc_require_standard_jobs_set_rejects_open_extended_mining_channel() {
             min_extranonce_size: 8,
         }),
     );
-    send_to_jdc
-        .send(open_extended_mining_channel)
-        .await
-        .unwrap();
+    mock_downstream.send(open_extended_mining_channel).await;
 
-    sniffer
-        .wait_for_message_type(
-            MessageDirection::ToDownstream,
-            MESSAGE_TYPE_OPEN_MINING_CHANNEL_ERROR,
-        )
+    mock_downstream
+        .wait_for_message_type(MESSAGE_TYPE_OPEN_MINING_CHANNEL_ERROR)
         .await;
 
     let error = loop {
-        match sniffer.next_message_from_upstream() {
+        match mock_downstream.next_message() {
             Some((_, AnyMessageOwned::Mining(MiningOwned::OpenMiningChannelError(msg)))) => {
                 break msg;
             }
@@ -1843,8 +1943,11 @@ async fn jdc_per_upstream_identity_switches_on_fallback() {
         sv2_tp_config(tp_addr),
         vec![],
         vec![],
+        vec![],
+        vec![],
         false,
         None,
+        "JDC",
     );
 
     primary_jds_sniffer
@@ -1920,18 +2023,13 @@ async fn jdc_fallback_drops_a_downstream_stalled_in_handshake() {
 
     // JDC accepts downstreams only once it holds a template: a completed handshake proves the
     // accept loop is running before the stalled connection is opened.
-    let (jdc_sniffer, jdc_sniffer_addr) = start_sniffer("jdc", jdc_addr, false, vec![], None);
-    let _mock_downstream = MockDownstream::new(
-        jdc_sniffer_addr,
-        WithSetup::yes_with_defaults(Protocol::MiningProtocol, 0),
+    let mock_downstream = MockClient::new(
+        jdc_addr,
+        Some(ClientSetupConnection::new(Protocol::MiningProtocol)),
     )
-    .start()
     .await;
-    jdc_sniffer
-        .wait_for_message_type(
-            MessageDirection::ToDownstream,
-            MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS,
-        )
+    mock_downstream
+        .wait_for_message_type(MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS)
         .await;
 
     let connected_at = std::time::Instant::now();

@@ -11,7 +11,7 @@ use stratum_apps::{
     bitcoin_core_sv2::CancellationToken,
     fallback_coordinator::FallbackCoordinator,
     stratum_core::{
-        bitcoin::{TxOut, consensus::Encodable},
+        bitcoin::TxOut,
         parsers_sv2::{JobDeclarationOwned, MiningOwned, TemplateDistributionOwned, Tlv},
     },
     task_manager::TaskManager,
@@ -65,7 +65,6 @@ struct BitcoinCoreSv2Handle {
 /// are correctly initialized, passed to background executors, and cleanly torn down.
 pub(super) struct JdcRuntime<State> {
     miner_coinbase_outputs: Vec<TxOut>,
-    encoded_outputs: Vec<u8>,
     mode: JDMode,
     fallback_coordinator: FallbackCoordinator,
     task_manager: Arc<TaskManager>,
@@ -222,16 +221,14 @@ impl<State> JdcRuntime<State> {
 
         channel_manager
             .start_downstream_server(
-                *config.authority_public_key(),
-                *config.authority_secret_key(),
-                config.cert_validity_sec(),
+                config.responder_credentials().clone(),
                 *config.listening_address(),
                 task_manager,
                 cancellation_token.clone(),
                 fallback_coordinator,
                 downstream_to_channel_manager_sender,
-                config.supported_extensions().to_vec(),
-                config.required_extensions().to_vec(),
+                config.supported_downstream_extensions().to_vec(),
+                config.required_downstream_extensions().to_vec(),
             )
             .await
             .map_err(|e| e.kind)?;
@@ -242,7 +239,6 @@ impl<State> JdcRuntime<State> {
     fn into_failed(self) -> JdcRuntime<Failed> {
         JdcRuntime {
             miner_coinbase_outputs: self.miner_coinbase_outputs,
-            encoded_outputs: self.encoded_outputs,
             mode: self.mode,
             fallback_coordinator: self.fallback_coordinator,
             task_manager: self.task_manager,
@@ -303,7 +299,6 @@ impl<State> JdcRuntime<State> {
 impl JdcRuntime<Init> {
     pub(super) fn new(jd_client: JobDeclaratorClient) -> Result<Self, JDCErrorKind> {
         let miner_coinbase_outputs = vec![jd_client.config.get_txout()];
-        let mut encoded_outputs = vec![];
         let mode = JDMode::new(jd_client.config.mode);
         let upstream_addresses = jd_client
             .config
@@ -320,16 +315,8 @@ impl JdcRuntime<Init> {
             })
             .collect();
 
-        if miner_coinbase_outputs
-            .consensus_encode(&mut encoded_outputs)
-            .is_err()
-        {
-            return Err(JDCErrorKind::InvalidCoinbaseOutput);
-        }
-
         Ok(JdcRuntime {
             miner_coinbase_outputs,
-            encoded_outputs,
             mode,
             fallback_coordinator: FallbackCoordinator::new(),
             task_manager: Arc::new(TaskManager::new()),
@@ -370,7 +357,6 @@ impl JdcRuntime<Init> {
 
         JdcRuntime {
             miner_coinbase_outputs: self.miner_coinbase_outputs,
-            encoded_outputs: self.encoded_outputs,
             mode: self.mode,
             fallback_coordinator: self.fallback_coordinator,
             task_manager: self.task_manager,
@@ -502,7 +488,6 @@ impl JdcRuntime<IoReady> {
 
         Ok(JdcRuntime {
             miner_coinbase_outputs: self.miner_coinbase_outputs,
-            encoded_outputs: self.encoded_outputs,
             mode: self.mode,
             fallback_coordinator: self.fallback_coordinator,
             task_manager: self.task_manager,
@@ -555,7 +540,7 @@ impl JdcRuntime<TemplateProviderReady> {
             self.state.io.channel_manager_to_tp_sender.clone(),
             self.state.io.tp_to_channel_manager_receiver.clone(),
             self.state.io.downstream_to_channel_manager_receiver.clone(),
-            self.encoded_outputs.clone(),
+            self.miner_coinbase_outputs.clone(),
             self.jd_client.config.supported_extensions().to_vec(),
             self.jd_client.config.required_extensions().to_vec(),
             self.mode.clone(),
@@ -568,7 +553,6 @@ impl JdcRuntime<TemplateProviderReady> {
 
         Ok(JdcRuntime {
             miner_coinbase_outputs: self.miner_coinbase_outputs,
-            encoded_outputs: self.encoded_outputs,
             mode: self.mode,
             fallback_coordinator: self.fallback_coordinator,
             task_manager: self.task_manager,
@@ -600,8 +584,6 @@ impl JdcRuntime<ChannelManagerReady> {
             Ok((upstream, job_declarator, user_identity)) => {
                 upstream
                     .start(
-                        self.jd_client.config.min_supported_version(),
-                        self.jd_client.config.max_supported_version(),
                         self.jd_client.cancellation_token.clone(),
                         self.fallback_coordinator.clone(),
                         self.task_manager.clone(),
@@ -625,7 +607,6 @@ impl JdcRuntime<ChannelManagerReady> {
 
                 Ok(JdcRuntime {
                     miner_coinbase_outputs: self.miner_coinbase_outputs,
-                    encoded_outputs: self.encoded_outputs,
                     mode: self.mode,
                     fallback_coordinator: self.fallback_coordinator,
                     task_manager: self.task_manager,
@@ -651,7 +632,6 @@ impl JdcRuntime<ChannelManagerReady> {
 
         JdcRuntime {
             miner_coinbase_outputs: self.miner_coinbase_outputs,
-            encoded_outputs: self.encoded_outputs,
             mode: self.mode,
             fallback_coordinator: self.fallback_coordinator,
             task_manager: self.task_manager,
@@ -764,13 +744,18 @@ impl JdcRuntime<ChannelManagerReady> {
     }
 
     // Attempts to initialize a single upstream (pool + JDS pair).
+    //
+    // The pair is usable only once both the Pool and the JDS have answered their
+    // `SetupConnection`, so a failed setup fails the attempt like a failed connection does,
+    // whatever action its error carries. Returning drops the connections opened for the pair, so
+    // JDC closes its side of each.
     #[cfg_attr(not(test), hotpath::measure)]
     async fn try_initialize_single(
         &self,
         upstream_entry: &UpstreamEntry,
     ) -> JDCResult<(Upstream, JobDeclarator), super::error::JobDeclaratorClient> {
         info!("Upstream connection in-progress at initialize single");
-        let upstream = Upstream::new(
+        let mut upstream = Upstream::new(
             upstream_entry,
             self.state.io.upstream_to_channel_manager_sender.clone(),
             self.state.io.channel_manager_to_upstream_receiver.clone(),
@@ -780,14 +765,18 @@ impl JdcRuntime<ChannelManagerReady> {
             self.jd_client.config.required_extensions().to_vec(),
         )
         .await
-        .map_err(|err| match err.action {
-            Action::Shutdown => JDCError::shutdown(err.kind),
-            _ => JDCError::fallback(err.kind),
-        })?;
+        .map_err(Self::failed_attempt)?;
+        upstream
+            .setup_connection(
+                self.jd_client.config.min_supported_version(),
+                self.jd_client.config.max_supported_version(),
+            )
+            .await
+            .map_err(Self::failed_attempt)?;
 
         info!("Upstream connection done at initialize single");
 
-        let job_declarator = JobDeclarator::new(
+        let mut job_declarator = JobDeclarator::new(
             upstream_entry,
             self.state.io.jd_to_channel_manager_sender.clone(),
             self.state.io.channel_manager_to_jd_receiver.clone(),
@@ -797,12 +786,22 @@ impl JdcRuntime<ChannelManagerReady> {
             self.task_manager.clone(),
         )
         .await
-        .map_err(|err| match err.action {
-            Action::Shutdown => JDCError::shutdown(err.kind),
-            _ => JDCError::fallback(err.kind),
-        })?;
+        .map_err(Self::failed_attempt)?;
+        job_declarator
+            .setup_connection()
+            .await
+            .map_err(Self::failed_attempt)?;
 
         Ok((upstream, job_declarator))
+    }
+
+    // The error of a failed step in an attempt at a Pool/JDS pair: one asking for a shutdown still
+    // shuts JDC down, and any other fails the attempt, so JDC retries the pair or moves on.
+    fn failed_attempt<O>(err: JDCError<O>) -> JDCError<super::error::JobDeclaratorClient> {
+        match err.action {
+            Action::Shutdown => JDCError::shutdown(err.kind),
+            _ => JDCError::fallback(err.kind),
+        }
     }
 }
 
@@ -821,7 +820,6 @@ impl JdcRuntime<UpstreamReady> {
 
         Ok(JdcRuntime {
             miner_coinbase_outputs: self.miner_coinbase_outputs,
-            encoded_outputs: self.encoded_outputs,
             mode: self.mode,
             fallback_coordinator: self.fallback_coordinator,
             task_manager: self.task_manager,
@@ -848,7 +846,6 @@ impl JdcRuntime<SoloMiningReady> {
 
         Ok(JdcRuntime {
             miner_coinbase_outputs: self.miner_coinbase_outputs,
-            encoded_outputs: self.encoded_outputs,
             mode: self.mode,
             fallback_coordinator: self.fallback_coordinator,
             task_manager: self.task_manager,
@@ -920,7 +917,6 @@ impl JdcRuntime<Running> {
 
         JdcRuntime {
             miner_coinbase_outputs: self.miner_coinbase_outputs,
-            encoded_outputs: self.encoded_outputs,
             mode: self.mode,
             fallback_coordinator: FallbackCoordinator::new(),
             task_manager: self.task_manager,

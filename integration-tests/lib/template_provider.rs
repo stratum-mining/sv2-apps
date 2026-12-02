@@ -9,7 +9,9 @@ use std::{
 };
 use stratum_apps::{
     bitcoin_core_sv2::runtime_api::BitcoinCoreVersion,
-    stratum_core::bitcoin::{Address, Amount, Txid},
+    stratum_core::bitcoin::{
+        Address, Amount, Transaction, Txid, consensus::encode::deserialize_hex,
+    },
 };
 use tracing::warn;
 
@@ -18,9 +20,10 @@ use crate::utils::{
     with_exclusive_lock,
 };
 
-const VERSION_SV2_TP: &str = "1.1.0";
+const VERSION_SV2_TP: &str = "1.1.2";
 const BITCOIN_CORE_V30X: &str = "30.2";
 const BITCOIN_CORE_V31X: &str = "31.0";
+const BITCOIN_CORE_V32X: &str = "32.1";
 /// Allow static signet fixtures to leave IBD without freezing Bitcoin Core's
 /// clock, so mined blocks still use wall-clock timestamps.
 ///
@@ -63,12 +66,13 @@ fn get_bitcoin_core_filename(os: &str, arch: &str, bitcoin_core_version: &str) -
     }
 }
 
-pub const BITCOIN_CORE_LATEST: BitcoinCoreVersion = BitcoinCoreVersion::V31X;
+pub const BITCOIN_CORE_LATEST: BitcoinCoreVersion = BitcoinCoreVersion::V32X;
 
 fn release_version(version: BitcoinCoreVersion) -> &'static str {
     match version {
         BitcoinCoreVersion::V30X => BITCOIN_CORE_V30X,
         BitcoinCoreVersion::V31X => BITCOIN_CORE_V31X,
+        BitcoinCoreVersion::V32X => BITCOIN_CORE_V32X,
     }
 }
 
@@ -393,6 +397,27 @@ impl BitcoinCore {
         Ok((address, txid))
     }
 
+    /// Return a transaction the node's mempool holds.
+    pub fn mempool_transaction(&self, txid: Txid) -> Result<Transaction, corepc_node::Error> {
+        let hex: String = self
+            .bitcoind
+            .client
+            .call("getrawtransaction", &[json!(txid)])?;
+        Ok(deserialize_hex(&hex).expect("Bitcoin Core serializes transactions consensus-encoded"))
+    }
+
+    /// Replace a wallet transaction in the node's mempool through RBF, so the node no longer
+    /// holds the transaction `txid` names.
+    pub fn replace_mempool_transaction(&self, txid: Txid) -> Result<(), corepc_node::Error> {
+        // Well above the rate `create_mempool_transaction` pays, as a replacement has to be.
+        const FEE_RATE_SAT_VB: u64 = 50;
+        self.bitcoind.client.call::<Value>(
+            "bumpfee",
+            &[json!(txid), json!({ "fee_rate": FEE_RATE_SAT_VB })],
+        )?;
+        Ok(())
+    }
+
     /// Fund the node's wallet.
     ///
     /// This can be useful before using [`BitcoinCore::create_mempool_transaction`].
@@ -539,7 +564,7 @@ impl BitcoinCore {
         }
     }
 
-    fn network_dir(&self) -> PathBuf {
+    pub(crate) fn network_dir(&self) -> PathBuf {
         let network_dir = if self.is_signet { "signet" } else { "regtest" };
         self.data_dir.join(network_dir)
     }
@@ -698,6 +723,19 @@ impl TemplateProvider {
         } else {
             "-regtest"
         };
+
+        // sv2-tp signs its certificate with the authority key it finds in its data directory,
+        // so install the test authority there before it starts; every client in the harness pins
+        // that authority (see `crate::TEST_AUTHORITY_PUBLIC_KEY`). The file is Bitcoin Core's
+        // `CKey` serialization: one "compressed" flag byte, then the 32 key bytes.
+        let net_dir = bitcoin_core.network_dir();
+        create_dir_all(&net_dir).expect("Failed to create the sv2-tp network data directory");
+        let authority: stratum_apps::key_utils::Secp256k1SecretKey =
+            crate::TEST_AUTHORITY_SECRET_KEY.parse().expect("valid key");
+        let mut key_file = vec![1u8];
+        key_file.extend_from_slice(&authority.0.secret_bytes());
+        std::fs::write(net_dir.join("sv2_authority_key"), key_file)
+            .expect("Failed to install the sv2-tp authority key");
 
         let sv2_tp_process = Command::new(&sv2_tp_bin)
             .arg(network)
