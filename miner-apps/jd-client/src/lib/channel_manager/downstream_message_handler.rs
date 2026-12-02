@@ -217,7 +217,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
         let request_id = msg.request_id;
-        let user_identity = msg.user_identity.as_utf8_or_hex();
+        let user_identity = msg.user_identity.as_str();
         let downstream_id =
             client_id.expect("client_id must be present for downstream_id extraction");
 
@@ -438,7 +438,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
         msg: OpenExtendedMiningChannelOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        let user_identity = msg.user_identity.as_utf8_or_hex();
+        let user_identity = msg.user_identity.as_str();
         let downstream_id =
             client_id.expect("client_id must be present for downstream_id extraction");
 

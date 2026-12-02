@@ -181,7 +181,7 @@ impl HandleJobDeclarationMessagesFromServerOwnedAsync for ChannelManager {
             return Ok(());
         };
 
-        let error_code = msg.error_code.as_utf8_or_hex();
+        let error_code = msg.error_code.as_str();
         if (error_code == ERROR_CODE_DECLARE_MINING_JOB_STALE_CHAIN_TIP
             || error_code == ERROR_CODE_DECLARE_MINING_JOB_MISSING_TXS)
             && self.declaration_refusals.fetch_add(1, Ordering::Relaxed) + 1

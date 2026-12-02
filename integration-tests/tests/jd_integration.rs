@@ -205,7 +205,7 @@ async fn jds_reject_setup_connection_with_non_job_declaration_protocol() {
         msg => panic!("Expected SetupConnectionError message, found: {:?}", msg),
     };
     assert_eq!(
-        setup_connection_error.error_code.as_utf8_or_hex(),
+        setup_connection_error.error_code.as_str(),
         ERROR_CODE_SETUP_CONNECTION_UNSUPPORTED_PROTOCOL,
         "SetupConnectionError message error code should be unsupported-protocol"
     );
@@ -239,7 +239,7 @@ async fn jds_reject_setup_connection_without_declare_tx_data_flag() {
         msg => panic!("Expected SetupConnectionError message, found: {:?}", msg),
     };
     assert_eq!(
-        setup_connection_error.error_code.as_utf8_or_hex(),
+        setup_connection_error.error_code.as_str(),
         ERROR_CODE_SETUP_CONNECTION_MISSING_DECLARE_TX_DATA_FLAG,
         "SetupConnectionError message error code should be missing-declare-tx-data-flag"
     );
@@ -279,7 +279,7 @@ async fn jds_reject_setup_connection_with_unsupported_version() {
         msg => panic!("Expected SetupConnectionError message, found: {:?}", msg),
     };
     assert_eq!(
-        setup_connection_error.error_code.as_utf8_or_hex(),
+        setup_connection_error.error_code.as_str(),
         ERROR_CODE_SETUP_CONNECTION_PROTOCOL_VERSION_MISMATCH,
         "SetupConnectionError message error code should be protocol-version-mismatch"
     );
@@ -327,7 +327,7 @@ async fn jdc_reject_downstream_setup_connection_with_unsupported_version() {
         msg => panic!("Expected SetupConnectionError message, found: {:?}", msg),
     };
     assert_eq!(
-        setup_connection_error.error_code.as_utf8_or_hex(),
+        setup_connection_error.error_code.as_str(),
         ERROR_CODE_SETUP_CONNECTION_PROTOCOL_VERSION_MISMATCH,
         "SetupConnectionError message error code should be protocol-version-mismatch"
     );
@@ -370,7 +370,7 @@ async fn jdc_coinbase_only_mode_rejected_by_jds() {
         msg => panic!("Expected SetupConnectionError message, found: {:?}", msg),
     };
     assert_eq!(
-        setup_connection_error.error_code.as_utf8_or_hex(),
+        setup_connection_error.error_code.as_str(),
         ERROR_CODE_SETUP_CONNECTION_MISSING_DECLARE_TX_DATA_FLAG,
         "SetupConnectionError message error code should be missing-declare-tx-data-flag"
     );
@@ -432,7 +432,7 @@ async fn jds_reject_declare_mining_job_with_invalid_mining_job_token() {
     };
     assert_eq!(malformed_token_error.request_id, 10);
     assert_eq!(
-        malformed_token_error.error_code.as_utf8_or_hex(),
+        malformed_token_error.error_code.as_str(),
         ERROR_CODE_DECLARE_MINING_JOB_INVALID_MINING_JOB_TOKEN,
         "DeclareMiningJobError should use invalid-mining-job-token for malformed token"
     );
@@ -470,7 +470,7 @@ async fn jds_reject_declare_mining_job_with_invalid_mining_job_token() {
     };
     assert_eq!(unallocated_token_error.request_id, 11);
     assert_eq!(
-        unallocated_token_error.error_code.as_utf8_or_hex(),
+        unallocated_token_error.error_code.as_str(),
         ERROR_CODE_DECLARE_MINING_JOB_INVALID_MINING_JOB_TOKEN,
         "DeclareMiningJobError should use invalid-mining-job-token for unallocated token"
     );
@@ -647,7 +647,7 @@ async fn pool_rejects_reused_set_custom_mining_job_token() {
         first_set_custom_mining_job.request_id
     );
     assert_eq!(
-        set_custom_mining_job_error.error_code.as_utf8_or_hex(),
+        set_custom_mining_job_error.error_code.as_str(),
         ERROR_CODE_DECLARE_MINING_JOB_INVALID_MINING_JOB_TOKEN,
         "SetCustomMiningJobError should use invalid-mining-job-token for reused token"
     );
@@ -788,7 +788,7 @@ async fn pool_rejects_set_custom_mining_job_with_mismatched_user_identity() {
         jdc_set_custom_mining_job.request_id
     );
     assert_eq!(
-        set_custom_mining_job_error.error_code.as_utf8_or_hex(),
+        set_custom_mining_job_error.error_code.as_str(),
         ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_MINING_JOB_TOKEN,
         "SetCustomMiningJobError should use invalid-mining-job-token for a mismatched identity"
     );
@@ -1128,11 +1128,11 @@ async fn jds_refuses_a_declaration_left_waiting_across_a_chain_tip() {
                     break;
                 }
                 JobDeclarationOwned::DeclareMiningJobError(msg) if msg.request_id == 2 => {
-                    refused_with = Some(msg.error_code.as_utf8_or_hex().to_string());
+                    refused_with = Some(msg.error_code.as_str().to_string());
                 }
                 JobDeclarationOwned::DeclareMiningJobError(msg) if msg.request_id == request_id => {
                     assert_eq!(
-                        msg.error_code.as_utf8_or_hex(),
+                        msg.error_code.as_str(),
                         ERROR_CODE_DECLARE_MINING_JOB_STALE_CHAIN_TIP
                     );
                     break;
@@ -1900,7 +1900,7 @@ async fn jdc_require_standard_jobs_set_rejects_open_extended_mining_channel() {
     };
 
     assert_eq!(
-        error.error_code.as_utf8_or_hex(),
+        error.error_code.as_str(),
         ERROR_CODE_OPEN_MINING_CHANNEL_EXTENDED_CHANNELS_NOT_SUPPORTED_FOR_STANDARD_JOBS
     );
 

@@ -312,7 +312,10 @@ impl fmt::Display for JDCErrorKind {
             UnexpectedMessage(extension_type, message_type) => {
                 write!(f, "Unexpected Message: {extension_type} {message_type}")
             }
-            InvalidUserIdentity(_) => write!(f, "User ID is invalid"),
+            InvalidUserIdentity(user_identity) => write!(
+                f,
+                "user_identity `{user_identity}` must be printable ASCII and at most 255 bytes"
+            ),
             BitcoinEncodeError(_) => write!(f, "Error generated during encoding"),
             InvalidSocketAddress(s) => write!(f, "Invalid socket address: {s}"),
             Timeout => write!(f, "Time out error"),

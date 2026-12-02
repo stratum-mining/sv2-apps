@@ -11,6 +11,7 @@ use stratum_apps::{
     bitcoin_core_sv2::CancellationToken,
     fallback_coordinator::FallbackCoordinator,
     stratum_core::{
+        binary_sv2::Str0255Owned,
         bitcoin::TxOut,
         parsers_sv2::{JobDeclarationOwned, MiningOwned, TemplateDistributionOwned, Tlv},
     },
@@ -300,6 +301,15 @@ impl JdcRuntime<Init> {
     pub(super) fn new(jd_client: JobDeclaratorClient) -> Result<Self, JDCErrorKind> {
         let miner_coinbase_outputs = vec![jd_client.config.get_txout()];
         let mode = JDMode::new(jd_client.config.mode);
+        // The user_identity goes on the wire as a STR0_255, so reject a value it can't hold here
+        // instead of panicking later when the upstream channel is opened.
+        for upstream in jd_client.config.upstreams() {
+            Str0255Owned::try_from(upstream.user_identity.as_str()).map_err(|_| {
+                JDCErrorKind::InvalidUserIdentity(
+                    upstream.user_identity.escape_default().to_string(),
+                )
+            })?;
+        }
         let upstream_addresses = jd_client
             .config
             .upstreams()

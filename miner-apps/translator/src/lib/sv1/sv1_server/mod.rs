@@ -1197,7 +1197,7 @@ impl Sv1Server {
             MiningOwned::OpenMiningChannelError(m) => {
                 warn!(
                     request_id = m.request_id,
-                    error_code = %m.error_code.as_utf8_or_hex(),
+                    error_code = %m.error_code.as_str(),
                     "Channel manager rejected downstream channel request"
                 );
                 let downstream_id = self.request_id_to_downstream_id.remove(&m.request_id);

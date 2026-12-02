@@ -155,7 +155,7 @@ async fn pool_solo_mining_invalid_payout_address() {
         }
     };
     assert_eq!(
-        error_ext.error_code.as_utf8_or_hex(),
+        error_ext.error_code.as_str(),
         ERROR_CODE_OPEN_MINING_CHANNEL_INVALID_USER_IDENTITY
     );
 
@@ -189,7 +189,7 @@ async fn pool_solo_mining_invalid_payout_address() {
         }
     };
     assert_eq!(
-        error_std.error_code.as_utf8_or_hex(),
+        error_std.error_code.as_str(),
         ERROR_CODE_OPEN_MINING_CHANNEL_INVALID_USER_IDENTITY
     );
 
@@ -281,7 +281,7 @@ async fn pool_rejected_open_does_not_mutate_connection_payout_policy() {
         .await;
     let rejected_open = next_open_channel_error(&mock_downstream);
     assert_eq!(
-        rejected_open.error_code.as_utf8_or_hex(),
+        rejected_open.error_code.as_str(),
         ERROR_CODE_OPEN_MINING_CHANNEL_MAX_TARGET_OUT_OF_RANGE
     );
 
@@ -387,10 +387,7 @@ async fn pool_rejects_incompatible_extended_channel_payout_policy() {
         .wait_for_message_type(MESSAGE_TYPE_OPEN_MINING_CHANNEL_ERROR)
         .await;
     let error = next_open_channel_error(&mock_downstream);
-    assert_eq!(
-        error.error_code.as_utf8_or_hex(),
-        "incompatible-payout-mode"
-    );
+    assert_eq!(error.error_code.as_str(), "incompatible-payout-mode");
 
     tp.create_mempool_transaction().unwrap();
     mock_downstream
@@ -470,10 +467,7 @@ async fn pool_rejects_incompatible_standard_channel_payout_policy() {
         .wait_for_message_type(MESSAGE_TYPE_OPEN_MINING_CHANNEL_ERROR)
         .await;
     let error = next_open_channel_error(&mock_downstream);
-    assert_eq!(
-        error.error_code.as_utf8_or_hex(),
-        "incompatible-payout-mode"
-    );
+    assert_eq!(error.error_code.as_str(), "incompatible-payout-mode");
 
     tp.create_mempool_transaction().unwrap();
     mock_downstream
@@ -529,7 +523,7 @@ async fn pool_solo_mining_wrong_user_identity() {
         }
     };
     assert_eq!(
-        error_ext.error_code.as_utf8_or_hex(),
+        error_ext.error_code.as_str(),
         ERROR_CODE_OPEN_MINING_CHANNEL_INVALID_USER_IDENTITY
     );
 
@@ -560,7 +554,7 @@ async fn pool_solo_mining_wrong_user_identity() {
         }
     };
     assert_eq!(
-        error_std.error_code.as_utf8_or_hex(),
+        error_std.error_code.as_str(),
         ERROR_CODE_OPEN_MINING_CHANNEL_INVALID_USER_IDENTITY
     );
 

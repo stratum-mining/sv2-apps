@@ -447,7 +447,7 @@ async fn pool_reject_setup_connection_with_non_mining_protocol() {
         msg => panic!("Expected SetupConnectionError message, found: {:?}", msg),
     };
     assert_eq!(
-        setup_connection_error.error_code.as_utf8_or_hex(),
+        setup_connection_error.error_code.as_str(),
         ERROR_CODE_SETUP_CONNECTION_UNSUPPORTED_PROTOCOL,
         "SetupConnectionError message error code should be unsupported-protocol"
     );
@@ -482,7 +482,7 @@ async fn pool_reject_setup_connection_with_unsupported_version() {
         msg => panic!("Expected SetupConnectionError message, found: {:?}", msg),
     };
     assert_eq!(
-        setup_connection_error.error_code.as_utf8_or_hex(),
+        setup_connection_error.error_code.as_str(),
         ERROR_CODE_SETUP_CONNECTION_PROTOCOL_VERSION_MISMATCH,
         "SetupConnectionError message error code should be protocol-version-mismatch"
     );
@@ -545,7 +545,7 @@ async fn pool_without_jds_rejects_set_custom_mining_job() {
     assert_eq!(set_custom_mining_job_error.request_id, 7);
     assert_eq!(set_custom_mining_job_error.channel_id, 1);
     assert_eq!(
-        set_custom_mining_job_error.error_code.as_utf8_or_hex(),
+        set_custom_mining_job_error.error_code.as_str(),
         ERROR_CODE_SET_CUSTOM_MINING_JOB_JD_NOT_SUPPORTED,
         "SetCustomMiningJobError should use jd-not-supported when pool has no embedded JDS"
     );
@@ -1058,7 +1058,7 @@ async fn pool_require_standard_jobs_set_rejects_open_extended_mining_channel() {
     };
 
     assert_eq!(
-        error.error_code.as_utf8_or_hex(),
+        error.error_code.as_str(),
         ERROR_CODE_OPEN_MINING_CHANNEL_EXTENDED_CHANNELS_NOT_SUPPORTED_FOR_STANDARD_JOBS
     );
 
