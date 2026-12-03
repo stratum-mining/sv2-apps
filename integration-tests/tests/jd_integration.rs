@@ -1093,7 +1093,15 @@ async fn jds_asks_again_for_a_transaction_its_node_lost_between_rounds() {
     let (pool, _pool_addr, jds_addr, _) = start_pool_with_jds(core, vec![], vec![], false).await;
     let mock_jdc = connect_mock_jdc(jds_addr).await;
 
-    declare(core, &mock_jdc, 2, &[held_tx.clone(), unknown_tx.clone()]).await;
+    declare(
+        core,
+        &mock_jdc,
+        2,
+        &[held_tx.clone(), unknown_tx.clone()],
+        1,
+        0,
+    )
+    .await;
     assert_eq!(next_unknown_tx_positions(&mock_jdc).await, (2, vec![1]));
 
     // The node loses the transaction it held while the client answers.
@@ -1127,7 +1135,7 @@ async fn jds_refuses_a_declaration_left_waiting_across_a_chain_tip() {
     let (pool, _pool_addr, jds_addr, _) = start_pool_with_jds(core, vec![], vec![], false).await;
     let mock_jdc = connect_mock_jdc(jds_addr).await;
 
-    declare(core, &mock_jdc, 2, &[held_tx, unknown_tx.clone()]).await;
+    declare(core, &mock_jdc, 2, &[held_tx, unknown_tx.clone()], 1, 0).await;
     assert_eq!(next_unknown_tx_positions(&mock_jdc).await, (2, vec![1]));
     core.replace_mempool_transaction(held_txid).unwrap();
     supply(&mock_jdc, 2, &[unknown_tx]).await;
@@ -1143,7 +1151,7 @@ async fn jds_refuses_a_declaration_left_waiting_across_a_chain_tip() {
     let mut accepted = false;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     for request_id in 3.. {
-        declare(core, &mock_jdc, request_id, &[fresh_tx.clone()]).await;
+        declare(core, &mock_jdc, request_id, &[fresh_tx.clone()], 1, 0).await;
         loop {
             match next_jds_answer(&mock_jdc).await {
                 JobDeclarationOwned::DeclareMiningJobSuccess(msg)
@@ -1182,6 +1190,45 @@ async fn jds_refuses_a_declaration_left_waiting_across_a_chain_tip() {
     shutdown_all!(pool);
 }
 
+// A declaration whose coinbase leaves the pool payout output without sats, or allocates sats to
+// another script next to it, is refused, so it yields no token a custom job could be set with.
+// The same declaration allocating one sat, to the pool payout output alone, is accepted.
+#[tokio::test]
+async fn jds_accepts_a_declaration_only_if_its_coinbase_pays_the_pool() {
+    start_tracing();
+    let (tp, _tp_addr) = start_template_provider(None, DifficultyLevel::Low);
+    let core = tp.bitcoin_core();
+    let (pool, _pool_addr, jds_addr, _) = start_pool_with_jds(core, vec![], vec![], false).await;
+    let mock_jdc = connect_mock_jdc(jds_addr).await;
+
+    for (request_id, pool_payout_sats, other_payout_sats) in [(2, 0, 0), (3, 0, 1), (4, 1, 1)] {
+        declare(
+            core,
+            &mock_jdc,
+            request_id,
+            &[],
+            pool_payout_sats,
+            other_payout_sats,
+        )
+        .await;
+        match next_jds_answer(&mock_jdc).await {
+            JobDeclarationOwned::DeclareMiningJobError(msg) => {
+                assert_eq!(msg.request_id, request_id);
+                assert_eq!(
+                    msg.error_code.as_str(),
+                    ERROR_CODE_DECLARE_MINING_JOB_INVALID_COINBASE_TX
+                );
+            }
+            msg => panic!("Expected DeclareMiningJobError message, found: {msg:?}"),
+        }
+    }
+
+    declare(core, &mock_jdc, 5, &[], 1, 0).await;
+    assert_eq!(next_declare_mining_job_success(&mock_jdc).await, 5);
+
+    shutdown_all!(pool);
+}
+
 // The next message the JDS sends, waited for up to a minute.
 async fn next_jds_answer(mock_jdc: &MockClient) -> JobDeclarationOwned {
     let started = std::time::Instant::now();
@@ -1215,13 +1262,16 @@ async fn connect_mock_jdc(jds_addr: std::net::SocketAddr) -> MockClient {
 
 // Allocates a token under `request_id` and declares `declared` with it under the same request
 // id. The coinbase is one Bitcoin Core's checkBlock accepts at `core`'s next height: the BIP34
-// height push, the outputs the token hands out, and the witness commitment the declared
-// transactions need since they carry witnesses.
+// height push, the outputs the token hands out, with `pool_payout_sats` allocated to the first
+// of them, the pool payout output, one more output taking `other_payout_sats` if there are any,
+// and the witness commitment the declared transactions need since they carry witnesses.
 async fn declare(
     core: &integration_tests_sv2::template_provider::BitcoinCore,
     mock_jdc: &MockClient,
     request_id: u32,
     declared: &[stratum_apps::stratum_core::bitcoin::Transaction],
+    pool_payout_sats: u64,
+    other_payout_sats: u64,
 ) {
     use stratum_apps::stratum_core::bitcoin::{
         Amount, Block, CompactTarget, OutPoint, ScriptBuf, Sequence, Transaction, TxIn,
@@ -1268,6 +1318,13 @@ async fn declare(
         }],
         output: deserialize(token.coinbase_outputs.as_ref()).unwrap(),
     };
+    coinbase_tx.output[0].value = Amount::from_sat(pool_payout_sats);
+    if other_payout_sats > 0 {
+        coinbase_tx.output.push(TxOut {
+            value: Amount::from_sat(other_payout_sats),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        });
+    }
     let block = Block {
         header: Header {
             version: BlockVersion::TWO,
@@ -2119,6 +2176,37 @@ async fn pool_rejects_set_custom_mining_job_with_another_coinbase_prefix() {
     assert_eq!(
         recorded.error_code_for(altered).await,
         ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_COINBASE_PREFIX
+    );
+
+    // the connection is still served
+    open_channel(&recorded.pool_downstream, 2, "IT_TEST").await;
+
+    shutdown_all!(recorded.jdc, recorded.pool);
+}
+
+// This test verifies that the Pool answers a SetCustomMiningJob whose outputs pay other scripts
+// than the declared ones with invalid-coinbase-tx-outputs.
+#[tokio::test]
+async fn pool_rejects_set_custom_mining_job_paying_other_scripts_than_declared() {
+    use stratum_apps::stratum_core::bitcoin::{
+        ScriptBuf, TxOut,
+        consensus::{deserialize, serialize},
+    };
+
+    let recorded = RecordedCustomJob::new("IT_TEST").await;
+
+    let mut altered = recorded.set_custom_mining_job.clone();
+    let mut outputs: Vec<TxOut> = deserialize(altered.coinbase_tx_outputs.as_bytes()).unwrap();
+    for output in outputs
+        .iter_mut()
+        .filter(|output| output.value.to_sat() > 0)
+    {
+        output.script_pubkey = ScriptBuf::from_bytes(vec![0x51]);
+    }
+    altered.coinbase_tx_outputs = serialize(&outputs).try_into().unwrap();
+    assert_eq!(
+        recorded.error_code_for(altered).await,
+        ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_COINBASE_TX_OUTPUTS
     );
 
     // the connection is still served

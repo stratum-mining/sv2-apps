@@ -567,6 +567,7 @@ mod tests {
             _downstream_id: DownstreamId,
             _declare_mining_job: DeclareMiningJobOwned,
             _provide_missing_transactions_success: Option<ProvideMissingTransactionsSuccessOwned>,
+            _pool_payout_script: &stratum_apps::stratum_core::bitcoin::Script,
         ) -> DeclareMiningJobResult {
             if let Some(gate) = &self.declaration_gate {
                 gate.acquire().await.expect("gate stays open").forget();

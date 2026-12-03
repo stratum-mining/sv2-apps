@@ -23,7 +23,8 @@ use stratum_apps::{
     },
     stratum_core::{
         bitcoin::{
-            self, Block, BlockHash, CompactTarget, Transaction, TxMerkleNode, Wtxid,
+            self, Amount, Block, BlockHash, CompactTarget, Script, Transaction, TxMerkleNode,
+            Wtxid,
             block::{Header, Version},
             consensus::{Decodable, Encodable},
             hashes::Hash,
@@ -635,7 +636,9 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
     /// Validates a `DeclareMiningJob` by forwarding it to Bitcoin Core over IPC.
     ///
     /// Steps:
-    /// 1. Reconstruct and sanity-check the declared coinbase transaction.
+    /// 1. Reconstruct and sanity-check the declared coinbase transaction, which has to allocate
+    ///    sats, and only to the pool payout script. Outputs without value and the order of them all
+    ///    are the client's.
     /// 2. Extract the wtxid list and any missing transactions.
     /// 3. Send a [`JdRequest::DeclareMiningJob`] to the IPC thread.
     /// 4. Map the `JdResponse` to a `DeclareMiningJobResult` and, on success, store a
@@ -645,6 +648,7 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
         downstream_id: DownstreamId,
         declare_mining_job: DeclareMiningJobOwned,
         provide_missing_transactions_success: Option<ProvideMissingTransactionsSuccessOwned>,
+        pool_payout_script: &Script,
     ) -> DeclareMiningJobResult {
         // Extract allocated token from the message
         let allocated_token: JdToken = match declare_mining_job.mining_job_token.try_as_array::<8>()
@@ -674,6 +678,28 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
                 });
             }
         };
+        // Every sat the coinbase allocates goes to the pool payout script, and it allocates some.
+        // With no other output taking a share, what the job pays the pool is all it pays.
+        let refusal = {
+            let mut allocating = coinbase_tx
+                .output
+                .iter()
+                .filter(|o| o.value > Amount::ZERO)
+                .peekable();
+            if allocating.peek().is_none() {
+                Some("it allocates no sats")
+            } else if allocating.any(|output| output.script_pubkey != *pool_payout_script) {
+                Some("it allocates sats to a script that is not the pool payout script")
+            } else {
+                None
+            }
+        };
+        if let Some(reason) = refusal {
+            tracing::debug!(downstream_id, reason, "Refusing the declared coinbase");
+            return DeclareMiningJobResult::Error(
+                ERROR_CODE_DECLARE_MINING_JOB_INVALID_COINBASE_TX,
+            );
+        }
         let declare_mining_job_static = declare_mining_job.clone();
 
         // Extract wtxid_list from DeclareMiningJob message
@@ -1303,6 +1329,11 @@ mod tests {
         }
     }
 
+    /// The pool payout script of these tests: what [`accepted_job`]`(1)` pays.
+    fn pool_payout_script() -> ScriptBuf {
+        ScriptBuf::from_bytes(vec![0x6a, 0x01, 1])
+    }
+
     #[test]
     fn solved_block_tells_jobs_at_one_tip_apart() {
         let older = accepted_job(1);
@@ -1631,7 +1662,7 @@ mod tests {
             declare_mining_job.coinbase_tx_prefix = prefix.try_into().unwrap();
 
             let result = engine
-                .handle_declare_mining_job(7, declare_mining_job, None)
+                .handle_declare_mining_job(7, declare_mining_job, None, &pool_payout_script())
                 .await;
 
             assert!(matches!(result, DeclareMiningJobResult::Error(code) if code == error_code));
@@ -1654,7 +1685,9 @@ mod tests {
         let mut declare_mining_job = accepted_job(1).job.declare_mining_job;
         declare_mining_job.mining_job_token = 10u64.to_le_bytes().to_vec().try_into().unwrap();
 
-        let declaration = engine.handle_declare_mining_job(7, declare_mining_job, None);
+        let pool_payout_script = pool_payout_script();
+        let declaration =
+            engine.handle_declare_mining_job(7, declare_mining_job, None, &pool_payout_script);
         tokio::pin!(declaration);
         assert!(
             tokio::time::timeout(Duration::from_millis(100), &mut declaration)
@@ -1672,6 +1705,81 @@ mod tests {
             DeclareMiningJobResult::Error(code)
                 if code == ERROR_CODE_DECLARE_MINING_JOB_INTERNAL_ERROR
         ));
+    }
+
+    // A declaration reaches Bitcoin Core only if its coinbase allocates sats, and only to the pool
+    // payout script, wherever among the outputs that is.
+    #[tokio::test]
+    async fn a_declared_coinbase_is_accepted_only_if_it_pays_the_pool_alone() {
+        let (request_sender, request_receiver) = async_channel::unbounded();
+        let engine = BitcoinCoreIPCEngine {
+            request_sender,
+            downstream_states: SharedMap::new(),
+            latest_prev_hash: SharedLock::new(None),
+            cancellation_token: CancellationToken::new(),
+            jdp_thread_handle: SharedLock::new(None),
+        };
+        // `accepted_job(1)`'s declaration with the outputs of its coinbase replaced.
+        let declaring_outputs = |outputs: Vec<TxOut>| {
+            let mut declared = accepted_job(1).job.declare_mining_job;
+            declared.mining_job_token = 10u64.to_le_bytes().to_vec().try_into().unwrap();
+            let mut coinbase = declared_coinbase_tx(&declared, None).unwrap();
+            coinbase.output = outputs;
+            let bytes = bitcoin::consensus::serialize(&coinbase);
+            let suffix = &bytes[declared.coinbase_tx_prefix.as_ref().len() + EXTRANONCE_LEN..];
+            declared.coinbase_tx_suffix = suffix.to_vec().try_into().unwrap();
+            declared
+        };
+        let paying = |script_pubkey: ScriptBuf, sats: u64| TxOut {
+            value: Amount::from_sat(sats),
+            script_pubkey,
+        };
+        let another_script = ScriptBuf::from_bytes(vec![0x6a, 0x01, 2]);
+
+        // This Bitcoin Core drops what it is sent, so a declaration that reaches it is answered
+        // with an internal error.
+        tokio::spawn(async move { while request_receiver.recv().await.is_ok() {} });
+        let error_code_for = async |outputs: Vec<TxOut>| {
+            let declared = declaring_outputs(outputs);
+            match engine
+                .handle_declare_mining_job(7, declared, None, &pool_payout_script())
+                .await
+            {
+                DeclareMiningJobResult::Error(error_code) => error_code,
+                _ => panic!("no Bitcoin Core to accept or ask for transactions"),
+            }
+        };
+
+        for outputs in [
+            vec![paying(pool_payout_script(), 0)],
+            vec![paying(another_script.clone(), 1)],
+            vec![
+                paying(pool_payout_script(), 1),
+                paying(another_script.clone(), 1),
+            ],
+            // Values a sum of them would overflow on.
+            vec![
+                paying(pool_payout_script(), 1),
+                paying(another_script.clone(), 1 << 63),
+                paying(another_script.clone(), 1 << 63),
+            ],
+        ] {
+            assert_eq!(
+                error_code_for(outputs).await,
+                ERROR_CODE_DECLARE_MINING_JOB_INVALID_COINBASE_TX
+            );
+        }
+
+        // The pool payout is not the first output, and comes twice.
+        let reordered = vec![
+            paying(another_script, 0),
+            paying(pool_payout_script(), 1),
+            paying(pool_payout_script(), 1),
+        ];
+        assert_eq!(
+            error_code_for(reordered).await,
+            ERROR_CODE_DECLARE_MINING_JOB_INTERNAL_ERROR
+        );
     }
 
     /// The `SetCustomMiningJob` that spends `job` as it was declared, on a channel whose full
