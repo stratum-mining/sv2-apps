@@ -279,10 +279,10 @@ impl Downstream {
                         break;
                     }
                     received = self.downstream_io.downstream_receiver.recv() => {
-                        if let Err(e) = self_clone_1.handle_downstream_message(received).await {
+                        if let Err(e) = self_clone_1.handle_message_from_downstream(received).await {
                             error!(?e, "Error handling downstream message for {downstream_id}");
                             if let LoopControl::Break = self.handle_error_action(
-                                "Downstream::handle_downstream_message",
+                                "Downstream::handle_message_from_downstream",
                                 &e,
                                 &cancellation_token,
                             ) {
@@ -291,10 +291,10 @@ impl Downstream {
                         }
                     }
                     received = self.downstream_io.channel_manager_receiver.recv() => {
-                        if let Err(e) = self_clone_2.handle_channel_manager_message(received).await {
+                        if let Err(e) = self_clone_2.handle_message_from_channel_manager(received).await {
                             error!(?e, "Error handling channel manager message for {downstream_id}");
                             if let LoopControl::Break = self.handle_error_action(
-                                "Downstream::handle_channel_manager_message",
+                                "Downstream::handle_message_from_channel_manager",
                                 &e,
                                 &cancellation_token,
                             ) {
@@ -342,7 +342,7 @@ impl Downstream {
 
     // Handles what the `channel_manager_receiver` channel delivered for this downstream. A closed
     // channel disconnects the downstream.
-    async fn handle_channel_manager_message(
+    async fn handle_message_from_channel_manager(
         self,
         received: Result<(MiningOwned, Option<Vec<Tlv>>), RecvError>,
     ) -> PoolResult<(), error::Downstream> {
@@ -377,7 +377,7 @@ impl Downstream {
 
     // Handles what the `downstream_receiver` channel delivered from the downstream peer. A closed
     // channel disconnects the downstream.
-    async fn handle_downstream_message(
+    async fn handle_message_from_downstream(
         &mut self,
         received: Result<InboundFrame, RecvError>,
     ) -> PoolResult<(), error::Downstream> {

@@ -209,10 +209,10 @@ impl Sv2Tp {
                         break;
                     }
                     received = self.sv2_tp_io.tp_receiver.recv() => {
-                        if let Err(e) = self_clone_1.handle_template_provider_message(received).await {
+                        if let Err(e) = self_clone_1.handle_message_from_template_provider(received).await {
                             error!("TemplateReceiver template provider handler failed: {e:?}");
                             if let LoopControl::Break = Self::handle_error_action(
-                                "Sv2Tp::handle_template_provider_message",
+                                "Sv2Tp::handle_message_from_template_provider",
                                 &e,
                                 &cancellation_token,
                             ) {
@@ -221,10 +221,10 @@ impl Sv2Tp {
                         }
                     }
                     received = self.sv2_tp_io.channel_manager_receiver.recv() => {
-                        if let Err(e) = self_clone_2.handle_channel_manager_message(received).await {
+                        if let Err(e) = self_clone_2.handle_message_from_channel_manager(received).await {
                             error!("TemplateReceiver channel manager handler failed: {e:?}");
                             if let LoopControl::Break = Self::handle_error_action(
-                                "Sv2Tp::handle_channel_manager_message",
+                                "Sv2Tp::handle_message_from_channel_manager",
                                 &e,
                                 &cancellation_token,
                             ) {
@@ -246,7 +246,7 @@ impl Sv2Tp {
     /// - `Common` messages → handled locally
     /// - `TemplateDistribution` messages → forwarded to ChannelManager
     /// - Unsupported messages → logged and ignored
-    pub async fn handle_template_provider_message(
+    pub async fn handle_message_from_template_provider(
         &mut self,
         received: Result<InboundFrame, RecvError>,
     ) -> PoolResult<(), error::TemplateProvider> {
@@ -294,7 +294,7 @@ impl Sv2Tp {
     /// Handle what the `channel_manager_receiver` channel delivered for the template provider.
     ///
     /// Forwards outbound frames upstream. A closed channel is a shutdown error.
-    pub async fn handle_channel_manager_message(
+    pub async fn handle_message_from_channel_manager(
         &self,
         received: Result<TemplateDistributionOwned, RecvError>,
     ) -> PoolResult<(), error::TemplateProvider> {

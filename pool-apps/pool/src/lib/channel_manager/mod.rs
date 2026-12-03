@@ -476,10 +476,10 @@ impl ChannelManager {
                         info!("Vardiff loop completed with: {res:?}");
                     }
                     received = cm.channel_manager_io.tp_receiver.recv() => {
-                        if let Err(e) = cm_template.handle_template_provider_message(received).await {
+                        if let Err(e) = cm_template.handle_message_from_template_provider(received).await {
                             error!(error = ?e, "Error handling Template Receiver message");
                             if let LoopControl::Break = cm.handle_error_action(
-                                "ChannelManager::handle_template_provider_message",
+                                "ChannelManager::handle_message_from_template_provider",
                                 &e,
                                 &cancellation_token,
                             ) {
@@ -488,10 +488,10 @@ impl ChannelManager {
                         }
                     }
                     received = cm.channel_manager_io.downstream_receiver.recv() => {
-                        if let Err(e) = cm_downstreams.handle_downstream_mining_message(received).await {
+                        if let Err(e) = cm_downstreams.handle_message_from_downstream(received).await {
                             error!(error = ?e, "Error handling Downstreams message");
                             if let LoopControl::Break = cm.handle_error_action(
-                                "ChannelManager::handle_downstream_mining_message",
+                                "ChannelManager::handle_message_from_downstream",
                                 &e,
                                 &cancellation_token,
                             ) {
@@ -524,7 +524,7 @@ impl ChannelManager {
     //
     // A TemplateDistribution message is forwarded to the template distribution message handler,
     // and a closed channel is ignored.
-    async fn handle_template_provider_message(
+    async fn handle_message_from_template_provider(
         &mut self,
         received: Result<TemplateDistributionOwned, RecvError>,
     ) -> PoolResult<(), error::ChannelManager> {
@@ -539,7 +539,7 @@ impl ChannelManager {
     //
     // A Mining message is forwarded to the mining message handler, and a closed channel is
     // ignored.
-    async fn handle_downstream_mining_message(
+    async fn handle_message_from_downstream(
         &mut self,
         received: Result<(DownstreamId, MiningOwned, Option<Vec<Tlv>>), RecvError>,
     ) -> PoolResult<(), error::ChannelManager> {
