@@ -56,11 +56,16 @@ pub trait JobValidationEngine: Send + Sync {
 
     /// Validates a `SetCustomMiningJob` (Mining Protocol) against the previously declared job
     /// identified by `allocated_token`.
+    ///
+    /// `full_extranonce_size` is that of the channel the job is being set on. The coinbase the
+    /// channel mines on has to be the declared one for every extranonce, so it must be the size
+    /// of the extranonce the declared coinbase leaves room for.
     async fn handle_set_custom_mining_job(
         &self,
         downstream_id: DownstreamId,
         set_custom_mining_job: SetCustomMiningJobOwned,
         allocated_token: JdToken,
+        full_extranonce_size: usize,
     ) -> SetCustomMiningJobResult;
 
     /// Removes validation state associated with a downstream connection.

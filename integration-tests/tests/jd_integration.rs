@@ -2079,3 +2079,139 @@ async fn jdc_fallback_drops_a_downstream_stalled_in_handshake() {
 
     shutdown_all!(jdc);
 }
+
+// This test verifies that the Pool answers a SetCustomMiningJob whose coinbase_prefix is not
+// exactly what the declared coinbase has before its extranonce with invalid-coinbase-prefix.
+#[tokio::test]
+async fn pool_rejects_set_custom_mining_job_with_another_coinbase_prefix() {
+    start_tracing();
+    let (tp, tp_addr) = start_template_provider(None, DifficultyLevel::Low);
+    let (pool, pool_addr, jds_addr, _) =
+        start_pool_with_jds(tp.bitcoin_core(), vec![], vec![], false).await;
+
+    // JDC reaches the Pool through two chained sniffers: the first records JDC's
+    // SetCustomMiningJob, the second drops it, so the Pool never consumes the token.
+    let ignore_set_custom_mining_job = IgnoreMessage::new(
+        MessageDirection::ToUpstream,
+        MESSAGE_TYPE_SET_CUSTOM_MINING_JOB,
+    );
+    let (_jdc_pool_drop_sniffer, jdc_pool_drop_sniffer_addr) = start_sniffer(
+        "jdc-pool-drop",
+        pool_addr,
+        false,
+        vec![ignore_set_custom_mining_job.into()],
+        None,
+    );
+    let (jdc_pool_record_sniffer, jdc_pool_record_sniffer_addr) = start_sniffer(
+        "jdc-pool-record",
+        jdc_pool_drop_sniffer_addr,
+        false,
+        vec![],
+        None,
+    );
+    let (jdc, jdc_addr, _) = start_jdc(
+        &[(jdc_pool_record_sniffer_addr, jds_addr)],
+        sv2_tp_config(tp_addr),
+        vec![],
+        vec![],
+        false,
+        None,
+    );
+
+    let open_channel = |request_id| {
+        AnyMessageOwned::Mining(MiningOwned::OpenExtendedMiningChannel(
+            OpenExtendedMiningChannelOwned {
+                request_id,
+                user_identity: "IT_TEST".try_into().unwrap(),
+                nominal_hash_rate: 1000.0,
+                max_target: [0xff; 32].into(),
+                min_extranonce_size: 0,
+            },
+        ))
+    };
+
+    // A mock downstream opening a channel on JDC is enough to trigger job declaration, and
+    // unlike a real miner it never finds a block, so the recorded job stays valid.
+    let jdc_downstream = MockClient::new(
+        jdc_addr,
+        Some(ClientSetupConnection::new(Protocol::MiningProtocol)),
+    )
+    .await;
+    jdc_downstream.send(open_channel(1)).await;
+
+    jdc_pool_record_sniffer
+        .wait_for_message_type(
+            MessageDirection::ToUpstream,
+            MESSAGE_TYPE_SET_CUSTOM_MINING_JOB,
+        )
+        .await;
+    let jdc_set_custom_mining_job = loop {
+        match jdc_pool_record_sniffer.next_message_from_downstream() {
+            Some((_, AnyMessageOwned::Mining(MiningOwned::SetCustomMiningJob(msg)))) => break msg,
+            _ => continue,
+        }
+    };
+
+    let pool_downstream = MockClient::new(
+        pool_addr,
+        Some(ClientSetupConnection::new(Protocol::MiningProtocol)),
+    )
+    .await;
+    pool_downstream
+        .wait_for_message_type_and_clean_queue(MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS)
+        .await;
+    pool_downstream.send(open_channel(1)).await;
+    pool_downstream
+        .wait_for_message_type(MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS)
+        .await;
+    let mock_channel_id = loop {
+        match pool_downstream.next_message() {
+            Some((
+                _,
+                AnyMessageOwned::Mining(MiningOwned::OpenExtendedMiningChannelSuccess(msg)),
+            )) => break msg.channel_id,
+            _ => continue,
+        }
+    };
+
+    let mut altered = jdc_set_custom_mining_job.clone();
+    altered.channel_id = mock_channel_id;
+    // JDS validated the declared coinbase with a zeroed extranonce, so the scriptSig it
+    // validated begins with this longer prefix too. It reaches one byte into the extranonce.
+    let mut coinbase_prefix = altered.coinbase_prefix.as_bytes().to_vec();
+    coinbase_prefix.push(0);
+    altered.coinbase_prefix = coinbase_prefix.try_into().unwrap();
+    pool_downstream
+        .send(AnyMessageOwned::Mining(MiningOwned::SetCustomMiningJob(
+            altered,
+        )))
+        .await;
+
+    pool_downstream
+        .wait_for_message_type(MESSAGE_TYPE_SET_CUSTOM_MINING_JOB_ERROR)
+        .await;
+    let set_custom_mining_job_error = loop {
+        match pool_downstream.next_message() {
+            Some((_, AnyMessageOwned::Mining(MiningOwned::SetCustomMiningJobError(msg)))) => {
+                break msg;
+            }
+            _ => continue,
+        }
+    };
+    assert_eq!(
+        set_custom_mining_job_error.request_id,
+        jdc_set_custom_mining_job.request_id
+    );
+    assert_eq!(
+        set_custom_mining_job_error.error_code.as_utf8_or_hex(),
+        ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_COINBASE_PREFIX
+    );
+
+    // the connection is still served
+    pool_downstream.send(open_channel(2)).await;
+    pool_downstream
+        .wait_for_message_type(MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS)
+        .await;
+
+    shutdown_all!(jdc, pool);
+}

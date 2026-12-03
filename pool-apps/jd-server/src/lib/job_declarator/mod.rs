@@ -423,12 +423,17 @@ impl JobDeclarator {
     /// standalone JDS app, where JobValidationEngine should be persisted into some shared DB with
     /// Pool app.
     ///
+    /// `user_identity` and `full_extranonce_size` are those of the channel the job is being set
+    /// on. The job is refused unless the token was allocated under that identity and the
+    /// declared coinbase leaves room for an extranonce of that size.
+    ///
     /// Note: `SetCustomMiningJob.Success.job_id` is not handled here.
     /// It is the caller's responsibility to set it.
     pub async fn handle_set_custom_mining_job(
         &mut self,
         set_custom_mining_job: SetCustomMiningJobOwned,
         user_identity: &str,
+        full_extranonce_size: usize,
         _tlv_fields: Option<&[Tlv]>,
     ) -> JDSResult<SetCustomMiningJobResponse, error::JobDeclarator> {
         let request_id = set_custom_mining_job.request_id;
@@ -507,7 +512,12 @@ impl JobDeclarator {
 
         match self
             .job_validator
-            .handle_set_custom_mining_job(downstream_id, set_custom_mining_job, allocated_token)
+            .handle_set_custom_mining_job(
+                downstream_id,
+                set_custom_mining_job,
+                allocated_token,
+                full_extranonce_size,
+            )
             .await
         {
             SetCustomMiningJobResult::Success => {
@@ -576,6 +586,7 @@ mod tests {
             _downstream_id: DownstreamId,
             _set_custom_mining_job: SetCustomMiningJobOwned,
             _allocated_token: JdToken,
+            _full_extranonce_size: usize,
         ) -> SetCustomMiningJobResult {
             self.handle_set_custom_mining_job_calls
                 .fetch_add(1, Ordering::SeqCst);
@@ -645,7 +656,7 @@ mod tests {
         let msg = dummy_set_custom_mining_job(1, 1, active_token);
 
         let response = jd
-            .handle_set_custom_mining_job(msg, "farm_02", None)
+            .handle_set_custom_mining_job(msg, "farm_02", 0, None)
             .await
             .expect("handle_set_custom_mining_job should not error at the transport layer");
 
@@ -684,7 +695,7 @@ mod tests {
         let msg = dummy_set_custom_mining_job(1, 1, active_token);
 
         let response = jd
-            .handle_set_custom_mining_job(msg, "farm_01", None)
+            .handle_set_custom_mining_job(msg, "farm_01", 0, None)
             .await
             .expect("handle_set_custom_mining_job should not error at the transport layer");
 
