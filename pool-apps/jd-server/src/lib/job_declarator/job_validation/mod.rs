@@ -2,7 +2,7 @@
 
 use stratum_apps::{
     stratum_core::{
-        bitcoin::{BlockHash, Wtxid},
+        bitcoin::{BlockHash, Script, Wtxid},
         job_declaration_sv2::{
             DeclareMiningJobOwned, ProvideMissingTransactionsSuccessOwned, PushSolutionOwned,
         },
@@ -37,11 +37,20 @@ pub mod bitcoin_core_ipc;
 #[async_trait::async_trait]
 pub trait JobValidationEngine: Send + Sync {
     /// Handles a declare mining job request.
+    ///
+    /// `pool_payout_script` is the script of the pool payout output, the first one
+    /// `AllocateMiningJobToken.Success` hands out. The declared coinbase has to allocate sats,
+    /// and only to that script: what a job pays the pool is then all it pays, and the Pool has
+    /// no shared reward to account for. Outputs without value, and the order of them all, are
+    /// the client's. Bitcoin Core refuses a coinbase that allocates more than its block
+    /// earns. One that allocates less is accepted: telling needs the fees of the declared
+    /// transactions, and such a client only pays the pool less.
     async fn handle_declare_mining_job(
         &self,
         downstream_id: DownstreamId,
         declare_mining_job: DeclareMiningJobOwned,
         provide_missing_transactions_success: Option<ProvideMissingTransactionsSuccessOwned>,
+        pool_payout_script: &Script,
     ) -> DeclareMiningJobResult;
 
     /// Submits a mining solution to the backend.
