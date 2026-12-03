@@ -4,7 +4,7 @@ use std::sync::{
 };
 use stratum_apps::stratum_core::parsers_sv2::{AnyMessageOwned, MiningOwned};
 
-use async_channel::{Receiver, Sender, unbounded};
+use async_channel::{Receiver, RecvError, Sender, unbounded};
 use stratum_apps::{
     bitcoin_core_sv2::CancellationToken,
     channel_utils::ReceiverCleanup,
@@ -201,6 +201,39 @@ impl Downstream {
         }
     }
 
+    // A downstream with no connection behind it, for tests that need one registered with the
+    // channel manager.
+    #[cfg(test)]
+    pub(crate) fn for_test(downstream_id: DownstreamId) -> Self {
+        let (channel_manager_sender, _) = unbounded();
+        let (_, channel_manager_receiver) = unbounded();
+        let (downstream_sender, _) = unbounded();
+        let (_, downstream_receiver) = unbounded();
+        Downstream {
+            group_channel: SharedLock::new(
+                GroupChannel::new_for_pool(1, 32, true, "test-pool".to_string())
+                    .expect("valid group channel"),
+            ),
+            extended_channels: SharedMap::new(),
+            standard_channels: SharedMap::new(),
+            channel_id_factory: Arc::new(AtomicU32::new(1)),
+            negotiated_extensions: SharedLock::new(vec![]),
+            payout_mode: SharedLock::new(None),
+            downstream_io: DownstreamIo {
+                channel_manager_sender,
+                channel_manager_receiver,
+                downstream_sender,
+                downstream_receiver,
+            },
+            downstream_id,
+            requires_standard_jobs: Arc::new(AtomicBool::new(false)),
+            requires_custom_work: Arc::new(AtomicBool::new(false)),
+            supported_extensions: vec![],
+            required_extensions: vec![],
+            downstream_connection_token: CancellationToken::new(),
+        }
+    }
+
     /// Starts the downstream loop.
     ///
     /// Responsibilities:
@@ -236,14 +269,17 @@ impl Downstream {
                 let mut self_clone_1 = self.clone();
                 let downstream_id = self_clone_1.downstream_id;
                 let self_clone_2 = self.clone();
+                // Each message arm only receives. A handler runs in its arm's body, where a message
+                // on another channel cannot stop it, and shutdown is looked at again once it
+                // returns.
                 tokio::select! {
                     biased;
                     _ = cancellation_token.cancelled() => {
                         debug!("Downstream {downstream_id}: received shutdown signal");
                         break;
                     }
-                    res = self_clone_1.handle_downstream_message() => {
-                        if let Err(e) = res {
+                    received = self.downstream_io.downstream_receiver.recv() => {
+                        if let Err(e) = self_clone_1.handle_downstream_message(received).await {
                             error!(?e, "Error handling downstream message for {downstream_id}");
                             if let LoopControl::Break = self.handle_error_action(
                                 "Downstream::handle_downstream_message",
@@ -254,8 +290,8 @@ impl Downstream {
                             }
                         }
                     }
-                    res = self_clone_2.handle_channel_manager_message() => {
-                        if let Err(e) = res {
+                    received = self.downstream_io.channel_manager_receiver.recv() => {
+                        if let Err(e) = self_clone_2.handle_channel_manager_message(received).await {
                             error!(?e, "Error handling channel manager message for {downstream_id}");
                             if let LoopControl::Break = self.handle_error_action(
                                 "Downstream::handle_channel_manager_message",
@@ -304,9 +340,13 @@ impl Downstream {
         ))
     }
 
-    // Handles messages sent from the channel manager to this downstream.
-    async fn handle_channel_manager_message(self) -> PoolResult<(), error::Downstream> {
-        let (msg, _tlv_fields) = match self.downstream_io.channel_manager_receiver.recv().await {
+    // Handles what the `channel_manager_receiver` channel delivered for this downstream. A closed
+    // channel disconnects the downstream.
+    async fn handle_channel_manager_message(
+        self,
+        received: Result<(MiningOwned, Option<Vec<Tlv>>), RecvError>,
+    ) -> PoolResult<(), error::Downstream> {
+        let (msg, _tlv_fields) = match received {
             Ok(msg) => msg,
             Err(e) => {
                 warn!(
@@ -335,14 +375,14 @@ impl Downstream {
         Ok(())
     }
 
-    // Handles incoming messages from the downstream peer.
-    async fn handle_downstream_message(&mut self) -> PoolResult<(), error::Downstream> {
-        let mut sv2_frame = self
-            .downstream_io
-            .downstream_receiver
-            .recv()
-            .await
-            .map_err(|error| PoolError::disconnect(error, self.downstream_id))?;
+    // Handles what the `downstream_receiver` channel delivered from the downstream peer. A closed
+    // channel disconnects the downstream.
+    async fn handle_downstream_message(
+        &mut self,
+        received: Result<InboundFrame, RecvError>,
+    ) -> PoolResult<(), error::Downstream> {
+        let mut sv2_frame =
+            received.map_err(|error| PoolError::disconnect(error, self.downstream_id))?;
         let header = sv2_frame.header();
 
         match protocol_message_type(header.ext_type(), header.msg_type()) {
@@ -403,5 +443,116 @@ impl Downstream {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use stratum_apps::stratum_core::{
+        common_messages_sv2::{Protocol, SetupConnectionOwned},
+        mining_sv2::CloseChannelOwned,
+    };
+
+    // A peer sends framed bytes, so a test standing in for one has to frame and serialize the
+    // message it injects.
+    fn serialize_frame(message: AnyMessageOwned) -> InboundFrame {
+        use stratum_apps::stratum_core::codec_sv2::EncodableFrame as _;
+        let frame =
+            OutboundFrame::from_message(message).expect("Failed to frame the injected message");
+        let mut bytes = vec![0u8; frame.encoded_length()];
+        frame
+            .encode_into(&mut bytes)
+            .expect("Failed to serialize the injected frame");
+        InboundFrame::from_bytes(bytes.into()).expect("Injected frame is a whole frame")
+    }
+
+    // The loop handles a message it took off a channel to the end, even while the handler waits
+    // and the other channel has a message ready.
+    #[tokio::test]
+    async fn loop_finishes_a_waiting_handler_when_the_other_channel_is_ready() {
+        // The channel manager's queue is full, so forwarding to it has to wait.
+        let (channel_manager_sender, channel_manager_inbox) = async_channel::bounded(1);
+        let (cm_tx, channel_manager_receiver) = unbounded();
+        let (downstream_sender, downstream_outbox) = unbounded();
+        let (downstream_inbound_tx, downstream_receiver) = unbounded();
+
+        let empty = || "".to_string().try_into().expect("empty string fits");
+        let message = |channel_id| {
+            MiningOwned::CloseChannel(CloseChannelOwned {
+                channel_id,
+                reason_code: empty(),
+            })
+        };
+        channel_manager_sender
+            .send((1, message(0), None))
+            .await
+            .unwrap();
+
+        let mut downstream = Downstream::for_test(1);
+        downstream.downstream_io = DownstreamIo {
+            channel_manager_sender,
+            channel_manager_receiver,
+            downstream_sender,
+            downstream_receiver,
+        };
+        // The handshake `start` runs before it enters the loop.
+        downstream_inbound_tx
+            .send(serialize_frame(AnyMessageOwned::Common(
+                SetupConnectionOwned {
+                    protocol: Protocol::MiningProtocol,
+                    min_version: 2,
+                    max_version: 2,
+                    flags: 0,
+                    endpoint_host: empty(),
+                    endpoint_port: 0,
+                    vendor: empty(),
+                    hardware_version: empty(),
+                    firmware: empty(),
+                    device_id: empty(),
+                }
+                .into(),
+            )))
+            .await
+            .unwrap();
+        downstream
+            .start(
+                CancellationToken::new(),
+                Arc::new(TaskManager::new()),
+                |_| {},
+            )
+            .await;
+        downstream_outbox
+            .recv()
+            .await
+            .expect("SetupConnectionSuccess was sent");
+
+        downstream_inbound_tx
+            .send(serialize_frame(AnyMessageOwned::Mining(message(1))))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !downstream_inbound_tx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the loop never took the message off its queue");
+        cm_tx.send((message(2), None)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // Make room for the message that is waiting to be forwarded.
+        channel_manager_inbox.recv().await.unwrap();
+        let wait = Duration::from_secs(5);
+        let (_, forwarded, _) = tokio::time::timeout(wait, channel_manager_inbox.recv())
+            .await
+            .expect("the message taken from the downstream was never forwarded")
+            .unwrap();
+        assert!(matches!(forwarded, MiningOwned::CloseChannel(m) if m.channel_id == 1));
+        tokio::time::timeout(wait, downstream_outbox.recv())
+            .await
+            .expect("the channel manager's message was never forwarded")
+            .unwrap();
     }
 }
