@@ -228,10 +228,10 @@ impl JobDeclarator {
                         break;
                     }
                     received = self.job_declarator_io.jds_receiver.recv() => {
-                        if let Err(e) = self_clone_1.handle_job_declarator_message(received).await {
+                        if let Err(e) = self_clone_1.handle_message_from_jds(received).await {
                             error!(error = ?e, "Job Declarator message handling failed");
                             if let LoopControl::Break = Self::handle_error_action(
-                                "JobDeclarator::handle_job_declarator_message",
+                                "JobDeclarator::handle_message_from_jds",
                                 &e,
                                 &cancellation_token,
                                 &fallback_token,
@@ -241,10 +241,10 @@ impl JobDeclarator {
                         }
                     }
                     received = self.job_declarator_io.channel_manager_receiver.recv() => {
-                        if let Err(e) = self_clone_2.handle_channel_manager_message(received).await {
+                        if let Err(e) = self_clone_2.handle_message_from_channel_manager(received).await {
                             error!(error = ?e, "Channel Manager message handling failed");
                             if let LoopControl::Break = Self::handle_error_action(
-                                "JobDeclarator::handle_channel_manager_message",
+                                "JobDeclarator::handle_message_from_channel_manager",
                                 &e,
                                 &cancellation_token,
                                 &fallback_token,
@@ -318,7 +318,7 @@ impl JobDeclarator {
 
     // Handles what the `channel_manager_receiver` channel delivered: a message is forwarded to
     // the Job Declarator, and a closed channel is logged.
-    async fn handle_channel_manager_message(
+    async fn handle_message_from_channel_manager(
         &self,
         received: Result<JobDeclarationOwned, RecvError>,
     ) -> JDCResult<(), error::JobDeclarator> {
@@ -349,7 +349,7 @@ impl JobDeclarator {
     // - Processes `Common` messages via handler.
     // - Rejects unsupported message types.
     // - A closed channel is a fallback error.
-    async fn handle_job_declarator_message(
+    async fn handle_message_from_jds(
         &mut self,
         received: Result<InboundFrame, RecvError>,
     ) -> JDCResult<(), error::JobDeclarator> {

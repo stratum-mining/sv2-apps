@@ -357,10 +357,10 @@ impl Upstream {
                         break;
                     }
                     received = self.upstream_io.upstream_receiver.recv() => {
-                        if let Err(e) = self_clone_1.handle_pool_message_frame(received).await {
+                        if let Err(e) = self_clone_1.handle_message_from_upstream(received).await {
                             error!(error = ?e, "Upstream: error handling pool message.");
                             if let LoopControl::Break = Self::handle_error_action(
-                                "Upstream::handle_pool_message_frame",
+                                "Upstream::handle_message_from_upstream",
                                 &e,
                                 &cancellation_token,
                                 &fallback_token,
@@ -370,10 +370,10 @@ impl Upstream {
                         }
                     }
                     received = self.upstream_io.channel_manager_receiver.recv() => {
-                        if let Err(e) = self_clone_2.handle_channel_manager_message_frame(received).await {
+                        if let Err(e) = self_clone_2.handle_message_from_channel_manager(received).await {
                             error!(error = ?e, "Upstream: error handling channel manager message.");
                             if let LoopControl::Break = Self::handle_error_action(
-                                "Upstream::handle_channel_manager_message_frame",
+                                "Upstream::handle_message_from_channel_manager",
                                 &e,
                                 &cancellation_token,
                                 &fallback_token,
@@ -396,7 +396,7 @@ impl Upstream {
     // - `Common` messages → handled locally
     // - `Mining` messages → forwarded to channel manager
     // - Unsupported → error
-    async fn handle_pool_message_frame(
+    async fn handle_message_from_upstream(
         &mut self,
         received: Result<InboundFrame, RecvError>,
     ) -> JDCResult<(), error::Upstream> {
@@ -432,7 +432,7 @@ impl Upstream {
     // Handle what the `channel_manager_receiver` channel delivered for upstream.
     //
     // Forwards messages upstream. A closed channel is logged.
-    async fn handle_channel_manager_message_frame(
+    async fn handle_message_from_channel_manager(
         &mut self,
         received: Result<OutboundFrame, RecvError>,
     ) -> JDCResult<(), error::Upstream> {
