@@ -2103,3 +2103,26 @@ async fn jdc_fallback_drops_a_downstream_stalled_in_handshake() {
 
     shutdown_all!(jdc);
 }
+
+// This test verifies that the Pool answers a SetCustomMiningJob whose coinbase_prefix is not
+// exactly what the declared coinbase has before its extranonce with invalid-coinbase-prefix.
+#[tokio::test]
+async fn pool_rejects_set_custom_mining_job_with_another_coinbase_prefix() {
+    let recorded = RecordedCustomJob::new("IT_TEST").await;
+
+    let mut altered = recorded.set_custom_mining_job.clone();
+    // JDS validated the declared coinbase with a zeroed extranonce, so the scriptSig it
+    // validated begins with this longer prefix too. It reaches one byte into the extranonce.
+    let mut coinbase_prefix = altered.coinbase_prefix.as_bytes().to_vec();
+    coinbase_prefix.push(0);
+    altered.coinbase_prefix = coinbase_prefix.try_into().unwrap();
+    assert_eq!(
+        recorded.error_code_for(altered).await,
+        ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_COINBASE_PREFIX
+    );
+
+    // the connection is still served
+    open_channel(&recorded.pool_downstream, 2, "IT_TEST").await;
+
+    shutdown_all!(recorded.jdc, recorded.pool);
+}

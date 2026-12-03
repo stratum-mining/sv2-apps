@@ -26,6 +26,11 @@ Similarly, validation of:
 
 are also `JobDeclarator` responsability via `TokenManager`.
 
+### Custom Job Rules
+
+`BitcoinCoreIPCEngine` accepts a `SetCustomMiningJob` only when it matches the `DeclareMiningJob` its token came from. On top of that:
+- Its `coinbase_prefix` has to begin with a whole push, the block height one, and be all the declared scriptSig has before the extranonce, and the full extranonce of the channel the job is set on has to be the size the declared coinbase leaves room for. Anything else is answered with `invalid-coinbase-prefix`.
+
 ## Token Management
 
 `TokenManager` tracks two token states during the Job Declaration flow:

@@ -277,24 +277,20 @@ const SEGWIT_MARKER_AND_FLAG: [u8; 2] = [0x00, 0x01];
 /// The lengths consensus allows a coinbase scriptSig.
 const COINBASE_SCRIPT_SIG_LEN: std::ops::RangeInclusive<u64> = 2..=100;
 
-/// Reconstructs the coinbase transaction of a `DeclareMiningJob` from its `coinbase_tx_prefix`,
-/// the extranonce and its `coinbase_tx_suffix`. The extranonce is whatever the prefix
-/// leaves of the scriptSig length it declares: `None` fills it with zeros, which is what
-/// validation needs, and a `PushSolution` passes the solved one.
+/// The scriptSig bytes a `DeclareMiningJob` carries in its `coinbase_tx_prefix`, and the size of
+/// the extranonce it leaves room for: whatever those bytes leave of the scriptSig length it
+/// declares.
 ///
-/// Both fields come from the client as it sent them. The prefix is read only as far as it is
-/// long, the scriptSig length is held to its consensus bounds before anything is sized from it,
-/// and a transaction that is not a coinbase is refused before its bytes are put together. The
-/// coinbase may be a SegWit transaction or not: `DeclareMiningJob` carries either unstripped.
-#[cfg_attr(not(test), hotpath::measure)]
-fn declared_coinbase_tx(
+/// The prefix comes from the client as it sent it. It is read only as far as it is long, the
+/// scriptSig length is held to its consensus bounds before anything is sized from it, and a
+/// transaction that is not a coinbase is refused. The coinbase may be a SegWit transaction or
+/// not: `DeclareMiningJob` carries either unstripped.
+fn declared_script_sig_parts(
     declare_mining_job: &DeclareMiningJobOwned,
-    extranonce: Option<&[u8]>,
-) -> Result<Transaction, DeclaredCoinbaseError> {
+) -> Result<(&[u8], usize), DeclaredCoinbaseError> {
     use DeclaredCoinbaseError::{Decode, Input, Malformed, ScriptSigLen};
 
     let prefix: &[u8] = declare_mining_job.coinbase_tx_prefix.as_ref();
-    let suffix: &[u8] = declare_mining_job.coinbase_tx_suffix.as_ref();
 
     // The marker is where a transaction without SegWit fields has its input count, and no
     // transaction has zero inputs, so it tells the two layouts apart.
@@ -324,6 +320,22 @@ fn declared_coinbase_tx(
     let extranonce_len = (script_sig_len as usize)
         .checked_sub(script_sig.len())
         .ok_or(Malformed)?;
+    Ok((script_sig, extranonce_len))
+}
+
+/// Reconstructs the coinbase transaction of a `DeclareMiningJob` from its `coinbase_tx_prefix`,
+/// the extranonce and its `coinbase_tx_suffix`. `None` fills the extranonce with zeros, which
+/// is what validation needs, and a `PushSolution` passes the solved one, which has to be the
+/// size [`declared_script_sig_parts`] tells.
+#[cfg_attr(not(test), hotpath::measure)]
+fn declared_coinbase_tx(
+    declare_mining_job: &DeclareMiningJobOwned,
+    extranonce: Option<&[u8]>,
+) -> Result<Transaction, DeclaredCoinbaseError> {
+    let prefix: &[u8] = declare_mining_job.coinbase_tx_prefix.as_ref();
+    let suffix: &[u8] = declare_mining_job.coinbase_tx_suffix.as_ref();
+
+    let (_, extranonce_len) = declared_script_sig_parts(declare_mining_job)?;
     if let Some(extranonce) = extranonce
         && extranonce.len() != extranonce_len
     {
@@ -341,7 +353,8 @@ fn declared_coinbase_tx(
     }
     bytes.extend_from_slice(suffix);
 
-    bitcoin::consensus::deserialize(&bytes).map_err(|error| Decode(format!("{error:?}")))
+    bitcoin::consensus::deserialize(&bytes)
+        .map_err(|error| DeclaredCoinbaseError::Decode(format!("{error:?}")))
 }
 
 /// Computes the coinbase merkle branch of a block whose non-coinbase transactions are `txdata`,
@@ -940,6 +953,7 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
         downstream_id: DownstreamId,
         set_custom_mining_job: SetCustomMiningJobOwned,
         allocated_token: JdToken, // Note: This is the corresponding DeclareMiningJob token
+        full_extranonce_size: usize,
     ) -> SetCustomMiningJobResult {
         let declared_custom_job = match self
             .downstream_states
@@ -1026,15 +1040,15 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
 
         // validate coinbase tx
         {
-            let coinbase_tx =
-                match declared_coinbase_tx(&declared_custom_job.declare_mining_job, None) {
-                    Ok(tx) => tx,
-                    Err(_) => {
-                        return SetCustomMiningJobResult::Error(
-                            ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_COINBASE_TX,
-                        );
-                    }
-                };
+            let declare_mining_job = &declared_custom_job.declare_mining_job;
+            let (Ok(coinbase_tx), Ok((declared_prefix, extranonce_len))) = (
+                declared_coinbase_tx(declare_mining_job, None),
+                declared_script_sig_parts(declare_mining_job),
+            ) else {
+                return SetCustomMiningJobResult::Error(
+                    ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_COINBASE_TX,
+                );
+            };
 
             if coinbase_tx.version.0 != set_custom_mining_job.coinbase_tx_version as i32 {
                 tracing::debug!(
@@ -1047,10 +1061,32 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
                 );
             }
 
-            let script_sig = coinbase_tx.input[0].script_sig.as_bytes();
+            // The channel's scriptSig is `coinbase_prefix` followed by its full extranonce.
+            // That is the declared scriptSig for every extranonce only if the prefix is all the
+            // declared one has before its extranonce, and the two extranonces are the same size.
+            //
+            // The prefix also has to begin with a whole push, the block height one: the declared
+            // coinbase was validated with a zeroed extranonce, which says nothing of a height
+            // whose last bytes the extranonce takes over.
             let coinbase_prefix = set_custom_mining_job.coinbase_prefix.as_bytes();
-            if !script_sig.starts_with(coinbase_prefix) {
-                tracing::debug!("coinbase prefix mismatch");
+            let begins_with_a_whole_push = matches!(
+                bitcoin::Script::from_bytes(coinbase_prefix)
+                    .instructions()
+                    .next(),
+                Some(Ok(_))
+            );
+            if coinbase_prefix != declared_prefix
+                || full_extranonce_size != extranonce_len
+                || !begins_with_a_whole_push
+            {
+                tracing::debug!(
+                    begins_with_a_whole_push,
+                    custom_prefix_len = coinbase_prefix.len(),
+                    declared_prefix_len = declared_prefix.len(),
+                    channel_extranonce_size = full_extranonce_size,
+                    declared_extranonce_size = extranonce_len,
+                    "coinbase prefix or extranonce size mismatch"
+                );
                 return SetCustomMiningJobResult::Error(
                     ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_COINBASE_PREFIX,
                 );
@@ -1598,5 +1634,178 @@ mod tests {
             DeclareMiningJobResult::Error(code)
                 if code == ERROR_CODE_DECLARE_MINING_JOB_INTERNAL_ERROR
         ));
+    }
+
+    /// The `SetCustomMiningJob` that spends `job` as it was declared, on a channel whose full
+    /// extranonce is [`EXTRANONCE_LEN`] long.
+    fn custom_job_of(job: &DeclaredCustomJob) -> SetCustomMiningJobOwned {
+        let coinbase = declared_coinbase_tx(&job.declare_mining_job, None).unwrap();
+        let script_sig = coinbase.input[0].script_sig.as_bytes();
+        let merkle_path: Vec<_> = job
+            .merkle_path
+            .iter()
+            .map(|node| node.to_byte_array().into())
+            .collect();
+        SetCustomMiningJobOwned {
+            channel_id: 1,
+            request_id: 1,
+            token: Vec::new().try_into().unwrap(),
+            version: BLOCK_VERSION,
+            prev_hash: job.get_prev_hash().to_byte_array().into(),
+            ntime_start: 0,
+            nbits: NBITS,
+            coinbase_tx_version: coinbase.version.0 as u32,
+            coinbase_prefix: script_sig[..script_sig.len() - EXTRANONCE_LEN]
+                .to_vec()
+                .try_into()
+                .unwrap(),
+            coinbase_tx_input_n_sequence: coinbase.input[0].sequence.0,
+            coinbase_tx_outputs: bitcoin::consensus::serialize(&coinbase.output)
+                .try_into()
+                .unwrap(),
+            coinbase_tx_locktime: coinbase.lock_time.to_consensus_u32(),
+            merkle_path: merkle_path.try_into().unwrap(),
+        }
+    }
+
+    // A declared coinbase whose extranonce takes over the last bytes of the block height push
+    // passes validation while those bytes are zero. A custom job spending it is refused: its
+    // prefix does not begin with a whole push.
+    #[tokio::test]
+    async fn a_custom_job_is_refused_when_the_extranonce_reaches_into_the_height_push() {
+        let (request_sender, _request_receiver) = async_channel::unbounded();
+        let engine = BitcoinCoreIPCEngine {
+            request_sender,
+            downstream_states: SharedMap::new(),
+            latest_prev_hash: SharedLock::new(None),
+            cancellation_token: CancellationToken::new(),
+            jdp_thread_handle: SharedLock::new(None),
+        };
+        // The declared prefix stops two bytes short of the end of the height push, both zero.
+        let mut job = accepted_job(1).job;
+        let prefix = job.declare_mining_job.coinbase_tx_prefix.as_ref().to_vec();
+        assert_eq!(prefix[prefix.len() - 4..], [0x03, 1, 0, 0]);
+        job.declare_mining_job.coinbase_tx_prefix =
+            prefix[..prefix.len() - 2].to_vec().try_into().unwrap();
+        let mut custom_job = custom_job_of(&accepted_job(1).job);
+        custom_job.coinbase_prefix = vec![0x03, 1].try_into().unwrap();
+        engine.downstream_states.with_mut_or_default(7, |state| {
+            state.insert_declared_custom_job(1, 10, job);
+        });
+
+        let result = engine
+            .handle_set_custom_mining_job(7, custom_job, 10, EXTRANONCE_LEN + 2)
+            .await;
+
+        assert!(matches!(
+            result,
+            SetCustomMiningJobResult::Error(
+                ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_COINBASE_PREFIX
+            )
+        ));
+    }
+
+    // A channel puts `coinbase_prefix` and then its full extranonce in the scriptSig. A custom
+    // job is accepted only when that is the declared scriptSig whatever the extranonce, which
+    // takes the whole declared prefix and an extranonce of the declared size. A prefix the
+    // declared scriptSig merely begins with is refused.
+    #[tokio::test]
+    async fn a_custom_job_is_accepted_only_with_the_declared_script_sig() {
+        let (request_sender, _request_receiver) = async_channel::unbounded();
+        let engine = BitcoinCoreIPCEngine {
+            request_sender,
+            downstream_states: SharedMap::new(),
+            latest_prev_hash: SharedLock::new(None),
+            cancellation_token: CancellationToken::new(),
+            jdp_thread_handle: SharedLock::new(None),
+        };
+        let job = accepted_job(1).job;
+        let declared = custom_job_of(&job);
+        let prefix = declared.coinbase_prefix.as_bytes().to_vec();
+        // The declared coinbase is validated with a zeroed extranonce, so the declared scriptSig
+        // begins with this prefix too.
+        let prefix_into_the_extranonce = [prefix.as_slice(), &[0]].concat();
+
+        let mut prefix_with_another_byte = prefix.clone();
+        *prefix_with_another_byte.last_mut().unwrap() ^= 1;
+
+        let cases = [
+            ("as declared", prefix.clone(), EXTRANONCE_LEN, true),
+            ("no prefix", vec![], EXTRANONCE_LEN, false),
+            (
+                "prefix short of the declared one",
+                prefix[..prefix.len() - 1].to_vec(),
+                EXTRANONCE_LEN,
+                false,
+            ),
+            (
+                "prefix short of the declared one, extranonce making up for it",
+                prefix[..prefix.len() - 1].to_vec(),
+                EXTRANONCE_LEN + 1,
+                false,
+            ),
+            (
+                "prefix of the declared size, last byte differing",
+                prefix_with_another_byte,
+                EXTRANONCE_LEN,
+                false,
+            ),
+            (
+                "prefix reaching into the declared extranonce",
+                prefix_into_the_extranonce.clone(),
+                EXTRANONCE_LEN - 1,
+                false,
+            ),
+            (
+                "prefix reaching into the declared extranonce, channel extranonce as declared",
+                prefix_into_the_extranonce,
+                EXTRANONCE_LEN,
+                false,
+            ),
+            (
+                "extranonce shorter than declared",
+                prefix.clone(),
+                EXTRANONCE_LEN - 1,
+                false,
+            ),
+            (
+                "extranonce longer than declared",
+                prefix.clone(),
+                EXTRANONCE_LEN + 1,
+                false,
+            ),
+        ];
+        for (case, coinbase_prefix, full_extranonce_size, accepted) in cases {
+            engine.downstream_states.with_mut_or_default(7, |state| {
+                state.insert_declared_custom_job(1, 10, job.clone());
+            });
+            let mut custom_job = declared.clone();
+            custom_job.coinbase_prefix = coinbase_prefix.clone().try_into().unwrap();
+
+            let result = engine
+                .handle_set_custom_mining_job(7, custom_job, 10, full_extranonce_size)
+                .await;
+
+            match result {
+                SetCustomMiningJobResult::Success => assert!(accepted, "{case}"),
+                SetCustomMiningJobResult::Error(code) => {
+                    assert!(!accepted, "{case}");
+                    assert_eq!(
+                        code, ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_COINBASE_PREFIX,
+                        "{case}"
+                    );
+                }
+            }
+            if accepted {
+                // What the channel mines on is what a `PushSolution` is rebuilt from.
+                let extranonce = [7; EXTRANONCE_LEN];
+                let solved =
+                    declared_coinbase_tx(&job.declare_mining_job, Some(&extranonce)).unwrap();
+                assert_eq!(
+                    solved.input[0].script_sig.as_bytes(),
+                    [coinbase_prefix.as_slice(), &extranonce].concat()
+                );
+            }
+        }
     }
 }
