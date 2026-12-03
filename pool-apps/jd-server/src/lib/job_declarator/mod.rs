@@ -14,7 +14,7 @@ use crate::{
         token_management::TokenManager,
     },
 };
-use async_channel::{Receiver, Sender, unbounded};
+use async_channel::{Receiver, RecvError, Sender, unbounded};
 use std::{
     net::SocketAddr,
     sync::{
@@ -314,13 +314,15 @@ impl JobDeclarator {
     ) -> JDSResult<(), error::JobDeclarator> {
         task_manager.spawn(async move {
             loop {
+                // The message arm only receives. The handler runs in the arm's body, where shutdown
+                // cannot stop it, and shutdown is looked at again once it returns.
                 tokio::select! {
                     _ = cancellation_token.cancelled() => {
                         info!("Job Declarator: cancellation token triggered");
                         break;
                     }
-                    res = self.handle_jdp_message() => {
-                        if let Err(e) = res {
+                    received = self.job_declarator_io.job_declarator_receiver.recv() => {
+                        if let Err(e) = self.handle_jdp_message(received).await {
                             error!(?e, "Error handling Job Declaration message");
                             if let LoopControl::Break = self.handle_error_action(
                                 "JobDeclarator::handle_jdp_message",
@@ -383,10 +385,13 @@ impl JobDeclarator {
         );
     }
 
-    /// Receives and dispatches a single JDP message from the fan-in channel.
-    async fn handle_jdp_message(&mut self) -> JDSResult<(), error::JobDeclarator> {
-        let receiver = self.job_declarator_io.job_declarator_receiver.clone();
-        let (downstream_id, jd_message, tlv_fields, received_at) = match receiver.recv().await {
+    /// Dispatches what the fan-in channel delivered: a single JDP message, or a shutdown error
+    /// once the channel is closed.
+    async fn handle_jdp_message(
+        &mut self,
+        received: Result<DownstreamJobDeclarationMessage, RecvError>,
+    ) -> JDSResult<(), error::JobDeclarator> {
+        let (downstream_id, jd_message, tlv_fields, received_at) = match received {
             Ok(msg) => msg,
             Err(e) => {
                 error!("Error receiving message: {:?}", e);
@@ -523,7 +528,7 @@ impl JobDeclarator {
 mod tests {
     use super::*;
     use job_validation::DeclareMiningJobResult;
-    use std::sync::atomic::AtomicUsize;
+    use std::{sync::atomic::AtomicUsize, time::Duration};
     use stratum_apps::{
         stratum_core::job_declaration_sv2::{
             DeclareMiningJobOwned, ERROR_CODE_DECLARE_MINING_JOB_MISSING_TXS,
@@ -536,11 +541,13 @@ mod tests {
     /// by the identity check" apart from "coincidentally failed for an unrelated reason" —
     /// e.g. a token that's never found returns the same error code via a different, earlier
     /// branch, without the identity comparison ever running. Counts `cleanup_declaration` calls
-    /// too, so a test can tell a refusal reached the validator.
+    /// too, so a test can tell a refusal reached the validator. With a `declaration_gate`, a
+    /// declaration waits in the validator for a permit, as it waits for a node.
     #[derive(Default)]
     struct CountingEngine {
         handle_set_custom_mining_job_calls: AtomicUsize,
         cleanup_declaration_calls: AtomicUsize,
+        declaration_gate: Option<tokio::sync::Semaphore>,
     }
 
     #[async_trait::async_trait]
@@ -551,6 +558,9 @@ mod tests {
             _declare_mining_job: DeclareMiningJobOwned,
             _provide_missing_transactions_success: Option<ProvideMissingTransactionsSuccessOwned>,
         ) -> DeclareMiningJobResult {
+            if let Some(gate) = &self.declaration_gate {
+                gate.acquire().await.expect("gate stays open").forget();
+            }
             DeclareMiningJobResult::Success
         }
 
@@ -713,5 +723,73 @@ mod tests {
             }
             other => panic!("expected DeclareMiningJobError, got {other:?}"),
         }
+    }
+
+    // Shutdown lets a declaration that is waiting for the validator finish: its answer is handed
+    // to the client's downstream, and the loop exits right after.
+    #[tokio::test]
+    async fn shutdown_lets_a_waiting_declaration_finish() {
+        let engine = Arc::new(CountingEngine {
+            declaration_gate: Some(tokio::sync::Semaphore::new(0)),
+            ..Default::default()
+        });
+        let jd = new_test_job_declarator(engine.clone()).await;
+        let token = jd.token_manager.allocate(0, "farm_01".to_string());
+        let (client_sender, client_inbox) = unbounded();
+        jd.job_declarator_io
+            .downstream_client_senders
+            .insert(0, client_sender);
+
+        let cancellation_token = CancellationToken::new();
+        let task_manager = Arc::new(TaskManager::new());
+        jd.clone()
+            .start(cancellation_token.clone(), task_manager.clone())
+            .await
+            .unwrap();
+
+        let declaration = DeclareMiningJobOwned {
+            request_id: 7,
+            mining_job_token: token.to_le_bytes().to_vec().try_into().unwrap(),
+            version: 0,
+            coinbase_tx_prefix: Vec::<u8>::new().try_into().unwrap(),
+            coinbase_tx_suffix: Vec::<u8>::new().try_into().unwrap(),
+            wtxid_list: Vec::new().try_into().unwrap(),
+            excess_data: Vec::<u8>::new().try_into().unwrap(),
+        };
+        let to_job_declarator = &jd.job_declarator_io.job_declarator_sender;
+        to_job_declarator
+            .send((
+                0,
+                JobDeclarationOwned::DeclareMiningJob(declaration),
+                None,
+                Instant::now(),
+            ))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !to_job_declarator.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the loop never took the message off its queue");
+        cancellation_token.cancel();
+        jd.shutdown();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        engine.declaration_gate.as_ref().unwrap().add_permits(1);
+        let wait = Duration::from_secs(5);
+        let (answer, _) = tokio::time::timeout(wait, client_inbox.recv())
+            .await
+            .expect("the declaration taken off the queue was never answered")
+            .unwrap();
+        assert!(matches!(
+            answer,
+            JobDeclarationOwned::DeclareMiningJobSuccess(m) if m.request_id == 7
+        ));
+        tokio::time::timeout(wait, task_manager.join_all())
+            .await
+            .expect("the loop did not exit after shutdown");
+        assert!(client_inbox.is_empty());
     }
 }
