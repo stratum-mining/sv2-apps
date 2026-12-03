@@ -502,7 +502,7 @@ impl Upstream {
 
     /// Handles what the `upstream_receiver` channel delivered: one SV2 frame from upstream, or a
     /// fallback error once the channel is closed.
-    async fn handle_upstream_message(
+    async fn handle_message_from_upstream(
         mut self,
         received: Result<InboundFrame, RecvError>,
     ) -> TproxyResult<(), error::Upstream> {
@@ -550,7 +550,7 @@ impl Upstream {
     /// Handles what the `channel_manager_receiver` channel delivered: one SV2 frame from the
     /// channel manager, which is forwarded upstream, or a shutdown error once the channel is
     /// closed.
-    async fn handle_channel_manager_message(
+    async fn handle_message_from_channel_manager(
         &self,
         received: Result<OutboundFrame, RecvError>,
     ) -> TproxyResult<(), error::Upstream> {
@@ -604,9 +604,9 @@ impl Upstream {
                     }
 
                     received = self.upstream_io.upstream_receiver.recv() => {
-                        if let Err(e) = self.clone().handle_upstream_message(received).await {
+                        if let Err(e) = self.clone().handle_message_from_upstream(received).await {
                             if let LoopControl::Break = self.handle_error_action(
-                                "Upstream::handle_upstream_message",
+                                "Upstream::handle_message_from_upstream",
                                 &e,
                                 &cancellation_token,
                                 &fallback_token,
@@ -616,9 +616,9 @@ impl Upstream {
                         }
                     }
                     received = self.upstream_io.channel_manager_receiver.recv() => {
-                        if let Err(e) = self.handle_channel_manager_message(received).await {
+                        if let Err(e) = self.handle_message_from_channel_manager(received).await {
                             if let LoopControl::Break = self.handle_error_action(
-                                "Upstream::handle_channel_manager_message",
+                                "Upstream::handle_message_from_channel_manager",
                                 &e,
                                 &cancellation_token,
                                 &fallback_token,

@@ -498,10 +498,10 @@ impl Downstream {
                     }
                     // Handle downstream -> server message
                     received = self.downstream_io.downstream_sv1_receiver.recv() => {
-                        if let Err(e) = self.handle_downstream_message(received).await {
+                        if let Err(e) = self.handle_message_from_downstream(received).await {
                             error!("Downstream {downstream_id}: error in downstream message handler: {e:?}");
                             if let LoopControl::Break = self.handle_error_action(
-                                "Downstream::handle_downstream_message",
+                                "Downstream::handle_message_from_downstream",
                                 &e,
                                 &cancellation_token,
                                 &fallback_token,
@@ -513,10 +513,10 @@ impl Downstream {
 
                     // Handle server -> downstream message
                     received = self.downstream_io.sv1_server_receiver.recv() => {
-                        if let Err(e) = self.handle_sv1_server_message(received).await {
+                        if let Err(e) = self.handle_message_from_sv1_server(received).await {
                             error!("Downstream {downstream_id}: error in server message handler: {e:?}");
                             if let LoopControl::Break = self.handle_error_action(
-                                "Downstream::handle_sv1_server_message",
+                                "Downstream::handle_message_from_sv1_server",
                                 &e,
                                 &cancellation_token,
                                 &fallback_token,
@@ -543,11 +543,11 @@ impl Downstream {
     /// Receives from the `sv1_server_receiver` channel and processes what it delivered, as one
     /// turn of the task loop does.
     #[cfg(test)]
-    pub(super) async fn handle_next_sv1_server_message(
+    pub(super) async fn handle_next_message_from_sv1_server(
         &self,
     ) -> TproxyResult<(), error::Downstream> {
         let received = self.downstream_io.sv1_server_receiver.recv().await;
-        self.handle_sv1_server_message(received).await
+        self.handle_message_from_sv1_server(received).await
     }
 
     /// Processes what the `sv1_server_receiver` channel delivered: typed notifications in
@@ -555,7 +555,7 @@ impl Downstream {
     ///
     /// Jobs wait for subscribe and authorize responses. Difficulty and extranonce changes are
     /// sent with the next deliverable job; prefix support is required only at that boundary.
-    pub(super) async fn handle_sv1_server_message(
+    pub(super) async fn handle_message_from_sv1_server(
         &self,
         received: Result<Sv1ServerEvent, RecvError>,
     ) -> TproxyResult<(), error::Downstream> {
@@ -620,7 +620,7 @@ impl Downstream {
     /// which implements the SV1 protocol logic and generates appropriate responses.
     /// Responses are sent back to the miner, while share submissions are forwarded
     /// to the SV1 server for upstream processing.
-    async fn handle_downstream_message(
+    async fn handle_message_from_downstream(
         &self,
         received: Result<json_rpc::Message, RecvError>,
     ) -> TproxyResult<(), error::Downstream> {
@@ -900,9 +900,15 @@ mod tests {
             .await
             .unwrap();
 
-        downstream.handle_next_sv1_server_message().await.unwrap();
+        downstream
+            .handle_next_message_from_sv1_server()
+            .await
+            .unwrap();
         assert!(downstream_sv1_receiver.try_recv().is_err());
-        downstream.handle_next_sv1_server_message().await.unwrap();
+        downstream
+            .handle_next_message_from_sv1_server()
+            .await
+            .unwrap();
 
         assert_message_eq(
             &downstream_sv1_receiver.recv().await.unwrap(),
@@ -956,8 +962,14 @@ mod tests {
             .await
             .unwrap();
 
-        downstream.handle_next_sv1_server_message().await.unwrap();
-        downstream.handle_next_sv1_server_message().await.unwrap();
+        downstream
+            .handle_next_message_from_sv1_server()
+            .await
+            .unwrap();
+        downstream
+            .handle_next_message_from_sv1_server()
+            .await
+            .unwrap();
         assert!(downstream_sv1_receiver.try_recv().is_err());
         downstream
             .downstream_data
@@ -975,7 +987,10 @@ mod tests {
             .send(Sv1ServerEvent::from(next_notify.clone()))
             .await
             .unwrap();
-        downstream.handle_next_sv1_server_message().await.unwrap();
+        downstream
+            .handle_next_message_from_sv1_server()
+            .await
+            .unwrap();
         assert_message_eq(
             &downstream_sv1_receiver.recv().await.unwrap(),
             &queued_difficulty.message,
@@ -1019,7 +1034,10 @@ mod tests {
             .send(Sv1ServerEvent::from(notify("old")))
             .await
             .unwrap();
-        downstream.handle_next_sv1_server_message().await.unwrap();
+        downstream
+            .handle_next_message_from_sv1_server()
+            .await
+            .unwrap();
         downstream_sv1_receiver.recv().await.unwrap();
 
         for event in [
@@ -1027,7 +1045,10 @@ mod tests {
             Sv1ServerEvent::from(notify_with_clean_jobs("new", false)),
         ] {
             sv1_server_message_sender.send(event).await.unwrap();
-            downstream.handle_next_sv1_server_message().await.unwrap();
+            downstream
+                .handle_next_message_from_sv1_server()
+                .await
+                .unwrap();
         }
         downstream_sv1_receiver.recv().await.unwrap();
         let forwarded_notify = downstream_sv1_receiver.recv().await.unwrap();
@@ -1063,7 +1084,10 @@ mod tests {
             .send(Sv1ServerEvent::from(notify("new-tip")))
             .await
             .unwrap();
-        downstream.handle_next_sv1_server_message().await.unwrap();
+        downstream
+            .handle_next_message_from_sv1_server()
+            .await
+            .unwrap();
         downstream_sv1_receiver.recv().await.unwrap();
 
         downstream
@@ -1133,9 +1157,18 @@ mod tests {
             .await
             .unwrap();
 
-        downstream.handle_next_sv1_server_message().await.unwrap();
-        downstream.handle_next_sv1_server_message().await.unwrap();
-        downstream.handle_next_sv1_server_message().await.unwrap();
+        downstream
+            .handle_next_message_from_sv1_server()
+            .await
+            .unwrap();
+        downstream
+            .handle_next_message_from_sv1_server()
+            .await
+            .unwrap();
+        downstream
+            .handle_next_message_from_sv1_server()
+            .await
+            .unwrap();
 
         assert_message_eq(&downstream_sv1_receiver.recv().await.unwrap(), &old_notify);
         assert!(downstream_sv1_receiver.try_recv().is_err());
@@ -1212,13 +1245,22 @@ mod tests {
             .await
             .unwrap();
 
-        downstream.handle_next_sv1_server_message().await.unwrap();
-        downstream.handle_next_sv1_server_message().await.unwrap();
+        downstream
+            .handle_next_message_from_sv1_server()
+            .await
+            .unwrap();
+        downstream
+            .handle_next_message_from_sv1_server()
+            .await
+            .unwrap();
         sv1_server_message_sender
             .send(Sv1ServerEvent::from(new_notify.clone()))
             .await
             .unwrap();
-        downstream.handle_next_sv1_server_message().await.unwrap();
+        downstream
+            .handle_next_message_from_sv1_server()
+            .await
+            .unwrap();
 
         assert_message_eq(&downstream_sv1_receiver.recv().await.unwrap(), &old_notify);
         assert!(matches!(
@@ -1302,8 +1344,14 @@ mod tests {
                 .unwrap();
         }
 
-        downstream.handle_next_sv1_server_message().await.unwrap();
-        downstream.handle_next_sv1_server_message().await.unwrap();
+        downstream
+            .handle_next_message_from_sv1_server()
+            .await
+            .unwrap();
+        downstream
+            .handle_next_message_from_sv1_server()
+            .await
+            .unwrap();
         downstream
             .downstream_data
             .with(|data| {
@@ -1317,8 +1365,14 @@ mod tests {
             })
             .unwrap();
 
-        downstream.handle_next_sv1_server_message().await.unwrap();
-        downstream.handle_next_sv1_server_message().await.unwrap();
+        downstream
+            .handle_next_message_from_sv1_server()
+            .await
+            .unwrap();
+        downstream
+            .handle_next_message_from_sv1_server()
+            .await
+            .unwrap();
         downstream
             .downstream_data
             .with(|data| {
@@ -1376,7 +1430,10 @@ mod tests {
             .await
             .unwrap();
 
-        downstream.handle_next_sv1_server_message().await.unwrap();
+        downstream
+            .handle_next_message_from_sv1_server()
+            .await
+            .unwrap();
 
         assert!(downstream_sv1_receiver.try_recv().is_err());
         assert!(!downstream.is_disconnected());

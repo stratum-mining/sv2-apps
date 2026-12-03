@@ -536,9 +536,9 @@ impl ChannelManager {
                         break;
                     }
                     received = self.channel_manager_io.upstream_receiver.recv() => {
-                        if let Err(e) = self.clone().handle_upstream_frame(received).await {
+                        if let Err(e) = self.clone().handle_message_from_upstream(received).await {
                             if let LoopControl::Break = self.handle_error_action(
-                                "ChannelManager::handle_upstream_frame",
+                                "ChannelManager::handle_message_from_upstream",
                                 &e,
                                 &cancellation_token,
                                 &fallback_token,
@@ -548,9 +548,9 @@ impl ChannelManager {
                         }
                     },
                     received = self.channel_manager_io.sv1_server_receiver.recv() => {
-                        if let Err(e) = self.clone().handle_downstream_message(received).await {
+                        if let Err(e) = self.clone().handle_message_from_sv1_server(received).await {
                             if let LoopControl::Break = self.handle_error_action(
-                                "ChannelManager::handle_downstream_message",
+                                "ChannelManager::handle_message_from_sv1_server",
                                 &e,
                                 &cancellation_token,
                                 &fallback_token,
@@ -585,7 +585,7 @@ impl ChannelManager {
     /// # Returns
     /// * `Ok(())` - Message processed successfully
     /// * `Err(TproxyError)` - Error processing the message
-    async fn handle_upstream_frame(
+    async fn handle_message_from_upstream(
         self: Arc<Self>,
         received: Result<InboundFrame, RecvError>,
     ) -> TproxyResult<(), error::ChannelManager> {
@@ -623,11 +623,11 @@ impl ChannelManager {
     /// Receives from the `sv1_server_receiver` channel and handles what it delivered, as one
     /// turn of the channel manager loop does.
     #[cfg(test)]
-    async fn handle_next_downstream_message(
+    async fn handle_next_message_from_sv1_server(
         self: Arc<Self>,
     ) -> TproxyResult<(), error::ChannelManager> {
         let received = self.channel_manager_io.sv1_server_receiver.recv().await;
-        self.handle_downstream_message(received).await
+        self.handle_message_from_sv1_server(received).await
     }
 
     /// Handles what the `sv1_server_receiver` channel delivered from the downstream SV1 server.
@@ -646,7 +646,7 @@ impl ChannelManager {
     /// # Returns
     /// * `Ok(())` - Message processed successfully
     /// * `Err(TproxyError)` - Error processing the message
-    async fn handle_downstream_message(
+    async fn handle_message_from_sv1_server(
         self: Arc<Self>,
         received: Result<(MiningOwned, Option<String>), RecvError>,
     ) -> TproxyResult<(), error::ChannelManager> {
@@ -1661,7 +1661,7 @@ mod tests {
 
         manager
             .clone()
-            .handle_next_downstream_message()
+            .handle_next_message_from_sv1_server()
             .await
             .unwrap();
 
@@ -1880,7 +1880,7 @@ mod tests {
             .unwrap();
         manager
             .clone()
-            .handle_next_downstream_message()
+            .handle_next_message_from_sv1_server()
             .await
             .unwrap();
 
@@ -1908,7 +1908,7 @@ mod tests {
             .unwrap();
         manager
             .clone()
-            .handle_next_downstream_message()
+            .handle_next_message_from_sv1_server()
             .await
             .unwrap();
 
@@ -1966,7 +1966,7 @@ mod tests {
             .unwrap();
         manager
             .clone()
-            .handle_next_downstream_message()
+            .handle_next_message_from_sv1_server()
             .await
             .unwrap();
         // The group still has a live member.
@@ -1983,7 +1983,7 @@ mod tests {
             .unwrap();
         manager
             .clone()
-            .handle_next_downstream_message()
+            .handle_next_message_from_sv1_server()
             .await
             .unwrap();
         assert!(!manager.group_channels.contains_key(&100));
@@ -2010,7 +2010,7 @@ mod tests {
             .unwrap();
         manager
             .clone()
-            .handle_next_downstream_message()
+            .handle_next_message_from_sv1_server()
             .await
             .unwrap();
 
@@ -2055,7 +2055,7 @@ mod tests {
                 .unwrap();
             downstream_handler
                 .clone()
-                .handle_next_downstream_message()
+                .handle_next_message_from_sv1_server()
                 .await
                 .unwrap();
             manager
@@ -2083,7 +2083,7 @@ mod tests {
                     .unwrap();
                 downstream_handler
                     .clone()
-                    .handle_next_downstream_message()
+                    .handle_next_message_from_sv1_server()
                     .await
                     .unwrap();
             } else {
@@ -2124,7 +2124,7 @@ mod tests {
                 .unwrap();
             manager
                 .clone()
-                .handle_next_downstream_message()
+                .handle_next_message_from_sv1_server()
                 .await
                 .unwrap();
             let Ok(MiningOwned::OpenExtendedMiningChannelSuccess(success)) =
@@ -2143,7 +2143,7 @@ mod tests {
                 .unwrap();
             manager
                 .clone()
-                .handle_next_downstream_message()
+                .handle_next_message_from_sv1_server()
                 .await
                 .unwrap();
             drain(&io.upstream_receiver);
@@ -2349,7 +2349,7 @@ mod tests {
                 .unwrap();
             downstream_handler
                 .clone()
-                .handle_next_downstream_message()
+                .handle_next_message_from_sv1_server()
                 .await
                 .unwrap();
         }
@@ -3128,7 +3128,7 @@ mod tests {
             .await
             .unwrap();
         Arc::new(submission_manager)
-            .handle_next_downstream_message()
+            .handle_next_message_from_sv1_server()
             .await
             .unwrap();
         let frame = from_manager

@@ -626,9 +626,9 @@ impl Sv1Server {
                         }
                     }
                     received = self.sv1_server_io.downstream_to_sv1_server_receiver.recv() => {
-                        if let Err(e) = self.handle_downstream_message(received).await {
+                        if let Err(e) = self.handle_message_from_downstream(received).await {
                             if let LoopControl::Break = self.handle_error_action(
-                                "Sv1Server::handle_downstream_message",
+                                "Sv1Server::handle_message_from_downstream",
                                 &e,
                                 &cancellation_token,
                                 &fallback_token,
@@ -639,9 +639,9 @@ impl Sv1Server {
                         }
                     }
                     received = self.sv1_server_io.channel_manager_receiver.recv() => {
-                        if let Err(e) = self.handle_upstream_message(received, first_target).await {
+                        if let Err(e) = self.handle_message_from_channel_manager(received, first_target).await {
                             if let LoopControl::Break = self.handle_error_action(
-                                "Sv1Server::handle_upstream_message",
+                                "Sv1Server::handle_message_from_channel_manager",
                                 &e,
                                 &cancellation_token,
                                 &fallback_token,
@@ -694,24 +694,25 @@ impl Sv1Server {
     /// Receives from the `downstream_to_sv1_server_receiver` channel and handles what it
     /// delivered, as one turn of the server loop does.
     #[cfg(test)]
-    async fn handle_next_downstream_message(&self) -> TproxyResult<(), error::Sv1Server> {
+    async fn handle_next_message_from_downstream(&self) -> TproxyResult<(), error::Sv1Server> {
         let received = self
             .sv1_server_io
             .downstream_to_sv1_server_receiver
             .recv()
             .await;
-        self.handle_downstream_message(received).await
+        self.handle_message_from_downstream(received).await
     }
 
     /// Receives from the `channel_manager_receiver` channel and handles what it delivered, as
     /// one turn of the server loop does.
     #[cfg(test)]
-    async fn handle_next_upstream_message(
+    async fn handle_next_message_from_channel_manager(
         &self,
         first_target: Target,
     ) -> TproxyResult<(), error::Sv1Server> {
         let received = self.sv1_server_io.channel_manager_receiver.recv().await;
-        self.handle_upstream_message(received, first_target).await
+        self.handle_message_from_channel_manager(received, first_target)
+            .await
     }
 
     /// Handles what the `downstream_to_sv1_server_receiver` channel delivered from downstream SV1
@@ -726,7 +727,7 @@ impl Sv1Server {
     /// # Returns
     /// * `Ok(())` - Message processed successfully
     /// * `Err(TproxyError)` - Error processing the message
-    async fn handle_downstream_message(
+    async fn handle_message_from_downstream(
         &self,
         received: Result<(DownstreamId, json_rpc::Message), RecvError>,
     ) -> TproxyResult<(), error::Sv1Server> {
@@ -1068,7 +1069,7 @@ impl Sv1Server {
     /// # Returns
     /// * `Ok(())` - Message processed successfully
     /// * `Err(TproxyError)` - Error processing the message
-    async fn handle_upstream_message(
+    async fn handle_message_from_channel_manager(
         &self,
         received: Result<MiningOwned, RecvError>,
         first_target: Target,
@@ -2410,7 +2411,7 @@ mod tests {
             .downstreams
             .get_cloned(&7)
             .unwrap()
-            .handle_next_sv1_server_message()
+            .handle_next_message_from_sv1_server()
             .await
             .unwrap();
 
@@ -2510,10 +2511,16 @@ mod tests {
         let subscribe_response = server_to_client::Subscribe::try_from(&response).unwrap();
         assert_eq!(subscribe_response.extra_nonce1, new_extranonce);
 
-        downstream.handle_next_sv1_server_message().await.unwrap();
+        downstream
+            .handle_next_message_from_sv1_server()
+            .await
+            .unwrap();
         assert!(downstream_sv1_receiver.try_recv().is_err());
 
-        downstream.handle_next_sv1_server_message().await.unwrap();
+        downstream
+            .handle_next_message_from_sv1_server()
+            .await
+            .unwrap();
         assert_eq!(
             downstream
                 .downstream_data
@@ -2587,7 +2594,10 @@ mod tests {
         .await;
         assert!(pending);
 
-        downstream.handle_next_sv1_server_message().await.unwrap();
+        downstream
+            .handle_next_message_from_sv1_server()
+            .await
+            .unwrap();
         assert_eq!(
             downstream
                 .downstream_data
@@ -2612,7 +2622,10 @@ mod tests {
             new_extranonce
         );
         let subscribe_response = server_to_client::Subscribe::try_from(&response).unwrap();
-        downstream.handle_next_sv1_server_message().await.unwrap();
+        downstream
+            .handle_next_message_from_sv1_server()
+            .await
+            .unwrap();
         assert!(wire_receiver.try_recv().is_err());
         assert_eq!(
             subscribe_response.extra_nonce1, new_extranonce,
@@ -2667,7 +2680,10 @@ mod tests {
                             .await
                             .unwrap();
                         wire.try_recv().unwrap();
-                        downstream.handle_next_sv1_server_message().await.unwrap();
+                        downstream
+                            .handle_next_message_from_sv1_server()
+                            .await
+                            .unwrap();
                     }
                     server
                         .handle_upstream_extranonce_change(SetExtranoncePrefixOwned {
@@ -2676,7 +2692,10 @@ mod tests {
                         })
                         .await
                         .unwrap();
-                    downstream.handle_next_sv1_server_message().await.unwrap();
+                    downstream
+                        .handle_next_message_from_sv1_server()
+                        .await
+                        .unwrap();
                     assert!(!downstream.is_disconnected());
                     assert!(wire.try_recv().is_err());
                     let notify: json_rpc::Message = serde_json::from_value(serde_json::json!({
@@ -2695,7 +2714,10 @@ mod tests {
                             .send(Sv1ServerEvent::from(notify.clone()))
                             .await
                             .unwrap();
-                        downstream.handle_next_sv1_server_message().await.unwrap();
+                        downstream
+                            .handle_next_message_from_sv1_server()
+                            .await
+                            .unwrap();
                         assert!(!downstream.is_disconnected());
                     }
                     // This announcement is deliberately after the prefix event, and in the
@@ -2733,7 +2755,10 @@ mod tests {
                             .unwrap();
                         wire.try_recv().unwrap();
                     }
-                    downstream.handle_next_sv1_server_message().await.unwrap();
+                    downstream
+                        .handle_next_message_from_sv1_server()
+                        .await
+                        .unwrap();
                     assert_eq!(downstream.is_disconnected(), !announce_support);
                     if announce_support {
                         let json_rpc::Message::Notification(update) = wire.try_recv().unwrap()
@@ -2851,7 +2876,7 @@ mod tests {
                 .send((downstream_id, message.clone()))
                 .await
                 .unwrap();
-            server.handle_next_downstream_message().await.unwrap();
+            server.handle_next_message_from_downstream().await.unwrap();
         }
 
         server
@@ -2860,7 +2885,10 @@ mod tests {
             .send((downstream_id, message))
             .await
             .unwrap();
-        let error = server.handle_next_downstream_message().await.unwrap_err();
+        let error = server
+            .handle_next_message_from_downstream()
+            .await
+            .unwrap_err();
 
         assert!(matches!(error.action, Action::Disconnect(7)));
         assert!(matches!(
@@ -2942,7 +2970,7 @@ mod tests {
             .unwrap();
 
         let error = server
-            .handle_next_upstream_message(Target::from_le_bytes([0xff; 32]))
+            .handle_next_message_from_channel_manager(Target::from_le_bytes([0xff; 32]))
             .await
             .unwrap_err();
         assert!(matches!(error.action, Action::Disconnect(7)));
@@ -2993,7 +3021,7 @@ mod tests {
             .unwrap();
 
         server
-            .handle_next_upstream_message(Target::from_le_bytes([0xff; 32]))
+            .handle_next_message_from_channel_manager(Target::from_le_bytes([0xff; 32]))
             .await
             .unwrap();
 
@@ -3043,12 +3071,15 @@ mod tests {
             .unwrap();
 
         server
-            .handle_next_upstream_message(Target::from_le_bytes([0xff; 32]))
+            .handle_next_message_from_channel_manager(Target::from_le_bytes([0xff; 32]))
             .await
             .unwrap();
 
         assert!(!downstream.is_disconnected());
-        downstream.handle_next_sv1_server_message().await.unwrap();
+        downstream
+            .handle_next_message_from_sv1_server()
+            .await
+            .unwrap();
         assert!(!downstream.is_disconnected());
         let notify = serde_json::from_str::<json_rpc::Message>(
             r#"{"id":null,"method":"mining.notify","params":["new","0000000000000000000000000000000000000000000000000000000000000000","","",[],"20000000","1d00ffff","5f5e1000",true]}"#,
@@ -3059,7 +3090,10 @@ mod tests {
             .get_cloned(&7)
             .unwrap();
         sender.send(Sv1ServerEvent::from(notify)).await.unwrap();
-        downstream.handle_next_sv1_server_message().await.unwrap();
+        downstream
+            .handle_next_message_from_sv1_server()
+            .await
+            .unwrap();
         assert!(!downstream.is_disconnected());
         downstream
             .downstream_data
@@ -3069,7 +3103,10 @@ mod tests {
             })
             .unwrap();
         sender.send(Sv1ServerEvent::SetupComplete).await.unwrap();
-        downstream.handle_next_sv1_server_message().await.unwrap();
+        downstream
+            .handle_next_message_from_sv1_server()
+            .await
+            .unwrap();
         assert!(downstream.is_disconnected());
         assert_eq!(server.channel_owner(42), Some(7));
         assert_eq!(
@@ -3114,7 +3151,7 @@ mod tests {
             .unwrap();
 
         server
-            .handle_next_upstream_message(Target::from_le_bytes([0xff; 32]))
+            .handle_next_message_from_channel_manager(Target::from_le_bytes([0xff; 32]))
             .await
             .unwrap();
 
@@ -3165,7 +3202,10 @@ mod tests {
             .await
             .unwrap();
 
-        server.handle_next_upstream_message(target).await.unwrap();
+        server
+            .handle_next_message_from_channel_manager(target)
+            .await
+            .unwrap();
 
         let (message, _) = server_to_channel_manager_receiver
             .try_recv()
@@ -3306,7 +3346,10 @@ mod tests {
             .await
             .unwrap();
 
-        server.handle_next_upstream_message(target).await.unwrap();
+        server
+            .handle_next_message_from_channel_manager(target)
+            .await
+            .unwrap();
 
         assert!(server.vardiff.contains_key(&2));
 
@@ -3355,7 +3398,7 @@ mod tests {
             .await
             .unwrap();
         server
-            .handle_next_upstream_message(Target::from_le_bytes([0xff; 32]))
+            .handle_next_message_from_channel_manager(Target::from_le_bytes([0xff; 32]))
             .await
             .unwrap();
 
@@ -3380,7 +3423,10 @@ mod tests {
             .send(MiningOwned::NewExtendedMiningJob(upstream_job.clone()))
             .await
             .unwrap();
-        server.handle_next_upstream_message(target).await.unwrap();
+        server
+            .handle_next_message_from_channel_manager(target)
+            .await
+            .unwrap();
         first_downstream_receiver.try_recv().unwrap();
         second_downstream_receiver.try_recv().unwrap();
         for _ in 0..3 {
@@ -3397,7 +3443,10 @@ mod tests {
             .send(MiningOwned::NewExtendedMiningJob(bootstrap.clone()))
             .await
             .unwrap();
-        server.handle_next_upstream_message(target).await.unwrap();
+        server
+            .handle_next_message_from_channel_manager(target)
+            .await
+            .unwrap();
 
         let sent = message_from_server_event(first_downstream_receiver.try_recv().unwrap());
         let json_rpc::Message::Notification(sent) = sent else {
@@ -3445,7 +3494,10 @@ mod tests {
             .send(MiningOwned::NewExtendedMiningJob(bootstrap))
             .await
             .unwrap();
-        server.handle_next_upstream_message(target).await.unwrap();
+        server
+            .handle_next_message_from_channel_manager(target)
+            .await
+            .unwrap();
         assert!(first_downstream_receiver.try_recv().is_err());
         assert!(second_downstream_receiver.try_recv().is_err());
         assert_eq!(
@@ -3626,7 +3678,7 @@ mod tests {
             .await
             .unwrap();
         server
-            .handle_next_upstream_message(first_target)
+            .handle_next_message_from_channel_manager(first_target)
             .await
             .unwrap();
     }
@@ -3855,13 +3907,19 @@ mod tests {
             .handle_set_target_message(test_set_target(9, target(100.0)))
             .await
             .unwrap();
-        downstream.handle_next_sv1_server_message().await.unwrap();
+        downstream
+            .handle_next_message_from_sv1_server()
+            .await
+            .unwrap();
 
         // Before that job, vardiff wants a difficulty harder than the upstream one, which
         // replaces the queued difficulty.
         set_test_desired_target(&server, 7, target(400.0));
         server.update_difficulty(7).unwrap();
-        downstream.handle_next_sv1_server_message().await.unwrap();
+        downstream
+            .handle_next_message_from_sv1_server()
+            .await
+            .unwrap();
         let queued = downstream
             .downstream_data
             .with(|data| data.cached_set_difficulty.clone().unwrap())
@@ -3881,7 +3939,10 @@ mod tests {
             .send(Sv1ServerEvent::from(notify))
             .await
             .unwrap();
-        downstream.handle_next_sv1_server_message().await.unwrap();
+        downstream
+            .handle_next_message_from_sv1_server()
+            .await
+            .unwrap();
 
         let sent_difficulty = responses.try_recv().unwrap();
         assert_eq!(
@@ -3949,7 +4010,7 @@ mod tests {
             .await
             .unwrap();
         server
-            .handle_next_upstream_message(Target::from_le_bytes([0xff; 32]))
+            .handle_next_message_from_channel_manager(Target::from_le_bytes([0xff; 32]))
             .await
             .unwrap();
         channel_manager_to_server_sender
@@ -3974,7 +4035,7 @@ mod tests {
             .await
             .unwrap();
         server
-            .handle_next_upstream_message(Target::from_le_bytes([0xff; 32]))
+            .handle_next_message_from_channel_manager(Target::from_le_bytes([0xff; 32]))
             .await
             .unwrap();
 
@@ -4251,7 +4312,10 @@ mod tests {
                 })
                 .unwrap();
             server.send_keepalive_jobs(60).await.unwrap();
-            downstream.handle_next_sv1_server_message().await.unwrap();
+            downstream
+                .handle_next_message_from_sv1_server()
+                .await
+                .unwrap();
             let json_rpc::Message::Notification(message) = wire.try_recv().unwrap() else {
                 panic!("expected mining.notify");
             };
@@ -4288,7 +4352,11 @@ mod tests {
             .await
             .unwrap();
         server.send_keepalive_jobs(60).await.unwrap();
-        miners[0].0.handle_next_sv1_server_message().await.unwrap();
+        miners[0]
+            .0
+            .handle_next_message_from_sv1_server()
+            .await
+            .unwrap();
         assert!(miners[0].1.try_recv().is_err());
         server.send_keepalive_jobs(60).await.unwrap();
         for (downstream, wire) in &miners {
@@ -4363,7 +4431,10 @@ mod tests {
             .send(MiningOwned::SetNewPrevHash(test_prevhash(channel_id)))
             .await
             .unwrap();
-        server.handle_next_upstream_message(target).await.unwrap();
+        server
+            .handle_next_message_from_channel_manager(target)
+            .await
+            .unwrap();
         to_server
             .send(MiningOwned::NewExtendedMiningJob(NewExtendedMiningJobOwned {
                 channel_id,
@@ -4377,7 +4448,10 @@ mod tests {
             }))
             .await
             .unwrap();
-        server.handle_next_upstream_message(target).await.unwrap();
+        server
+            .handle_next_message_from_channel_manager(target)
+            .await
+            .unwrap();
     }
 
     fn test_prevhash(channel_id: ChannelId) -> SetNewPrevHashOwned {
@@ -4428,7 +4502,7 @@ mod tests {
             .await
             .unwrap();
         server
-            .handle_next_upstream_message(Target::from_le_bytes([0xff; 32]))
+            .handle_next_message_from_channel_manager(Target::from_le_bytes([0xff; 32]))
             .await
             .unwrap();
 
@@ -4537,7 +4611,10 @@ mod tests {
                     }))
                     .await
                     .unwrap();
-                server.handle_next_upstream_message(target).await.unwrap();
+                server
+                    .handle_next_message_from_channel_manager(target)
+                    .await
+                    .unwrap();
 
                 for job_id in 0..cap as u32 + 2 {
                     to_server.send(MiningOwned::NewExtendedMiningJob(NewExtendedMiningJobOwned {
@@ -4550,8 +4627,14 @@ mod tests {
                         coinbase_tx_prefix: hex::decode("02000000010000000000000000000000000000000000000000000000000000000000000000ffffffff265200162f5374726174756d2056322053524920506f6f6c2f2f08").unwrap().try_into().unwrap(),
                         coinbase_tx_suffix: hex::decode("feffffff0200f2052a01000000160014ebe1b7dcc293ccaa0ee743a86f89df8258c208fc0000000000000000266a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf901000000").unwrap().try_into().unwrap(),
                     })).await.unwrap();
-                    server.handle_next_upstream_message(target).await.unwrap();
-                    downstream.handle_next_sv1_server_message().await.unwrap();
+                    server
+                        .handle_next_message_from_channel_manager(target)
+                        .await
+                        .unwrap();
+                    downstream
+                        .handle_next_message_from_sv1_server()
+                        .await
+                        .unwrap();
                     let json_rpc::Message::Notification(sent) = responses.try_recv().unwrap()
                     else {
                         panic!("expected mining.notify");
@@ -4588,7 +4671,7 @@ mod tests {
             .send((7, message))
             .await
             .unwrap();
-        server.handle_next_downstream_message().await
+        server.handle_next_message_from_downstream().await
     }
 
     #[tokio::test]
@@ -4774,7 +4857,10 @@ mod tests {
                         ))
                         .await
                         .unwrap();
-                    server.handle_next_upstream_message(target).await.unwrap();
+                    server
+                        .handle_next_message_from_channel_manager(target)
+                        .await
+                        .unwrap();
                     for wire in sequence {
                         let input: serde_json::Value = serde_json::from_str(wire).unwrap();
                         let json_rpc::Message::OkResponse(response) = responses.try_recv().unwrap()
@@ -4851,9 +4937,15 @@ mod tests {
             ))
             .await
             .unwrap();
-        server.handle_next_upstream_message(target).await.unwrap();
+        server
+            .handle_next_message_from_channel_manager(target)
+            .await
+            .unwrap();
         while !events.is_empty() {
-            downstream.handle_next_sv1_server_message().await.unwrap();
+            downstream
+                .handle_next_message_from_sv1_server()
+                .await
+                .unwrap();
         }
 
         // The miner gets both setup responses, then the cached job with its difficulty.
@@ -4934,14 +5026,20 @@ mod tests {
                 }))
                 .await
                 .unwrap();
-            downstream.handle_next_sv1_server_message().await.unwrap();
+            downstream
+                .handle_next_message_from_sv1_server()
+                .await
+                .unwrap();
             assert!(responses.is_empty(), "difficulty waits for its notify");
         }
         events
             .send(Sv1ServerEvent::Notify(Arc::new(notify.clone())))
             .await
             .unwrap();
-        downstream.handle_next_sv1_server_message().await.unwrap();
+        downstream
+            .handle_next_message_from_sv1_server()
+            .await
+            .unwrap();
         if next_target.is_some() {
             let json_rpc::Message::Notification(difficulty) = responses.try_recv().unwrap() else {
                 panic!("expected difficulty");
@@ -4979,7 +5077,7 @@ mod tests {
             .send((downstream_id, request.into()))
             .await
             .unwrap();
-        server.handle_next_downstream_message().await.unwrap();
+        server.handle_next_message_from_downstream().await.unwrap();
         let response = serde_json::to_value(responses.try_recv().unwrap()).unwrap();
         assert_eq!(response["id"], 42);
         match expected_error {
