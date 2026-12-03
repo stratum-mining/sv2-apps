@@ -4,6 +4,7 @@ use crate::{
     runtime_api::job_declaration_protocol::io::{JdResponse, ValidationContext},
     unix_capnp::v30x::job_declaration_protocol::{BitcoinCoreSv2JDP, mempool::ResolveError},
 };
+use bitcoin_capnp_types_v30::capnp;
 use std::collections::{HashMap, HashSet};
 use stratum_core::{
     bitcoin::{
@@ -86,8 +87,8 @@ impl BitcoinCoreSv2JDP {
 
             // A coinbase must carry exactly one input. Reject anything else before assembling
             // the block: a zero-input coinbase re-serializes into bytes Bitcoin Core's
-            // deserializer reads as a SegWit marker ("Superfluous witness record"), which comes
-            // back as a capnp remote exception and tears down the whole IPC connection.
+            // deserializer reads as a SegWit marker ("Superfluous witness record"), so
+            // `checkBlock` would throw instead of answering.
             if coinbase_tx.input.len() != 1 {
                 warn!(
                     "Rejecting DeclareMiningJob: declared coinbase has {} inputs, expected exactly 1",
@@ -236,8 +237,17 @@ impl BitcoinCoreSv2JDP {
                         error_code: ERROR_CODE_DECLARE_MINING_JOB_INTERNAL_ERROR,
                         validation_context: initial_validation_context,
                     });
-                    warn!("Terminating Sv2 Bitcoin Core IPC Connection");
-                    self.cancellation_token.cancel();
+                    // The block is built from what a client declared, so an exception Bitcoin
+                    // Core throws while checking it, which arrives as `Failed`, only fails this
+                    // declaration. Any other kind says the request could not be served at all.
+                    if e.kind == capnp::ErrorKind::Failed {
+                        warn!(
+                            "Treating the checkBlock failure as a Bitcoin Core exception; not terminating the IPC connection"
+                        );
+                    } else {
+                        warn!("Terminating Sv2 Bitcoin Core IPC Connection");
+                        self.cancellation_token.cancel();
+                    }
                     return;
                 }
             };
@@ -404,8 +414,9 @@ impl BitcoinCoreSv2JDP {
 /// The list must be short enough to fit in a block and must not name the same transaction twice,
 /// which is what keeps a 32-byte identifier from expanding into repeated copies of one cached
 /// transaction. Every supplied transaction must in turn be an ordinary transaction the list names,
-/// and must be supplied at most once. Wtxids are recomputed here, so a transaction can only ever
-/// be staged under the identifier it actually hashes to.
+/// one that spends at least one input and is not a coinbase, and must be supplied at most once.
+/// Wtxids are recomputed here, so a transaction can only ever be staged under the identifier it
+/// actually hashes to.
 ///
 /// Returns `None` if the declaration breaks any of those rules, logging what broke and why. Both
 /// checks run before the caller looks anything up, so a rejected declaration never clones a cached
@@ -437,6 +448,13 @@ fn stage_missing_txs(
     for tx in missing_txs {
         let wtxid = tx.compute_wtxid();
 
+        // No block can contain a transaction without inputs, and one serializes with the SegWit
+        // marker but no witness data, which Bitcoin Core refuses to deserialize: `checkBlock`
+        // would throw on the assembled block instead of answering.
+        if tx.input.is_empty() {
+            warn!(%wtxid, "Rejecting DeclareMiningJob: supplied transaction has no inputs");
+            return None;
+        }
         if tx.is_coinbase() {
             warn!(%wtxid, "Rejecting DeclareMiningJob: supplied transaction is a coinbase");
             return None;

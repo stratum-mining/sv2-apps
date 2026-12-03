@@ -1279,7 +1279,7 @@ dependencies = [
 
 [[package]]
 name = "bitcoin_core_sv2"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "async-channel 1.9.0",
  "bitcoin-capnp-types 0.1.2",
