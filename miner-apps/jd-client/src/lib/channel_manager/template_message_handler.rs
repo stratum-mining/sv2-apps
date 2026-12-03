@@ -693,9 +693,12 @@ impl ChannelManager {
 mod tests {
     use super::*;
     use async_channel::{Receiver, unbounded};
+    use std::{sync::Arc, time::Duration};
     use stratum_apps::{
+        bitcoin_core_sv2::CancellationToken,
         coinbase_output_constraints::coinbase_output_constraints_message,
         config_helpers::CoinbaseRewardScript,
+        fallback_coordinator::FallbackCoordinator,
         network_helpers::ResponderCredentials,
         stratum_core::{
             binary_sv2::B0255Owned,
@@ -720,6 +723,7 @@ mod tests {
             },
             parsers_sv2::{Mining, TemplateDistributionOwned},
         },
+        task_manager::TaskManager,
         tp_type::TemplateProviderType,
         utils::types::{InboundFrame, OutboundFrame},
     };
@@ -3467,5 +3471,76 @@ mod tests {
             .downstream_channel_id_and_job_id_to_template_id
             .for_each(|key, template_id| routed.push((key.job_id, *template_id)));
         assert_eq!(routed, vec![(2, 3)]);
+    }
+
+    // The loop handles a message it took off a channel to the end, even while the handler waits
+    // and another channel has a message ready.
+    #[tokio::test]
+    async fn loop_finishes_a_waiting_handler_when_another_channel_is_ready() {
+        let (mut manager, _sent) = channel_manager_in(ConfigJDCMode::FullTemplate).await;
+        manager.allocate_tokens(1).await.unwrap();
+        let tokens = queued_tokens(&manager);
+        // The template receiver's queue holds one message, so sending it a second has to wait.
+        let (tp_sender, sent_to_tp) = async_channel::bounded(1);
+        let (tp_tx, tp_receiver) = unbounded();
+        let (jd_tx, jd_receiver) = unbounded();
+        let (_pool_tx, upstream_receiver) = unbounded();
+        let (_downstream_tx, downstream_receiver) = unbounded();
+        manager.channel_manager_io.tp_sender = tp_sender;
+        manager.channel_manager_io.tp_receiver = tp_receiver;
+        manager.channel_manager_io.jd_receiver = jd_receiver;
+        manager.channel_manager_io.upstream_receiver = upstream_receiver;
+        manager.channel_manager_io.downstream_receiver = downstream_receiver;
+
+        // `start` sends the CoinbaseOutputConstraints that fills the queue.
+        manager
+            .clone()
+            .start(
+                CancellationToken::new(),
+                FallbackCoordinator::new(),
+                Arc::new(TaskManager::new()),
+                parsed(&jds_coinbase_outputs()),
+            )
+            .await
+            .unwrap();
+
+        // In full-template mode a template makes JDC ask for its transactions.
+        tp_tx
+            .send(TemplateDistributionOwned::NewTemplate(template(3, true)))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !tp_tx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the loop never took the message off its queue");
+        jd_tx
+            .send(JobDeclarationOwned::AllocateMiningJobTokenSuccess(
+                token_success(&manager),
+            ))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // Make room for the request that is waiting to be sent.
+        sent_to_tp.recv().await.unwrap();
+        let wait = Duration::from_secs(5);
+        let request = tokio::time::timeout(wait, sent_to_tp.recv())
+            .await
+            .expect("the template taken off the queue was never handled to the end")
+            .unwrap();
+        assert!(matches!(
+            request,
+            TemplateDistributionOwned::RequestTransactionData(m) if m.template_id == 3
+        ));
+        tokio::time::timeout(wait, async {
+            while queued_tokens(&manager) == tokens {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the JDS's message was never handled");
     }
 }

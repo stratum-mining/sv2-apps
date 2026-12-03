@@ -14,7 +14,7 @@ use stratum_apps::stratum_core::{
     binary_sv2::Seq064KOwned, extensions_sv2::RequestExtensionsOwned,
 };
 
-use async_channel::{Receiver, Sender, unbounded};
+use async_channel::{Receiver, RecvError, Sender, unbounded};
 use stratum_apps::{
     bitcoin_core_sv2::CancellationToken,
     channel_utils::ReceiverCleanup,
@@ -340,6 +340,11 @@ impl Upstream {
             let mut self_clone_1 = self.clone();
             let mut self_clone_2 = self.clone();
             loop {
+                // Each message arm only receives. A handler runs in its arm's body, where a message
+                // on another channel cannot stop it, and shutdown and fallback are looked at again
+                // once it returns. A handler that waits holds both back for as long as it waits,
+                // and nothing bounds fallback's wait for this loop, so whatever a handler awaits
+                // has to be bounded.
                 tokio::select! {
                     biased;
 
@@ -351,8 +356,8 @@ impl Upstream {
                         info!("Upstream: fallback triggered");
                         break;
                     }
-                    res = self_clone_1.handle_pool_message_frame() => {
-                        if let Err(e) = res {
+                    received = self.upstream_io.upstream_receiver.recv() => {
+                        if let Err(e) = self_clone_1.handle_pool_message_frame(received).await {
                             error!(error = ?e, "Upstream: error handling pool message.");
                             if let LoopControl::Break = Self::handle_error_action(
                                 "Upstream::handle_pool_message_frame",
@@ -364,8 +369,8 @@ impl Upstream {
                             }
                         }
                     }
-                    res = self_clone_2.handle_channel_manager_message_frame() => {
-                        if let Err(e) = res {
+                    received = self.upstream_io.channel_manager_receiver.recv() => {
+                        if let Err(e) = self_clone_2.handle_channel_manager_message_frame(received).await {
                             error!(error = ?e, "Upstream: error handling channel manager message.");
                             if let LoopControl::Break = Self::handle_error_action(
                                 "Upstream::handle_channel_manager_message_frame",
@@ -385,20 +390,18 @@ impl Upstream {
         }));
     }
 
-    // Handle incoming frames from upstream (pool).
+    // Handle what the `upstream_receiver` channel delivered from upstream (pool).
     //
-    // Routes:
+    // A closed channel is a fallback error. Frames are routed:
     // - `Common` messages → handled locally
     // - `Mining` messages → forwarded to channel manager
     // - Unsupported → error
-    async fn handle_pool_message_frame(&mut self) -> JDCResult<(), error::Upstream> {
+    async fn handle_pool_message_frame(
+        &mut self,
+        received: Result<InboundFrame, RecvError>,
+    ) -> JDCResult<(), error::Upstream> {
+        let mut sv2_frame = received.map_err(JDCError::fallback)?;
         debug!("Received SV2 frame from upstream.");
-        let mut sv2_frame = self
-            .upstream_io
-            .upstream_receiver
-            .recv()
-            .await
-            .map_err(JDCError::fallback)?;
         let header = sv2_frame.header();
         let message_type = header.msg_type();
         let extension_type = header.ext_type();
@@ -426,11 +429,14 @@ impl Upstream {
         Ok(())
     }
 
-    // Handle outbound frames from channel manager → upstream.
+    // Handle what the `channel_manager_receiver` channel delivered for upstream.
     //
-    // Forwards messages upstream.
-    async fn handle_channel_manager_message_frame(&mut self) -> JDCResult<(), error::Upstream> {
-        match self.upstream_io.channel_manager_receiver.recv().await {
+    // Forwards messages upstream. A closed channel is logged.
+    async fn handle_channel_manager_message_frame(
+        &mut self,
+        received: Result<OutboundFrame, RecvError>,
+    ) -> JDCResult<(), error::Upstream> {
+        match received {
             Ok(sv2_frame) => {
                 debug!("Received sv2 frame from channel manager, forwarding upstream.");
                 self.upstream_io
@@ -466,8 +472,11 @@ mod tests {
         InboundFrame::from_bytes(bytes.into()).expect("Injected frame is a whole frame")
     }
     use super::*;
+    use std::time::Duration;
     use stratum_apps::stratum_core::{
-        common_messages_sv2::ChannelEndpointChangedOwned, parsers_sv2::CommonMessagesOwned,
+        common_messages_sv2::ChannelEndpointChangedOwned,
+        mining_sv2::CloseChannelOwned,
+        parsers_sv2::{CommonMessagesOwned, MiningOwned},
     };
 
     #[tokio::test]
@@ -500,5 +509,69 @@ mod tests {
             upstream.setup_connection(2, 2).await.is_err(),
             "a non-SetupConnection response must not establish the upstream session"
         );
+    }
+
+    // The loop handles a message it took off a channel to the end, even while the handler waits
+    // and the other channel has a message ready.
+    #[tokio::test]
+    async fn loop_finishes_a_waiting_handler_when_the_other_channel_is_ready() {
+        // The channel manager's queue is full, so forwarding to it has to wait.
+        let (channel_manager_sender, channel_manager_inbox) = async_channel::bounded(1);
+        let (cm_tx, channel_manager_receiver) = unbounded();
+        let (upstream_sender, upstream_outbox) = unbounded();
+        let (upstream_inbound_sender, upstream_receiver) = unbounded();
+
+        let message = |channel_id| {
+            Message::Mining(MiningOwned::CloseChannel(CloseChannelOwned {
+                channel_id,
+                reason_code: "".to_string().try_into().expect("empty string fits"),
+            }))
+        };
+        let frame = |channel_id| serialize_frame(message(channel_id));
+        channel_manager_sender.send(frame(0)).await.unwrap();
+
+        let upstream = Upstream {
+            upstream_io: UpstreamIo {
+                channel_manager_sender,
+                channel_manager_receiver,
+                upstream_sender,
+                upstream_receiver,
+            },
+            required_extensions: vec![],
+            address: "127.0.0.1:1234".parse().expect("valid socket address"),
+        };
+        upstream
+            .start(
+                CancellationToken::new(),
+                FallbackCoordinator::new(),
+                Arc::new(TaskManager::new()),
+            )
+            .await;
+
+        upstream_inbound_sender.send(frame(1)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !upstream_inbound_sender.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the loop never took the message off its queue");
+        let from_channel_manager =
+            OutboundFrame::from_message(message(2)).expect("Failed to frame the injected message");
+        cm_tx.send(from_channel_manager).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // Make room for the frame that is waiting to be forwarded.
+        channel_manager_inbox.recv().await.unwrap();
+        let wait = Duration::from_secs(5);
+        let mut forwarded = tokio::time::timeout(wait, channel_manager_inbox.recv())
+            .await
+            .expect("the frame taken from upstream was never forwarded")
+            .unwrap();
+        assert_eq!(forwarded.payload(), frame(1).payload());
+        tokio::time::timeout(wait, upstream_outbox.recv())
+            .await
+            .expect("the channel manager's frame was never forwarded")
+            .unwrap();
     }
 }

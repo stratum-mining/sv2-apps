@@ -17,7 +17,7 @@ use stratum_apps::stratum_core::{
     },
 };
 
-use async_channel::{Receiver, Sender, unbounded};
+use async_channel::{Receiver, RecvError, Sender, unbounded};
 use stratum_apps::{
     bitcoin_core_sv2::CancellationToken,
     channel_utils::ReceiverCleanup,
@@ -1299,6 +1299,11 @@ impl ChannelManager {
                 let mut cm_pool = cm.clone();
                 let mut cm_template = cm.clone();
                 let mut cm_downstreams = cm.clone();
+                // Each message arm only receives. A handler runs in its arm's body, where a message
+                // on another channel cannot stop it, and shutdown and fallback are looked at again
+                // once it returns. A handler that waits holds both back for as long as it waits,
+                // and nothing bounds fallback's wait for this loop, so whatever a handler awaits
+                // has to be bounded.
                 tokio::select! {
                     biased;
                     _ = cancellation_token.cancelled() => {
@@ -1312,11 +1317,11 @@ impl ChannelManager {
                     res = &mut vardiff_future => {
                         info!("Vardiff loop completed with: {res:?}");
                     }
-                    res = cm_jds.handle_jds_message(),
+                    received = cm.channel_manager_io.jd_receiver.recv(),
                         if !cm.mode.is_solo_mining()
                             && !cm.channel_manager_io.jd_receiver.is_closed() =>
                     {
-                        if let Err(e) = res {
+                        if let Err(e) = cm_jds.handle_jds_message(received).await {
                             error!(error = ?e, "Error handling JDS message");
                             if let LoopControl::Break = cm.handle_error_action(
                                 "ChannelManager::handle_jds_message",
@@ -1328,11 +1333,11 @@ impl ChannelManager {
                             }
                         }
                     }
-                    res = cm_pool.handle_pool_message_frame(),
+                    received = cm.channel_manager_io.upstream_receiver.recv(),
                         if !cm.mode.is_solo_mining()
                             && !cm.channel_manager_io.upstream_receiver.is_closed() =>
                     {
-                        if let Err(e) = res {
+                        if let Err(e) = cm_pool.handle_pool_message_frame(received).await {
                             error!(error = ?e, "Error handling Pool message");
                             if let LoopControl::Break = cm.handle_error_action(
                                 "ChannelManager::handle_pool_message_frame",
@@ -1344,8 +1349,8 @@ impl ChannelManager {
                             }
                         }
                     }
-                    res = cm_template.handle_template_provider_message() => {
-                        if let Err(e) = res {
+                    received = cm.channel_manager_io.tp_receiver.recv() => {
+                        if let Err(e) = cm_template.handle_template_provider_message(received).await {
                             error!(error = ?e, "Error handling Template Receiver message");
                             if let LoopControl::Break = cm.handle_error_action(
                                 "ChannelManager::handle_template_provider_message",
@@ -1357,8 +1362,8 @@ impl ChannelManager {
                             }
                         }
                     }
-                    res = cm_downstreams.handle_downstream_message() => {
-                        if let Err(e) = res {
+                    received = cm.channel_manager_io.downstream_receiver.recv() => {
+                        if let Err(e) = cm_downstreams.handle_downstream_message(received).await {
                             error!(error = ?e, "Error handling Downstreams message");
                             if let LoopControl::Break = cm.handle_error_action(
                                 "ChannelManager::handle_downstream_message",
@@ -1423,38 +1428,32 @@ impl ChannelManager {
         Ok(())
     }
 
-    /// Handles messages received from the JDS subsystem.  
-    ///  
-    /// This method listens for incoming frames on the `jd_receiver` channel.  
-    /// - If the frame contains a JobDeclaration message, it forwards it to the   job declaration
-    ///   message handler.
-    /// - If the frame contains any unsupported message type, an error is returned.
-    async fn handle_jds_message(&mut self) -> JDCResult<(), error::ChannelManager> {
-        let message = self
-            .channel_manager_io
-            .jd_receiver
-            .recv()
-            .await
-            .map_err(JDCError::fallback)?;
+    /// Handles what the `jd_receiver` channel delivered from the JDS subsystem.
+    ///
+    /// A JobDeclaration message is forwarded to the job declaration message handler, and a
+    /// closed channel is a fallback error.
+    async fn handle_jds_message(
+        &mut self,
+        received: Result<JobDeclarationOwned, RecvError>,
+    ) -> JDCResult<(), error::ChannelManager> {
+        let message = received.map_err(JDCError::fallback)?;
 
         self.handle_job_declaration_message_from_server(None, message, None)
             .await?;
         Ok(())
     }
 
-    /// Handles messages received from the Upstream subsystem.  
-    ///  
-    /// This method listens for incoming frames on the `upstream_receiver` channel.  
+    /// Handles what the `upstream_receiver` channel delivered from the Upstream subsystem.
+    ///
     /// - If the frame contains a **Mining** message, it forwards it to the   mining message
     ///   handler.
     /// - If the frame contains any unsupported message type, an error is returned.
-    async fn handle_pool_message_frame(&mut self) -> JDCResult<(), error::ChannelManager> {
-        let mut sv2_frame = self
-            .channel_manager_io
-            .upstream_receiver
-            .recv()
-            .await
-            .map_err(JDCError::fallback)?;
+    /// - A closed channel is a fallback error.
+    async fn handle_pool_message_frame(
+        &mut self,
+        received: Result<InboundFrame, RecvError>,
+    ) -> JDCResult<(), error::ChannelManager> {
+        let mut sv2_frame = received.map_err(JDCError::fallback)?;
         let header = sv2_frame.header();
         let message_type = header.msg_type();
         let extension_type = header.ext_type();
@@ -1479,26 +1478,23 @@ impl ChannelManager {
         Ok(())
     }
 
-    // Handles messages received from the TP subsystem.
+    // Handles what the `tp_receiver` channel delivered from the TP subsystem.
     //
-    // This method listens for incoming frames on the `tp_receiver` channel.
-    // - If the frame contains a TemplateDistribution message, it forwards it to the   template
-    //   distribution message handler.
-    // - If the frame contains any unsupported message type, an error is returned.
-    async fn handle_template_provider_message(&mut self) -> JDCResult<(), error::ChannelManager> {
-        let message = self
-            .channel_manager_io
-            .tp_receiver
-            .recv()
-            .await
-            .map_err(JDCError::shutdown)?;
+    // A TemplateDistribution message is forwarded to the template distribution message handler,
+    // and a closed channel is a shutdown error.
+    async fn handle_template_provider_message(
+        &mut self,
+        received: Result<TemplateDistributionOwned, RecvError>,
+    ) -> JDCResult<(), error::ChannelManager> {
+        let message = received.map_err(JDCError::shutdown)?;
 
         self.handle_template_distribution_message_from_server(None, message, None)
             .await?;
         Ok(())
     }
 
-    // Handles messages received from downstream clients and routes them appropriately.
+    // Handles what the `downstream_receiver` channel delivered from downstream clients, and
+    // routes the messages appropriately. A closed channel is a shutdown error.
     //
     // # Overview
     // This method is similar to the upstream JDS message handler, but introduces additional
@@ -1531,13 +1527,11 @@ impl ChannelManager {
     // - Only one upstream channel is created per JDC instance.
     // - After the upstream channel is established, all new downstream requests bypass the pending
     //   mechanism and are sent directly to the mining handler.
-    async fn handle_downstream_message(&mut self) -> JDCResult<(), error::ChannelManager> {
-        let (downstream_id, message, tlvs) = self
-            .channel_manager_io
-            .downstream_receiver
-            .recv()
-            .await
-            .map_err(JDCError::shutdown)?;
+    async fn handle_downstream_message(
+        &mut self,
+        received: Result<(DownstreamId, MiningOwned, Option<Vec<Tlv>>), RecvError>,
+    ) -> JDCResult<(), error::ChannelManager> {
+        let (downstream_id, message, tlvs) = received.map_err(JDCError::shutdown)?;
 
         match message {
             MiningOwned::OpenExtendedMiningChannel(downstream_channel_request) => {

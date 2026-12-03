@@ -7,7 +7,7 @@ use std::{
 };
 use stratum_apps::stratum_core::parsers_sv2::{AnyMessageOwned, MiningOwned};
 
-use async_channel::{Receiver, Sender, unbounded};
+use async_channel::{Receiver, RecvError, Sender, unbounded};
 #[cfg(feature = "monitoring")]
 use stratum_apps::monitoring::client::Sv2ClientKind;
 use stratum_apps::{
@@ -280,6 +280,11 @@ impl Downstream {
                 let self_clone_1 = self.clone();
                 let downstream_id = self_clone_1.downstream_id;
                 let self_clone_2 = self.clone();
+                // Each message arm only receives. A handler runs in its arm's body, where a message
+                // on another channel cannot stop it, and shutdown and fallback are looked at again
+                // once it returns. A handler that waits holds both back for as long as it waits,
+                // and nothing bounds fallback's wait for this loop, so whatever a handler awaits
+                // has to be bounded.
                 tokio::select! {
                     biased;
                     _ = cancellation_token.cancelled() => {
@@ -290,16 +295,13 @@ impl Downstream {
                         debug!("Downstream {downstream_id}: received fallback signal");
                         break;
                     }
-                    res = self_clone_1.handle_downstream_message() => {
-                        if let Err(e) = res {
+                    received = self.downstream_io.downstream_receiver.recv() => {
+                        if let Err(e) = self_clone_1.handle_downstream_message(received).await {
                             error!(?e, "Error handling downstream message for {downstream_id}");
                             // A cancelled connection's writer drops the frames still queued, so a
                             // downstream refused for leaving out a required extension keeps its
                             // connection for a second, until its RequestExtensionsError has gone
-                            // out, as a refused SetupConnection does. The wait runs here, once the
-                            // select! has picked this branch, because the select! drops a branch
-                            // still waiting as soon as the channel manager sends this downstream a
-                            // message.
+                            // out, as a refused SetupConnection does.
                             if matches!(
                                 e.kind,
                                 JDCErrorKind::ClientDoesNotSupportRequiredExtensions(_)
@@ -316,8 +318,8 @@ impl Downstream {
                             }
                         }
                     }
-                    res = self_clone_2.handle_channel_manager_message() => {
-                        if let Err(e) = res {
+                    received = self.downstream_io.channel_manager_receiver.recv() => {
+                        if let Err(e) = self_clone_2.handle_channel_manager_message(received).await {
                             error!(?e, "Error handling channel manager message for {downstream_id}");
                             if let LoopControl::Break = self.handle_error_action(
                                 "Downstream::handle_channel_manager_message",
@@ -364,10 +366,13 @@ impl Downstream {
         ))
     }
 
-    // Handles messages sent from the channel manager to this downstream.
-    async fn handle_channel_manager_message(self) -> JDCResult<(), error::Downstream> {
-        let (message, _tlv_fields) = match self.downstream_io.channel_manager_receiver.recv().await
-        {
+    // Handles what the `channel_manager_receiver` channel delivered for this downstream. A closed
+    // channel disconnects the downstream.
+    async fn handle_channel_manager_message(
+        self,
+        received: Result<(MiningOwned, Option<Vec<Tlv>>), RecvError>,
+    ) -> JDCResult<(), error::Downstream> {
+        let (message, _tlv_fields) = match received {
             Ok(msg) => msg,
             Err(e) => {
                 warn!(
@@ -396,14 +401,14 @@ impl Downstream {
         Ok(())
     }
 
-    // Handles incoming messages from the downstream peer.
-    async fn handle_downstream_message(mut self) -> JDCResult<(), error::Downstream> {
-        let mut sv2_frame = self
-            .downstream_io
-            .downstream_receiver
-            .recv()
-            .await
-            .map_err(|error| JDCError::disconnect(error, self.downstream_id))?;
+    // Handles what the `downstream_receiver` channel delivered from the downstream peer. A closed
+    // channel disconnects the downstream.
+    async fn handle_downstream_message(
+        mut self,
+        received: Result<InboundFrame, RecvError>,
+    ) -> JDCResult<(), error::Downstream> {
+        let mut sv2_frame =
+            received.map_err(|error| JDCError::disconnect(error, self.downstream_id))?;
         let header = sv2_frame.header();
         let payload = sv2_frame.payload();
         let negotiated_extensions = self
@@ -437,5 +442,103 @@ impl Downstream {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::{create_close_channel_msg, get_setup_connection_message};
+    use stratum_apps::stratum_core::parsers_sv2::CommonMessagesOwned;
+
+    // A peer sends framed bytes, so a test standing in for one has to frame and serialize the
+    // message it injects.
+    fn serialize_frame(message: AnyMessageOwned) -> InboundFrame {
+        use stratum_apps::stratum_core::codec_sv2::EncodableFrame as _;
+        let frame =
+            OutboundFrame::from_message(message).expect("Failed to frame the injected message");
+        let mut bytes = vec![0u8; frame.encoded_length()];
+        frame
+            .encode_into(&mut bytes)
+            .expect("Failed to serialize the injected frame");
+        InboundFrame::from_bytes(bytes.into()).expect("Injected frame is a whole frame")
+    }
+
+    // The loop handles a message it took off a channel to the end, even while the handler waits
+    // and the other channel has a message ready.
+    #[tokio::test]
+    async fn loop_finishes_a_waiting_handler_when_the_other_channel_is_ready() {
+        // The channel manager's queue is full, so forwarding to it has to wait.
+        let (channel_manager_sender, channel_manager_inbox) = async_channel::bounded(1);
+        let (cm_tx, channel_manager_receiver) = unbounded();
+        let (downstream_sender, downstream_outbox) = unbounded();
+        let (downstream_inbound_tx, downstream_receiver) = unbounded();
+
+        let message =
+            |channel_id| MiningOwned::CloseChannel(create_close_channel_msg(channel_id, ""));
+        channel_manager_sender
+            .send((1, message(0), None))
+            .await
+            .unwrap();
+
+        let group_channel =
+            GroupChannel::new_for_job_declaration_client(1, 32, true, None, "test-jdc".to_string())
+                .unwrap();
+        let mut downstream = Downstream::for_test(1, group_channel);
+        downstream.downstream_io = DownstreamIo {
+            channel_manager_sender,
+            channel_manager_receiver,
+            downstream_sender,
+            downstream_receiver,
+        };
+        // The handshake `start` runs before it enters the loop.
+        let mut setup_connection =
+            get_setup_connection_message(2, 2, &"127.0.0.1:1234".parse().unwrap()).unwrap();
+        setup_connection.flags = 0;
+        downstream_inbound_tx
+            .send(serialize_frame(AnyMessageOwned::Common(
+                CommonMessagesOwned::SetupConnection(setup_connection),
+            )))
+            .await
+            .unwrap();
+        downstream
+            .start(
+                CancellationToken::new(),
+                FallbackCoordinator::new(),
+                Arc::new(TaskManager::new()),
+                |_| {},
+            )
+            .await;
+        downstream_outbox
+            .recv()
+            .await
+            .expect("SetupConnectionSuccess was sent");
+
+        downstream_inbound_tx
+            .send(serialize_frame(AnyMessageOwned::Mining(message(1))))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !downstream_inbound_tx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the loop never took the message off its queue");
+        cm_tx.send((message(2), None)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // Make room for the message that is waiting to be forwarded.
+        channel_manager_inbox.recv().await.unwrap();
+        let wait = Duration::from_secs(5);
+        let (_, forwarded, _) = tokio::time::timeout(wait, channel_manager_inbox.recv())
+            .await
+            .expect("the message taken from the downstream was never forwarded")
+            .unwrap();
+        assert!(matches!(forwarded, MiningOwned::CloseChannel(m) if m.channel_id == 1));
+        tokio::time::timeout(wait, downstream_outbox.recv())
+            .await
+            .expect("the channel manager's message was never forwarded")
+            .unwrap();
     }
 }

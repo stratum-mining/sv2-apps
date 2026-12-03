@@ -13,7 +13,7 @@
 use std::sync::Arc;
 use stratum_apps::stratum_core::parsers_sv2::AnyMessageOwned;
 
-use async_channel::{Receiver, Sender, unbounded};
+use async_channel::{Receiver, RecvError, Sender, unbounded};
 use stratum_apps::{
     bitcoin_core_sv2::CancellationToken,
     channel_utils::ReceiverCleanup,
@@ -248,6 +248,9 @@ impl Sv2Tp {
             loop {
                 let mut self_clone_1 = self.clone();
                 let self_clone_2 = self.clone();
+                // Each message arm only receives. A handler runs in its arm's body, where a message
+                // on another channel cannot stop it, and shutdown is looked at again once it
+                // returns.
                 tokio::select! {
                     biased;
 
@@ -255,8 +258,8 @@ impl Sv2Tp {
                         info!("TemplateReceiver received shutdown signal");
                         break;
                     }
-                    res = self_clone_1.handle_template_provider_message() => {
-                        if let Err(e) = res {
+                    received = self.sv2_tp_io.tp_receiver.recv() => {
+                        if let Err(e) = self_clone_1.handle_template_provider_message(received).await {
                             error!("TemplateReceiver template provider handler failed: {e:?}");
                             if let LoopControl::Break = Self::handle_error_action(
                                 "TemplateReceiver::handle_template_provider_message",
@@ -267,8 +270,8 @@ impl Sv2Tp {
                             }
                         }
                     }
-                    res = self_clone_2.handle_channel_manager_message() => {
-                        if let Err(e) = res {
+                    received = self.sv2_tp_io.channel_manager_receiver.recv() => {
+                        if let Err(e) = self_clone_2.handle_channel_manager_message(received).await {
                             error!("TemplateReceiver channel manager handler failed: {e:?}");
                             if let LoopControl::Break = Self::handle_error_action(
                                 "TemplateReceiver::handle_channel_manager_message",
@@ -287,21 +290,17 @@ impl Sv2Tp {
         Ok(())
     }
 
-    /// Handle inbound messages from the template provider.
+    /// Handle what the `tp_receiver` channel delivered from the template provider.
     ///
-    /// Routes:
+    /// A closed channel is a shutdown error. Frames are routed:
     /// - `Common` messages → handled locally
     /// - `TemplateDistribution` messages → forwarded to channel manager
     /// - Unsupported messages → logged and ignored
     pub async fn handle_template_provider_message(
         &mut self,
+        received: Result<InboundFrame, RecvError>,
     ) -> JDCResult<(), error::TemplateProvider> {
-        let mut sv2_frame = self
-            .sv2_tp_io
-            .tp_receiver
-            .recv()
-            .await
-            .map_err(JDCError::shutdown)?;
+        let mut sv2_frame = received.map_err(JDCError::shutdown)?;
 
         debug!("Received SV2 frame from Template provider.");
         let header = sv2_frame.header();
@@ -338,17 +337,14 @@ impl Sv2Tp {
         Ok(())
     }
 
-    /// Handle messages from channel manager → template provider.
+    /// Handle what the `channel_manager_receiver` channel delivered for the template provider.
     ///
-    /// Forwards outbound frames upstream
-    pub async fn handle_channel_manager_message(&self) -> JDCResult<(), error::TemplateProvider> {
-        let msg = AnyMessageOwned::TemplateDistribution(
-            self.sv2_tp_io
-                .channel_manager_receiver
-                .recv()
-                .await
-                .map_err(JDCError::shutdown)?,
-        );
+    /// Forwards outbound frames upstream. A closed channel is a shutdown error.
+    pub async fn handle_channel_manager_message(
+        &self,
+        received: Result<TemplateDistributionOwned, RecvError>,
+    ) -> JDCResult<(), error::TemplateProvider> {
+        let msg = AnyMessageOwned::TemplateDistribution(received.map_err(JDCError::shutdown)?);
         debug!("Forwarding message from channel manager to outbound_tx");
         let sv2_frame = OutboundFrame::from_message(msg).map_err(JDCError::shutdown)?;
         self.sv2_tp_io
@@ -427,8 +423,11 @@ mod tests {
         InboundFrame::from_bytes(bytes.into()).expect("Injected frame is a whole frame")
     }
     use super::*;
+    use std::time::Duration;
     use stratum_apps::stratum_core::{
-        common_messages_sv2::ChannelEndpointChangedOwned, parsers_sv2::CommonMessagesOwned,
+        common_messages_sv2::{ChannelEndpointChangedOwned, SetupConnectionSuccess},
+        parsers_sv2::CommonMessagesOwned,
+        template_distribution_sv2::{RequestTransactionData, RequestTransactionDataErrorOwned},
     };
 
     #[tokio::test]
@@ -465,5 +464,92 @@ mod tests {
             "setup_connection must reject a handshake response other than \
              SetupConnectionSuccess/SetupConnectionError"
         );
+    }
+
+    // The loop handles a message it took off a channel to the end, even while the handler waits
+    // and the other channel has a message ready.
+    #[tokio::test]
+    async fn loop_finishes_a_waiting_handler_when_the_other_channel_is_ready() {
+        // The channel manager's queue is full, so forwarding to it has to wait.
+        let (channel_manager_sender, channel_manager_inbox) = async_channel::bounded(1);
+        let (cm_tx, channel_manager_receiver) = unbounded();
+        let (tp_sender, tp_outbox) = unbounded();
+        let (tp_inbound_tx, tp_receiver) = unbounded();
+
+        let message = |template_id| {
+            TemplateDistributionOwned::RequestTransactionData(RequestTransactionData {
+                template_id,
+            })
+        };
+        let from_provider = |template_id| {
+            TemplateDistributionOwned::RequestTransactionDataError(
+                RequestTransactionDataErrorOwned {
+                    template_id,
+                    error_code: "".to_string().try_into().expect("empty string fits"),
+                },
+            )
+        };
+        channel_manager_sender.send(from_provider(0)).await.unwrap();
+
+        let sv2_tp = Sv2Tp {
+            sv2_tp_io: Sv2TpIo {
+                channel_manager_sender,
+                channel_manager_receiver,
+                tp_sender,
+                tp_receiver,
+            },
+            tp_address: "127.0.0.1:1234".to_string(),
+        };
+        // The handshake `start` runs before it enters the loop.
+        tp_inbound_tx
+            .send(serialize_frame(Message::Common(
+                CommonMessagesOwned::SetupConnectionSuccess(SetupConnectionSuccess {
+                    used_version: 2,
+                    flags: 0,
+                }),
+            )))
+            .await
+            .unwrap();
+        sv2_tp
+            .start(
+                "127.0.0.1:1234".to_string(),
+                CancellationToken::new(),
+                Arc::new(TaskManager::new()),
+            )
+            .await
+            .expect("the handshake succeeds");
+        tp_outbox.recv().await.expect("SetupConnection was sent");
+
+        tp_inbound_tx
+            .send(serialize_frame(Message::TemplateDistribution(
+                from_provider(1),
+            )))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !tp_inbound_tx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the loop never took the message off its queue");
+        cm_tx.send(message(2)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // Make room for the message that is waiting to be forwarded.
+        channel_manager_inbox.recv().await.unwrap();
+        let wait = Duration::from_secs(5);
+        let forwarded = tokio::time::timeout(wait, channel_manager_inbox.recv())
+            .await
+            .expect("the message taken from the template provider was never forwarded")
+            .unwrap();
+        assert!(matches!(
+            forwarded,
+            TemplateDistributionOwned::RequestTransactionDataError(m) if m.template_id == 1
+        ));
+        tokio::time::timeout(wait, tp_outbox.recv())
+            .await
+            .expect("the channel manager's message was never forwarded")
+            .unwrap();
     }
 }

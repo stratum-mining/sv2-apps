@@ -1,7 +1,7 @@
 use std::{net::SocketAddr, sync::Arc};
 use stratum_apps::stratum_core::parsers_sv2::{AnyMessageOwned, JobDeclarationOwned};
 
-use async_channel::{Receiver, Sender, unbounded};
+use async_channel::{Receiver, RecvError, Sender, unbounded};
 use stratum_apps::{
     bitcoin_core_sv2::CancellationToken,
     channel_utils::ReceiverCleanup,
@@ -212,6 +212,11 @@ impl JobDeclarator {
             loop {
                 let mut self_clone_1 = self.clone();
                 let self_clone_2 = self.clone();
+                // Each message arm only receives. A handler runs in its arm's body, where a message
+                // on another channel cannot stop it, and shutdown and fallback are looked at again
+                // once it returns. A handler that waits holds both back for as long as it waits,
+                // and nothing bounds fallback's wait for this loop, so whatever a handler awaits
+                // has to be bounded.
                 tokio::select! {
                     biased;
                     _ = cancellation_token.cancelled() => {
@@ -222,8 +227,8 @@ impl JobDeclarator {
                         info!("Job Declarator: fallback triggered");
                         break;
                     }
-                    res = self_clone_1.handle_job_declarator_message() => {
-                        if let Err(e) = res {
+                    received = self.job_declarator_io.jds_receiver.recv() => {
+                        if let Err(e) = self_clone_1.handle_job_declarator_message(received).await {
                             error!(error = ?e, "Job Declarator message handling failed");
                             if let LoopControl::Break = Self::handle_error_action(
                                 "JobDeclarator::handle_job_declarator_message",
@@ -235,8 +240,8 @@ impl JobDeclarator {
                             }
                         }
                     }
-                    res = self_clone_2.handle_channel_manager_message() => {
-                        if let Err(e) = res {
+                    received = self.job_declarator_io.channel_manager_receiver.recv() => {
+                        if let Err(e) = self_clone_2.handle_channel_manager_message(received).await {
                             error!(error = ?e, "Channel Manager message handling failed");
                             if let LoopControl::Break = Self::handle_error_action(
                                 "JobDeclarator::handle_channel_manager_message",
@@ -311,9 +316,13 @@ impl JobDeclarator {
         Ok(())
     }
 
-    // Handles messages coming from the Channel Manager and forwards them to the Job Declarator.
-    async fn handle_channel_manager_message(&self) -> JDCResult<(), error::JobDeclarator> {
-        match self.job_declarator_io.channel_manager_receiver.recv().await {
+    // Handles what the `channel_manager_receiver` channel delivered: a message is forwarded to
+    // the Job Declarator, and a closed channel is logged.
+    async fn handle_channel_manager_message(
+        &self,
+        received: Result<JobDeclarationOwned, RecvError>,
+    ) -> JDCResult<(), error::JobDeclarator> {
+        match received {
             Ok(msg) => {
                 debug!("Forwarding message from channel manager to JDS.");
                 let message = AnyMessageOwned::JobDeclaration(msg);
@@ -334,18 +343,17 @@ impl JobDeclarator {
         Ok(())
     }
 
-    // Handles messages received from the Job Declarator.
+    // Handles what the `jds_receiver` channel delivered from the Job Declarator.
     //
     // - Forwards `JobDeclaration` messages to Channel Manager.
     // - Processes `Common` messages via handler.
     // - Rejects unsupported message types.
-    async fn handle_job_declarator_message(&mut self) -> JDCResult<(), error::JobDeclarator> {
-        let mut sv2_frame = self
-            .job_declarator_io
-            .jds_receiver
-            .recv()
-            .await
-            .map_err(JDCError::fallback)?;
+    // - A closed channel is a fallback error.
+    async fn handle_job_declarator_message(
+        &mut self,
+        received: Result<InboundFrame, RecvError>,
+    ) -> JDCResult<(), error::JobDeclarator> {
+        let mut sv2_frame = received.map_err(JDCError::fallback)?;
 
         debug!("Received SV2 frame from JDS.");
         let header = sv2_frame.header();
@@ -397,8 +405,11 @@ mod tests {
     }
     use super::*;
     use crate::config::ConfigJDCMode;
+    use std::time::Duration;
     use stratum_apps::stratum_core::{
-        common_messages_sv2::ChannelEndpointChangedOwned, parsers_sv2::CommonMessagesOwned,
+        common_messages_sv2::ChannelEndpointChangedOwned,
+        job_declaration_sv2::{AllocateMiningJobTokenOwned, AllocateMiningJobTokenSuccessOwned},
+        parsers_sv2::CommonMessagesOwned,
     };
 
     #[tokio::test]
@@ -433,5 +444,78 @@ mod tests {
             "setup_connection must reject responses other than SetupConnectionSuccess"
         );
         assert!(jd.mode.is_solo_mining());
+    }
+
+    // The loop handles a message it took off a channel to the end, even while the handler waits
+    // and the other channel has a message ready.
+    #[tokio::test]
+    async fn loop_finishes_a_waiting_handler_when_the_other_channel_is_ready() {
+        // The channel manager's queue is full, so forwarding to it has to wait.
+        let (channel_manager_sender, channel_manager_inbox) = async_channel::bounded(1);
+        let (cm_tx, channel_manager_receiver) = unbounded();
+        let (jds_sender, jds_outbox) = unbounded();
+        let (jds_inbound_sender, jds_receiver) = unbounded();
+
+        let message = |request_id| {
+            JobDeclarationOwned::AllocateMiningJobToken(AllocateMiningJobTokenOwned {
+                user_identifier: "".to_string().try_into().expect("empty string fits"),
+                request_id,
+            })
+        };
+        let from_jds = |request_id| {
+            JobDeclarationOwned::AllocateMiningJobTokenSuccess(AllocateMiningJobTokenSuccessOwned {
+                request_id,
+                mining_job_token: vec![].try_into().expect("empty token fits"),
+                coinbase_outputs: vec![].try_into().expect("empty outputs fit"),
+            })
+        };
+        channel_manager_sender.send(from_jds(0)).await.unwrap();
+
+        let jd = JobDeclarator {
+            job_declarator_io: JobDeclaratorIo {
+                channel_manager_sender,
+                channel_manager_receiver,
+                jds_sender,
+                jds_receiver,
+            },
+            socket_address: "127.0.0.1:1234".parse().expect("valid socket address"),
+            mode: JDMode::new(ConfigJDCMode::FullTemplate),
+        };
+        jd.start(
+            CancellationToken::new(),
+            FallbackCoordinator::new(),
+            Arc::new(TaskManager::new()),
+        )
+        .await;
+
+        jds_inbound_sender
+            .send(serialize_frame(Message::JobDeclaration(from_jds(1))))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !jds_inbound_sender.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the loop never took the message off its queue");
+        cm_tx.send(message(2)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // Make room for the message that is waiting to be forwarded.
+        channel_manager_inbox.recv().await.unwrap();
+        let wait = Duration::from_secs(5);
+        let forwarded = tokio::time::timeout(wait, channel_manager_inbox.recv())
+            .await
+            .expect("the message taken from the JDS was never forwarded")
+            .unwrap();
+        assert!(matches!(
+            forwarded,
+            JobDeclarationOwned::AllocateMiningJobTokenSuccess(m) if m.request_id == 1
+        ));
+        tokio::time::timeout(wait, jds_outbox.recv())
+            .await
+            .expect("the channel manager's message was never forwarded")
+            .unwrap();
     }
 }
