@@ -438,10 +438,10 @@ impl Downstream {
                         }
                     }
                     received = self.downstream_io.from_job_declarator_receiver.recv() => {
-                        if let Err(e) = self_clone_2.handle_job_declarator_message(received).await {
+                        if let Err(e) = self_clone_2.handle_message_from_job_declarator(received).await {
                             error!(?e, "Error handling job declarator message for {downstream_id}");
                             if let LoopControl::Break = self.handle_error_action(
-                                "Downstream::handle_job_declarator_message",
+                                "Downstream::handle_message_from_job_declarator",
                                 &e,
                             ) {
                                 break;
@@ -523,7 +523,7 @@ impl Downstream {
 
     // Handles what the job declarator's channel delivered for this downstream client. A closed
     // channel disconnects the client.
-    async fn handle_job_declarator_message(
+    async fn handle_message_from_job_declarator(
         &self,
         received: Result<JobDeclarationMessage, RecvError>,
     ) -> JDSResult<(), error::Downstream> {

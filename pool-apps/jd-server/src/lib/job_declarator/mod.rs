@@ -322,10 +322,10 @@ impl JobDeclarator {
                         break;
                     }
                     received = self.job_declarator_io.job_declarator_receiver.recv() => {
-                        if let Err(e) = self.handle_jdp_message(received).await {
+                        if let Err(e) = self.handle_message_from_downstream(received).await {
                             error!(?e, "Error handling Job Declaration message");
                             if let LoopControl::Break = self.handle_error_action(
-                                "JobDeclarator::handle_jdp_message",
+                                "JobDeclarator::handle_message_from_downstream",
                                 &e,
                             ) {
                                 break;
@@ -387,7 +387,7 @@ impl JobDeclarator {
 
     /// Dispatches what the fan-in channel delivered: a single JDP message, or a shutdown error
     /// once the channel is closed.
-    async fn handle_jdp_message(
+    async fn handle_message_from_downstream(
         &mut self,
         received: Result<DownstreamJobDeclarationMessage, RecvError>,
     ) -> JDSResult<(), error::JobDeclarator> {
