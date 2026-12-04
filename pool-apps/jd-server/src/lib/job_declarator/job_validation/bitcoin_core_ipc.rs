@@ -3,7 +3,7 @@
 use crate::{
     error::JDSErrorKind,
     job_declarator::{
-        ALLOCATED_TOKEN_TIMEOUT_SECS, JANITOR_INTERVAL_SECS,
+        ACTIVE_TOKEN_TIMEOUT_SECS, JANITOR_INTERVAL_SECS,
         job_validation::{DeclareMiningJobResult, JobValidationEngine, SetCustomMiningJobResult},
     },
 };
@@ -72,7 +72,7 @@ struct DeclaredCustomJob {
     // The lowest time the declared block may carry, when Bitcoin Core told it, which takes
     // v32.x or later.
     min_ntime: Option<u32>,
-    // When the declaration was accepted, from which the janitor expires the job.
+    // When the declaration was accepted, right before its token became active.
     accepted_at: Instant,
 }
 
@@ -97,6 +97,25 @@ struct SolvableJob {
 struct DownstreamState {
     declared_custom_jobs: HashMap<JdToken, DeclaredCustomJob>,
     most_recent_success: Option<SolvableJob>,
+}
+
+impl DownstreamState {
+    /// Drops the accepted jobs whose active token has lasted its time by `now`: no
+    /// `SetCustomMiningJob` is accepted with that token any more, so nothing resolves to them.
+    fn prune_expired_jobs(&mut self, downstream_id: DownstreamId, now: Instant) {
+        let token_timeout = Duration::from_secs(ACTIVE_TOKEN_TIMEOUT_SECS);
+        self.declared_custom_jobs.retain(|token, job| {
+            let keep = now.saturating_duration_since(job.accepted_at) <= token_timeout;
+            if !keep {
+                tracing::debug!(
+                    downstream_id,
+                    token,
+                    "Removed expired declared custom job state"
+                );
+            }
+            keep
+        });
+    }
 }
 
 #[cfg_attr(not(test), hotpath::measure_all)]
@@ -468,25 +487,13 @@ impl BitcoinCoreIPCEngine {
         let janitor_cancellation = cancellation_token.clone();
         tokio::spawn(async move {
             let janitor_interval = Duration::from_secs(JANITOR_INTERVAL_SECS);
-            let token_timeout = Duration::from_secs(ALLOCATED_TOKEN_TIMEOUT_SECS);
             loop {
                 tokio::select! {
                     _ = janitor_cancellation.cancelled() => break,
                     _ = tokio::time::sleep(janitor_interval) => {
                         let now = Instant::now();
                         janitor_downstream_states.for_each_mut(|downstream_id, state| {
-                            state.declared_custom_jobs.retain(|token, job| {
-                                let keep = now.saturating_duration_since(job.accepted_at)
-                                    <= token_timeout;
-                                if !keep {
-                                    tracing::debug!(
-                                        downstream_id,
-                                        token,
-                                        "Removed expired declared custom job state"
-                                    );
-                                }
-                                keep
-                            });
+                            state.prune_expired_jobs(downstream_id, now);
                         });
                     }
                 }
@@ -1158,6 +1165,28 @@ mod tests {
             newer.solved_block(0, &solution).is_none(),
             "a job that passes every PushSolution field check but was not solved"
         );
+    }
+
+    // An accepted job goes once its active token has lasted its time, and the job a solved
+    // block is rebuilt from stays.
+    #[test]
+    fn an_accepted_job_expires_with_its_active_token() {
+        let mut state = DownstreamState {
+            most_recent_success: Some(accepted_job(1)),
+            ..Default::default()
+        };
+        let accepted_at = Instant::now();
+        let mut job = accepted_job(1).job;
+        job.accepted_at = accepted_at;
+        state.declared_custom_jobs.insert(10, job);
+        let token_timeout = Duration::from_secs(ACTIVE_TOKEN_TIMEOUT_SECS);
+
+        state.prune_expired_jobs(7, accepted_at + token_timeout);
+        assert!(state.declared_custom_jobs.contains_key(&10));
+
+        state.prune_expired_jobs(7, accepted_at + token_timeout + Duration::from_secs(1));
+        assert!(state.declared_custom_jobs.is_empty());
+        assert!(state.most_recent_success.is_some());
     }
 
     // Two declarations a client makes under one request id, each with its own token, are kept
