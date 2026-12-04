@@ -92,7 +92,8 @@ Prefix updates follow job boundaries. If a change is processed before subscripti
 the subscribe response includes it. Otherwise, tProxy sends `mining.set_extranonce`
 immediately before the first delivered job using that prefix. During setup, it caches
 the transition instead of disconnecting immediately. The miner must announce support
-with `mining.extranonce.subscribe` before that job is delivered; without support,
+before that job is delivered, with either `mining.extranonce.subscribe` or the
+`subscribe-extranonce` extension of `mining.configure`; without support,
 tProxy disconnects rather than advertising work with an unknown prefix. There is no
 additional capability-negotiation timeout.
 
