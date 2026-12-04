@@ -190,7 +190,12 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
         // validate job
         let result = self
             .job_validator
-            .handle_declare_mining_job(client_id, msg.clone(), None)
+            .handle_declare_mining_job(
+                client_id,
+                msg.clone(),
+                None,
+                &self.coinbase_reward_script.script_pubkey(),
+            )
             .await;
         // Read once, so what this answer is tagged with and what the waiting declarations are
         // compared against below are the same tip.
@@ -367,6 +372,7 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
                 client_id,
                 pending.declare_mining_job.clone(),
                 Some(supplied),
+                &self.coinbase_reward_script.script_pubkey(),
             )
             .await;
         let latest_prev_hash = self.job_validator.latest_prev_hash();
