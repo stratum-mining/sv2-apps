@@ -21,6 +21,10 @@ pub enum BitcoinCoreSv2JDPError {
     /// `getTransactionsByWitnessID` answered a list of a different length than it was asked for,
     /// leaving no way to match its elements back to the requested wtxids.
     UnexpectedTransactionLookupLength { requested: usize, answered: usize },
+    /// The `getblockheader` RPC did not tell the median-time-past, carrying its reply. Bitcoin
+    /// Core answers `null` when its `-rpcwhitelist` does not allow the method to the empty user
+    /// name the request is made with.
+    MedianTimePastUnavailable(String),
     /// Readiness signal receiver was dropped before bootstrap completed.
     ReadinessSignalFailed,
     /// The cancellation token fired before bootstrap completed.

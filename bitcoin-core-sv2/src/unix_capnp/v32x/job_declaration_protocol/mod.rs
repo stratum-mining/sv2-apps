@@ -15,10 +15,11 @@ use bitcoin_capnp_types::{
         block_template::Client as BlockTemplateIpcClient, mining::Client as MiningIpcClient,
     },
     proxy_capnp::{thread::Client as ThreadIpcClient, thread_map::Client as ThreadMapIpcClient},
+    rpc_capnp::rpc::Client as RpcIpcClient,
 };
 use bitcoin_capnp_types_v32 as bitcoin_capnp_types;
 use std::{cell::RefCell, path::Path, rc::Rc, time::Duration};
-use stratum_core::bitcoin::{block::Header, consensus::deserialize};
+use stratum_core::bitcoin::{BlockHash, block::Header, consensus::deserialize};
 use tokio::net::UnixStream;
 use tokio_util::compat::*;
 pub use tokio_util::sync::CancellationToken;
@@ -38,7 +39,9 @@ mod monitors;
 ///
 /// The instance bootstraps its chain-tip state from the header of Bitcoin Core's current block
 /// template before accepting requests. It then spawns a background monitor task that refreshes
-/// that state whenever `waitNext` reports a new template.
+/// that state whenever `waitNext` reports a new template. Whenever the chain tip changes, it also
+/// asks Bitcoin Core's `getblockheader` RPC for the tip's median-time-past, which is where the
+/// `min_ntime` of a `JdResponse::Success` comes from.
 ///
 /// Incoming [`JdRequest::DeclareMiningJob`] requests are validated by:
 /// - Asking Bitcoin Core for the declared transactions via `getTransactionsByWitnessID`
@@ -59,9 +62,12 @@ pub struct BitcoinCoreSv2JDP {
     thread_ipc_client: ThreadIpcClient,
     submit_block_thread_ipc_client: ThreadIpcClient,
     mining_ipc_client: MiningIpcClient,
+    rpc_ipc_client: RpcIpcClient,
     current_template_ipc_client: Rc<RefCell<BlockTemplateIpcClient>>,
     cancellation_token: CancellationToken,
     next_block_header: Rc<RefCell<Option<Header>>>,
+    // The lowest time the block `next_block_header` describes may carry.
+    next_block_min_time: Rc<RefCell<Option<u32>>>,
     incoming_requests: Receiver<JdRequest>,
 }
 
@@ -136,8 +142,9 @@ impl BitcoinCoreSv2JDP {
         info!("IPC execution thread client successfully created.");
 
         // A dedicated IPC execution thread for `submitBlock`, so a solved block never queues
-        // behind the chain-tip monitor's header refresh, the one request on the shared thread
-        // that can be in flight alongside it.
+        // behind the chain-tip monitor's refresh (the template header and, on a new chain tip,
+        // the `getblockheader` RPC), the requests on the shared thread that can be in flight
+        // alongside it.
         let submit_block_thread_request = thread_map.make_thread_request();
         // Stop waiting once cancelled (`None`); the second `?` is the request's own error.
         let submit_block_thread_response = cancellation_token
@@ -160,6 +167,18 @@ impl BitcoinCoreSv2JDP {
             .await
             .ok_or(BitcoinCoreSv2JDPError::BootstrapCancelled)??;
         let mining_ipc_client: MiningIpcClient = mining_client_response.get()?.get_result()?;
+
+        let mut rpc_client_request = bootstrap_client.make_rpc_request();
+        rpc_client_request
+            .get()
+            .get_context()?
+            .set_thread(thread_ipc_client.clone());
+        // Stop waiting once cancelled (`None`); the second `?` is the request's own error.
+        let rpc_client_response = cancellation_token
+            .run_until_cancelled(rpc_client_request.send().promise)
+            .await
+            .ok_or(BitcoinCoreSv2JDPError::BootstrapCancelled)??;
+        let rpc_ipc_client: RpcIpcClient = rpc_client_response.get()?.get_result()?;
 
         let mut template_ipc_client_request = mining_ipc_client.create_new_block_request();
         template_ipc_client_request
@@ -210,9 +229,11 @@ impl BitcoinCoreSv2JDP {
             thread_ipc_client,
             submit_block_thread_ipc_client,
             mining_ipc_client,
+            rpc_ipc_client,
             current_template_ipc_client: Rc::new(RefCell::new(template_ipc_client)),
             cancellation_token,
             next_block_header: Rc::new(RefCell::new(None)),
+            next_block_min_time: Rc::new(RefCell::new(None)),
             incoming_requests,
         };
 
@@ -348,7 +369,8 @@ impl BitcoinCoreSv2JDP {
         }
     }
 
-    /// Fetches the header of Bitcoin Core's current block template into `next_block_header`.
+    /// Fetches the header of Bitcoin Core's current block template into `next_block_header`, and
+    /// the lowest time that block may carry into `next_block_min_time` when the chain tip changed.
     ///
     /// Only the header is fetched. The parameters a declaration is validated against all live in
     /// it, and the transactions the rest of the template carries are of no use here: a declaration
@@ -379,9 +401,49 @@ impl BitcoinCoreSv2JDP {
         let header: Header = deserialize(&header_bytes)
             .map_err(BitcoinCoreSv2JDPError::FailedToDeserializeBlockHeader)?;
 
+        let chain_tip_changed = self
+            .next_block_header
+            .borrow()
+            .is_none_or(|current| current.prev_blockhash != header.prev_blockhash);
+        if chain_tip_changed {
+            let min_time = self.min_time_after(header.prev_blockhash).await?;
+            // Nothing awaits between the two, so a declaration never sees one without the other.
+            *self.next_block_min_time.borrow_mut() = Some(min_time);
+        }
         *self.next_block_header.borrow_mut() = Some(header);
 
         Ok(())
+    }
+
+    /// Asks Bitcoin Core's `getblockheader` RPC for the lowest time the block following
+    /// `prev_hash` may carry: one second past the median-time-past it reports for `prev_hash`.
+    ///
+    /// Bitcoin Core not telling is an error, like any other request it does not answer.
+    async fn min_time_after(&self, prev_hash: BlockHash) -> Result<u32, BitcoinCoreSv2JDPError> {
+        let mut execute_rpc_request = self.rpc_ipc_client.execute_rpc_request();
+        let mut params = execute_rpc_request.get();
+        params
+            .reborrow()
+            .get_context()?
+            .set_thread(self.thread_ipc_client.clone());
+        // JSON-RPC 2.0, so that an error comes back in the reply instead of as an exception.
+        params.set_request(format!(
+            r#"{{"jsonrpc":"2.0","id":0,"method":"getblockheader","params":["{prev_hash}"]}}"#
+        ));
+        params.set_uri("/");
+        params.set_user("");
+        let response = execute_rpc_request.send().promise.await?;
+        let reply = response.get()?.get_result()?.as_bytes();
+
+        serde_json::from_slice::<serde_json::Value>(reply)
+            .ok()
+            .and_then(|reply| reply["result"]["mediantime"].as_u64())
+            .and_then(|median_time_past| u32::try_from(median_time_past).ok()?.checked_add(1))
+            .ok_or_else(|| {
+                BitcoinCoreSv2JDPError::MedianTimePastUnavailable(
+                    String::from_utf8_lossy(reply).into_owned(),
+                )
+            })
     }
 
     /// Processes a single job declaration request and dispatches to the appropriate handler.

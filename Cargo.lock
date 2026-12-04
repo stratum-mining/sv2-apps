@@ -1285,6 +1285,7 @@ dependencies = [
  "bitcoin-capnp-types 0.1.2",
  "bitcoin-capnp-types 0.2.1",
  "bitcoin-capnp-types 0.3.0",
+ "serde_json",
  "stratum-core",
  "tokio",
  "tokio-util",
