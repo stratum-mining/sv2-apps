@@ -30,7 +30,7 @@ use stratum_apps::{
     bitcoin_core_sv2::CancellationToken,
     sync::SharedMap,
     task_manager::TaskManager,
-    utils::types::{DownstreamId, JdToken},
+    utils::types::{DownstreamId, JdToken, RequestId},
 };
 use tracing::debug;
 
@@ -43,6 +43,10 @@ pub struct AllocatedTokenData {
     pub owner: DownstreamId,
     /// The identity the token was allocated under.
     pub user_identity: String,
+    /// The `request_id` of the declaration made with the token, once there is one. A token
+    /// backs one declaration: it ends with that declaration's answer, or stays with it while it
+    /// waits for transactions.
+    pub declared_as: Option<RequestId>,
 }
 
 /// Data associated with an active token.
@@ -96,6 +100,7 @@ impl TokenManager {
                 allocated_at: Instant::now(),
                 owner: downstream_id,
                 user_identity,
+                declared_as: None,
             },
         );
         token
@@ -106,10 +111,22 @@ impl TokenManager {
         self.allocated_tokens.remove(&token);
     }
 
-    /// Checks if a token is allocated.
-    pub fn is_allocated(&self, token: JdToken, downstream_id: DownstreamId) -> bool {
+    /// Whether the declaration `request_id` of `downstream_id` is the one `token` backs.
+    ///
+    /// The first declaration made with a token allocated to `downstream_id` claims it, and from
+    /// then on the token backs that declaration alone: `false` for any other `request_id`, as
+    /// for a token that is not allocated to `downstream_id`.
+    pub fn claim_for_declaration(
+        &self,
+        token: JdToken,
+        downstream_id: DownstreamId,
+        request_id: RequestId,
+    ) -> bool {
         self.allocated_tokens
-            .with(&token, |data| data.owner == downstream_id)
+            .with_mut(&token, |data| {
+                data.owner == downstream_id
+                    && *data.declared_as.get_or_insert(request_id) == request_id
+            })
             .unwrap_or(false)
     }
 
