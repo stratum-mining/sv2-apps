@@ -54,4 +54,4 @@ A JDC may allocate tokens under different identities, e.g. one per Mining channe
 
 Malformed, unknown, expired, wrong-owner, identity-mismatched, or already consumed tokens are rejected with `invalid-mining-job-token`.
 
-Allocated and active tokens are periodically removed by a janitor task after their configured timeouts. When a downstream disconnects, both allocated and active tokens owned by that downstream are removed immediately.
+Allocated and active tokens are periodically removed by a janitor task after their configured timeouts. An active token stops being accepted as soon as its timeout has passed, whether or not the janitor has removed it yet. When a downstream disconnects, both allocated and active tokens owned by that downstream are removed immediately.

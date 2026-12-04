@@ -167,9 +167,15 @@ impl TokenManager {
     }
 
     /// Returns the allocated token, owning downstream, and bound identity that correspond to
-    /// an active token. Returns `None` if the active token is not found.
+    /// an active token. Returns `None` if the active token is not found, or if it was activated
+    /// longer ago than an active token lasts: the janitor only removes it some time after that.
     pub fn allocated_from_active(&self, active_token: JdToken) -> Option<ActiveTokenData> {
-        let mapped = self.active_tokens.with(&active_token, |data| data.clone());
+        let mapped = self
+            .active_tokens
+            .with(&active_token, |data| data.clone())
+            .filter(|data| {
+                data.activated_at.elapsed() <= Duration::from_secs(ACTIVE_TOKEN_TIMEOUT_SECS)
+            });
         debug!(
             active_token,
             mapped_allocated_token = mapped.as_ref().map(|data| data.allocated_token),
@@ -265,5 +271,26 @@ impl TokenManager {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_active_token_is_not_found_once_it_has_lasted_its_time() {
+        let token_manager =
+            TokenManager::new(CancellationToken::new(), Arc::new(TaskManager::new()));
+        let allocated = token_manager.allocate(0, "identity".to_string());
+        let active = token_manager.activate(allocated, 0).unwrap();
+        assert!(token_manager.allocated_from_active(active).is_some());
+
+        // Still in the map, as it is until the janitor's next pass.
+        let timeout = Duration::from_secs(ACTIVE_TOKEN_TIMEOUT_SECS);
+        token_manager.active_tokens.with_mut(&active, |data| {
+            data.activated_at = Instant::now() - timeout - Duration::from_secs(1);
+        });
+        assert!(token_manager.allocated_from_active(active).is_none());
     }
 }
