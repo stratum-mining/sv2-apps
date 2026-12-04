@@ -277,6 +277,9 @@ impl<E: Clone + Display> UpstreamSelector<E> {
     /// [`PROBE_DEADLINE`], and `generation`'s fallback reaches it when that ends the probe first.
     /// The connections `probe` opens are expected to close on `cancellation_token`, which ends the
     /// probe otherwise.
+    ///
+    /// An error `probe` returns counts as a failure of that upstream and is only logged, with its
+    /// `Display`.
     pub fn start_probe<F, Fut, R>(
         &self,
         task_manager: &TaskManager,
@@ -287,7 +290,7 @@ impl<E: Clone + Display> UpstreamSelector<E> {
         E: Send + 'static,
         F: FnMut(E, FallbackCoordinator) -> Fut + Send + 'static,
         Fut: Future<Output = Result<(), R>> + Send,
-        R: Debug + Send,
+        R: Display + Send,
     {
         let upstreams = self.clone();
         let generation_coordinator = generation.clone();
@@ -308,7 +311,7 @@ impl<E: Clone + Display> UpstreamSelector<E> {
     where
         F: FnMut(E, FallbackCoordinator) -> Fut,
         Fut: Future<Output = Result<(), R>>,
-        R: Debug,
+        R: Display,
     {
         loop {
             let next = self.lock().next_probe(Instant::now());
@@ -338,7 +341,7 @@ impl<E: Clone + Display> UpstreamSelector<E> {
                 }
                 Ok(Err(error)) => {
                     warn!(
-                        "Upstream {} ({entry}) did not answer the probe: {error:?}",
+                        "Upstream {} ({entry}) did not answer the probe: {error}",
                         rank + 1
                     )
                 }
@@ -791,7 +794,7 @@ mod tests {
                     if first {
                         std::future::pending::<()>().await;
                     }
-                    Ok::<(), ()>(())
+                    Ok::<(), &str>(())
                 }
             })
             .await;
@@ -846,7 +849,7 @@ mod tests {
                     closed.store(true, Ordering::Relaxed);
                 }));
                 _ = opened_sender.send(());
-                std::future::pending::<Result<(), ()>>()
+                std::future::pending::<Result<(), &str>>()
             },
         );
         opened.recv().await.expect("the probe runs");
