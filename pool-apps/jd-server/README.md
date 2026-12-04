@@ -46,7 +46,7 @@ Allocated tokens are created when a JDC requests a mining job token. The token i
 
 An allocated token backs one declaration. While a `DeclareMiningJob` waits for transactions, another `DeclareMiningJob` with its token, or with its `request_id` and any token, is refused with `invalid-mining-job-token`, and the one waiting stays as it is with its token. A declaration whose token is gone by the time its `ProvideMissingTransactions.Success` arrives is refused the same way, without being validated again.
 
-The `JobDeclarator` keeps a declaration while it waits for transactions. The `JobValidationEngine` keeps only the declarations it accepted, each under the allocated token it was made with, so two declarations never share state because their `request_id`s are equal.
+The `JobDeclarator` keeps a declaration while it waits for transactions. The `JobValidationEngine` keeps only the declarations it accepted, each under the allocated token it was made with, so two declarations never share state because their `request_id`s are equal. An accepted declaration is kept as long as its active token lasts, and goes with it. The exception is each downstream's most recent accepted declaration, which stays, with its transactions, until a newer one replaces it or the downstream disconnects: a `PushSolution` is rebuilt from it.
 
 When `DeclareMiningJob` is successfully validated, the allocated token is removed from the allocated-token set and a new active token is created. The allocated token value is retained only as an internal lookup key: when `SetCustomMiningJob` later presents the active token, the `JobDeclarator` maps it back to the original allocated token value so the `JobValidationEngine` can find the stored declaration.
 
