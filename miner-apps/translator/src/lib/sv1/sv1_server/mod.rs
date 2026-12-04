@@ -826,10 +826,7 @@ impl Sv1Server {
         self.clone()
             .handle_request(Some(downstream_id), downstream_message)
             .await
-            .map_err(|e| {
-                error!("Down: Error handling downstream message: {:?}", e);
-                e.with_sv1_downstream_context(downstream_id)
-            })
+            .inspect_err(|e| error!("Down: Error handling downstream message: {:?}", e))
     }
 
     /// Queues `response` to the miner.

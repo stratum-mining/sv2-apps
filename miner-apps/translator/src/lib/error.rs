@@ -121,18 +121,6 @@ where
             _owner: PhantomData,
         }
     }
-
-    /// Attaches a downstream to an error built without connection context, such as the sv1 errors
-    /// `From` produces for the `IsServerAsync::Error` type. Used on the `handle_request` call site
-    /// in `Sv1Server`, where a protocol violation should drop that miner instead of only being
-    /// logged. Actions chosen explicitly (fallback, shutdown) are left alone.
-    pub fn with_sv1_downstream_context(mut self, downstream_id: DownstreamId) -> Self {
-        if matches!(&self.kind, TproxyErrorKind::SV1Error(_)) && matches!(self.action, Action::Log)
-        {
-            self.action = Action::Disconnect(downstream_id);
-        }
-        self
-    }
 }
 
 impl<O> TproxyError<O>
@@ -482,12 +470,6 @@ impl From<SetDifficulty> for TproxyErrorKind {
 impl From<sv1_api::error::Error> for TproxyErrorKind {
     fn from(e: sv1_api::error::Error) -> Self {
         TproxyErrorKind::SV1Error(e)
-    }
-}
-
-impl From<sv1_api::error::Error> for TproxyError<Sv1Server> {
-    fn from(e: sv1_api::error::Error) -> Self {
-        Self::log(e)
     }
 }
 
