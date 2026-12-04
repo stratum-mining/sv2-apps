@@ -4851,9 +4851,10 @@ mod tests {
                             panic!("expected setup response");
                         };
                         assert_eq!(serde_json::json!(response.id), input["id"]);
+                        let result = response.result.expect("setup must not be rejected");
                         if response.id == Some(Id::from(2u64)) {
-                            assert_eq!(response.result.as_ref().unwrap()[1], "01020304");
-                            assert_eq!(response.result.as_ref().unwrap()[2], 4);
+                            assert_eq!(result[1], "01020304");
+                            assert_eq!(result[2], 4);
                         }
                     }
                     assert!(responses.is_empty());
