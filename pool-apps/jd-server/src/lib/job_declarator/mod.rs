@@ -550,14 +550,16 @@ mod tests {
     /// Counts calls to `handle_set_custom_mining_job` so tests can tell "correctly rejected
     /// by the identity check" apart from "coincidentally failed for an unrelated reason" —
     /// e.g. a token that's never found returns the same error code via a different, earlier
-    /// branch, without the identity comparison ever running. Counts `cleanup_declaration` calls
-    /// too, so a test can tell a refusal reached the validator. With a `declaration_gate`, a
-    /// declaration waits in the validator for a permit, as it waits for a node.
+    /// branch, without the identity comparison ever running. Counts `handle_declare_mining_job`
+    /// calls too, so a test can tell whether a declaration reached the validator. With a
+    /// `declaration_gate`, a declaration waits in the validator for a permit, as it waits for a
+    /// node. With `missing_transactions`, every declaration is answered as missing some.
     #[derive(Default)]
     struct CountingEngine {
         handle_set_custom_mining_job_calls: AtomicUsize,
-        cleanup_declaration_calls: AtomicUsize,
+        handle_declare_mining_job_calls: AtomicUsize,
         declaration_gate: Option<tokio::sync::Semaphore>,
+        missing_transactions: bool,
     }
 
     #[async_trait::async_trait]
@@ -572,7 +574,13 @@ mod tests {
             if let Some(gate) = &self.declaration_gate {
                 gate.acquire().await.expect("gate stays open").forget();
             }
-            DeclareMiningJobResult::Success
+            self.handle_declare_mining_job_calls
+                .fetch_add(1, Ordering::SeqCst);
+            if self.missing_transactions {
+                DeclareMiningJobResult::MissingTransactions(Vec::new())
+            } else {
+                DeclareMiningJobResult::Success
+            }
         }
 
         async fn handle_push_solution(
@@ -595,16 +603,6 @@ mod tests {
         }
 
         fn cleanup_downstream(&self, _downstream_id: DownstreamId) {}
-
-        fn cleanup_declaration(
-            &self,
-            _downstream_id: DownstreamId,
-            _request_id: RequestId,
-            _allocated_token: JdToken,
-        ) {
-            self.cleanup_declaration_calls
-                .fetch_add(1, Ordering::SeqCst);
-        }
     }
 
     fn dummy_set_custom_mining_job(
@@ -713,18 +711,17 @@ mod tests {
         );
     }
 
-    // A refusal the JDS makes without validating again releases the token and the validator's
-    // state for the declaration, and answers with the given code.
+    // A refusal the JDS makes without validating again releases the token, and answers with the
+    // given code.
     #[tokio::test]
-    async fn refusing_a_declaration_releases_its_token_and_validator_state() {
+    async fn refusing_a_declaration_releases_its_token() {
         let engine = Arc::new(CountingEngine::default());
         let jd = new_test_job_declarator(engine.clone()).await;
         let token = jd.token_manager.allocate(0, "farm_01".to_string());
 
-        let refusal = jd.refuse_declaration(0, 7, token, ERROR_CODE_DECLARE_MINING_JOB_MISSING_TXS);
+        let refusal = jd.refuse_declaration(7, token, ERROR_CODE_DECLARE_MINING_JOB_MISSING_TXS);
 
-        assert!(!jd.token_manager.is_allocated(token, 0));
-        assert_eq!(engine.cleanup_declaration_calls.load(Ordering::SeqCst), 1);
+        assert!(!jd.token_manager.claim_for_declaration(token, 0, 7));
         match refusal {
             JobDeclarationOwned::DeclareMiningJobError(err) => {
                 assert_eq!(err.request_id, 7);
@@ -735,6 +732,139 @@ mod tests {
             }
             other => panic!("expected DeclareMiningJobError, got {other:?}"),
         }
+    }
+
+    /// A job declarator whose validator finds transactions missing in every declaration, with
+    /// client 0 registered, and what that client is sent.
+    async fn job_declarator_missing_transactions() -> (
+        JobDeclarator,
+        Arc<CountingEngine>,
+        Receiver<JobDeclarationMessage>,
+    ) {
+        let engine = Arc::new(CountingEngine {
+            missing_transactions: true,
+            ..Default::default()
+        });
+        let jd = new_test_job_declarator(engine.clone()).await;
+        let (client_sender, client_inbox) = unbounded();
+        jd.job_declarator_io
+            .downstream_client_senders
+            .insert(0, client_sender);
+        jd.downstream_clients.insert(0, Downstream::disconnected(0));
+        (jd, engine, client_inbox)
+    }
+
+    fn declaration(request_id: RequestId, token: JdToken) -> DeclareMiningJobOwned {
+        DeclareMiningJobOwned {
+            request_id,
+            mining_job_token: token.to_le_bytes().to_vec().try_into().unwrap(),
+            version: 0,
+            coinbase_tx_prefix: Vec::<u8>::new().try_into().unwrap(),
+            coinbase_tx_suffix: Vec::<u8>::new().try_into().unwrap(),
+            wtxid_list: Vec::new().try_into().unwrap(),
+            excess_data: Vec::<u8>::new().try_into().unwrap(),
+        }
+    }
+
+    /// The request ids of client 0's declarations that wait for transactions, sorted.
+    fn waiting(jd: &JobDeclarator) -> Vec<RequestId> {
+        let mut waiting = jd
+            .downstream_clients
+            .with(&0, |downstream| {
+                downstream.pending_declare_mining_jobs.keys()
+            })
+            .unwrap();
+        waiting.sort();
+        waiting
+    }
+
+    /// The next message the client was sent, which has to refuse `request_id` with
+    /// `invalid-mining-job-token`.
+    fn assert_refused_for_its_token(
+        client_inbox: &Receiver<JobDeclarationMessage>,
+        request_id: RequestId,
+    ) {
+        match client_inbox.try_recv().unwrap().0 {
+            JobDeclarationOwned::DeclareMiningJobError(error) => {
+                assert_eq!(error.request_id, request_id);
+                assert_eq!(
+                    error.error_code.as_utf8_or_hex(),
+                    "invalid-mining-job-token"
+                );
+            }
+            other => panic!("expected DeclareMiningJobError, got {other:?}"),
+        }
+    }
+
+    // A token backs one declaration. While that one waits for transactions, neither its token
+    // nor its request id starts another, and it goes on waiting with its token.
+    #[tokio::test]
+    async fn a_declaration_that_waits_keeps_its_token_and_request_id_to_itself() {
+        let (mut jd, engine, client_inbox) = job_declarator_missing_transactions().await;
+        let token = jd.token_manager.allocate(0, "farm_01".to_string());
+        let other_token = jd.token_manager.allocate(0, "farm_02".to_string());
+
+        jd.handle_declare_mining_job(Some(0), declaration(1, token), None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            client_inbox.try_recv().unwrap().0,
+            JobDeclarationOwned::ProvideMissingTransactions(m) if m.request_id == 1
+        ));
+
+        // The same token under another request id, the same token and request id again, and
+        // another token under the same request id.
+        for (request_id, token) in [(2, token), (1, token), (1, other_token)] {
+            jd.handle_declare_mining_job(Some(0), declaration(request_id, token), None)
+                .await
+                .unwrap();
+            assert_refused_for_its_token(&client_inbox, request_id);
+        }
+        assert_eq!(waiting(&jd), [1]);
+        assert_eq!(
+            engine
+                .handle_declare_mining_job_calls
+                .load(Ordering::SeqCst),
+            1,
+            "a refused declaration must not reach the validator"
+        );
+        assert!(jd.token_manager.claim_for_declaration(token, 0, 1));
+
+        // The token that was refused for its request id is not spent.
+        jd.handle_declare_mining_job(Some(0), declaration(3, other_token), None)
+            .await
+            .unwrap();
+        assert_eq!(waiting(&jd), [1, 3]);
+    }
+
+    // A declaration whose token is gone by the time its transactions arrive is refused without
+    // being validated again.
+    #[tokio::test]
+    async fn a_waiting_declaration_is_not_validated_again_without_its_token() {
+        let (mut jd, engine, client_inbox) = job_declarator_missing_transactions().await;
+        let token = jd.token_manager.allocate(0, "farm_01".to_string());
+        jd.handle_declare_mining_job(Some(0), declaration(1, token), None)
+            .await
+            .unwrap();
+        client_inbox.try_recv().unwrap();
+
+        jd.token_manager.deallocate(token);
+        let answer = ProvideMissingTransactionsSuccessOwned {
+            request_id: 1,
+            transaction_list: Vec::new().try_into().unwrap(),
+        };
+        jd.handle_provide_missing_transactions_success(Some(0), answer, None)
+            .await
+            .unwrap();
+
+        assert_refused_for_its_token(&client_inbox, 1);
+        assert!(waiting(&jd).is_empty());
+        assert_eq!(
+            engine
+                .handle_declare_mining_job_calls
+                .load(Ordering::SeqCst),
+            1
+        );
     }
 
     // Shutdown lets a declaration that is waiting for the validator finish: its answer is handed
