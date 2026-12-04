@@ -216,7 +216,6 @@ impl ResponderCredentials {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as u32;
-        certificate.check_validity(now).map_err(invalid)?;
         let keypair = Keypair::from_secret_key(&Secp256k1::signing_only(), &static_private_key.0);
         let static_public_key = Secp256k1PublicKey(keypair.x_only_public_key().0);
         for authority in authorities.into_iter().flatten() {
@@ -224,6 +223,9 @@ impl ResponderCredentials {
                 .verify(&static_public_key, &authority, now)
                 .map_err(invalid)?;
         }
+        // After `verify`, so a certificate that fails both checks is reported for its signature,
+        // as an initiator would report it. Without an authority key this is the only check.
+        certificate.check_validity(now).map_err(invalid)?;
         Ok((keypair, certificate))
     }
 }
@@ -419,7 +421,24 @@ mod tests {
         };
         assert!(matches!(
             expired.check().await,
-            Err(Error::InvalidResponderCredentials(msg)) if msg.contains("valid from")
+            Err(Error::InvalidResponderCredentials(msg)) if msg.contains("valid from") && msg.contains("expired")
+        ));
+
+        // With an authority key, an expired certificate from another authority is reported for
+        // its signature, the check an initiator applies first.
+        let expired_and_foreign = ResponderCredentials::PreIssued {
+            static_private_key: static_key,
+            certificate: Certificate::sign(
+                &Secp256k1PublicKey::from(static_key),
+                &other_authority,
+                now() - 7200,
+                now() - 3600,
+            ),
+            authority_public_key: Some(AUTHORITY_PUBLIC.parse().unwrap()),
+        };
+        assert!(matches!(
+            expired_and_foreign.check().await,
+            Err(Error::InvalidResponderCredentials(msg)) if msg.contains("signature does not verify")
         ));
     }
 
