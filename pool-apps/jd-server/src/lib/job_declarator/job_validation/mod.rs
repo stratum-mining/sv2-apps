@@ -27,6 +27,13 @@ pub mod bitcoin_core_ipc;
 /// following ways:
 /// - we do not handle the `AllocateMiningJobToken` message
 /// - we handle `SetCustomMiningJob` message
+///
+/// The loops that call the async methods handle one message at a time and wait for each call
+/// to return: `handle_declare_mining_job` and `handle_push_solution` hold the JDS job
+/// declarator, and `handle_set_custom_mining_job` holds the Pool's channel manager, templates
+/// and shares included. A call that waits on a backend holds its loop for as long as it
+/// waits, and an implementation returns from its pending calls once
+/// [`JobValidationEngine::shutdown`] is called.
 #[async_trait::async_trait]
 pub trait JobValidationEngine: Send + Sync {
     /// Handles a declare mining job request.
@@ -82,10 +89,10 @@ pub trait JobValidationEngine: Send + Sync {
         None
     }
 
-    /// Performs backend-specific shutdown work.
+    /// Performs backend-specific shutdown work, which includes making the async calls still
+    /// pending return.
     ///
-    /// Default implementation is a no-op so non-threaded engines do not need to
-    /// implement custom teardown.
+    /// Default implementation is a no-op, for engines whose calls never wait.
     fn shutdown(&self) {}
 }
 

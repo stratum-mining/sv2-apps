@@ -36,7 +36,8 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
         &self,
         client_id: Option<usize>,
     ) -> Result<Vec<u16>, Self::Error> {
-        // Shutdown: client_id is always Some (set by handle_jdp_message); None indicates a bug.
+        // Shutdown: client_id is always Some (set by handle_message_from_downstream); None
+        // indicates a bug.
         let client_id =
             client_id.ok_or_else(|| JDSError::shutdown(error::JDSErrorKind::ClientNotFound(0)))?;
         // Disconnect: downstream may have been cleaned up between message dispatch and handling.

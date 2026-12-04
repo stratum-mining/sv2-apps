@@ -10,7 +10,7 @@ use crate::{
         aggregated_upstream_user_identity, tlv_user_identity_from_sv1_worker_name,
     },
 };
-use async_channel::{Receiver, Sender};
+use async_channel::{Receiver, RecvError, Sender};
 use max_target::{MAX_TARGET_GRACE_PERIOD, UpstreamMaxTarget};
 use std::{
     sync::{Arc, OnceLock},
@@ -520,6 +520,11 @@ impl ChannelManager {
         let fallback_token = fallback_coordinator.token();
         task_manager.spawn(fallback_coordinator.track(async move {
             loop {
+                // Each message arm only receives. A handler runs in its arm's body, where a message
+                // on another channel cannot stop it, and shutdown and fallback are looked at again
+                // once it returns. A handler that waits holds both back for as long as it waits,
+                // and nothing bounds fallback's wait for this loop, so whatever a handler awaits
+                // has to be bounded.
                 tokio::select! {
                     biased;
                     _ = cancellation_token.cancelled() => {
@@ -530,10 +535,10 @@ impl ChannelManager {
                         info!("ChannelManager: fallback triggered");
                         break;
                     }
-                    res = self.clone().handle_upstream_frame() => {
-                        if let Err(e) = res {
+                    received = self.channel_manager_io.upstream_receiver.recv() => {
+                        if let Err(e) = self.clone().handle_message_from_upstream(received).await {
                             if let LoopControl::Break = self.handle_error_action(
-                                "ChannelManager::handle_upstream_frame",
+                                "ChannelManager::handle_message_from_upstream",
                                 &e,
                                 &cancellation_token,
                                 &fallback_token,
@@ -542,10 +547,10 @@ impl ChannelManager {
                             }
                         }
                     },
-                    res = self.clone().handle_downstream_message() => {
-                        if let Err(e) = res {
+                    received = self.channel_manager_io.sv1_server_receiver.recv() => {
+                        if let Err(e) = self.clone().handle_message_from_sv1_server(received).await {
                             if let LoopControl::Break = self.handle_error_action(
-                                "ChannelManager::handle_downstream_message",
+                                "ChannelManager::handle_message_from_sv1_server",
                                 &e,
                                 &cancellation_token,
                                 &fallback_token,
@@ -566,9 +571,9 @@ impl ChannelManager {
         }));
     }
 
-    /// Handles messages received from the upstream SV2 server.
+    /// Handles what the `upstream_receiver` channel delivered from the upstream SV2 server.
     ///
-    /// This method processes SV2 messages from upstream and routes them appropriately:
+    /// A closed channel is a fallback error. SV2 messages are routed appropriately:
     /// - Mining messages: Processed through the roles logic and forwarded to SV1 server
     /// - Channel responses: Handled to manage channel lifecycle
     /// - Job notifications: Converted and distributed to downstream connections
@@ -580,13 +585,11 @@ impl ChannelManager {
     /// # Returns
     /// * `Ok(())` - Message processed successfully
     /// * `Err(TproxyError)` - Error processing the message
-    async fn handle_upstream_frame(self: Arc<Self>) -> TproxyResult<(), error::ChannelManager> {
-        let mut sv2_frame = self
-            .channel_manager_io
-            .upstream_receiver
-            .recv()
-            .await
-            .map_err(TproxyError::fallback)?;
+    async fn handle_message_from_upstream(
+        self: Arc<Self>,
+        received: Result<InboundFrame, RecvError>,
+    ) -> TproxyResult<(), error::ChannelManager> {
+        let mut sv2_frame = received.map_err(TproxyError::fallback)?;
 
         let mut channel_manager: ChannelManager = (*self).clone();
         let header = sv2_frame.header();
@@ -617,9 +620,19 @@ impl ChannelManager {
         Ok(())
     }
 
-    /// Handles messages received from the downstream SV1 server.
+    /// Receives from the `sv1_server_receiver` channel and handles what it delivered, as one
+    /// turn of the channel manager loop does.
+    #[cfg(test)]
+    async fn handle_next_message_from_sv1_server(
+        self: Arc<Self>,
+    ) -> TproxyResult<(), error::ChannelManager> {
+        let received = self.channel_manager_io.sv1_server_receiver.recv().await;
+        self.handle_message_from_sv1_server(received).await
+    }
+
+    /// Handles what the `sv1_server_receiver` channel delivered from the downstream SV1 server.
     ///
-    /// This method processes requests from the SV1 server, primarily:
+    /// A closed channel is a shutdown error. Requests from the SV1 server are primarily:
     /// - OpenExtendedMiningChannel: Sets up new SV2 channels for downstream connections
     /// - SubmitSharesExtended: Processes share submissions from miners
     ///
@@ -633,13 +646,11 @@ impl ChannelManager {
     /// # Returns
     /// * `Ok(())` - Message processed successfully
     /// * `Err(TproxyError)` - Error processing the message
-    async fn handle_downstream_message(self: Arc<Self>) -> TproxyResult<(), error::ChannelManager> {
-        let (message, sv1_worker_name) = self
-            .channel_manager_io
-            .sv1_server_receiver
-            .recv()
-            .await
-            .map_err(TproxyError::shutdown)?;
+    async fn handle_message_from_sv1_server(
+        self: Arc<Self>,
+        received: Result<(MiningOwned, Option<String>), RecvError>,
+    ) -> TproxyResult<(), error::ChannelManager> {
+        let (message, sv1_worker_name) = received.map_err(TproxyError::shutdown)?;
         match message {
             MiningOwned::OpenExtendedMiningChannel(m) => {
                 let mut open_channel_msg = m.clone();
@@ -1648,7 +1659,11 @@ mod tests {
             .await
             .unwrap();
 
-        manager.clone().handle_downstream_message().await.unwrap();
+        manager
+            .clone()
+            .handle_next_message_from_sv1_server()
+            .await
+            .unwrap();
 
         // The pre-open UpdateChannel must be dropped before reaching upstream.
         assert!(upstream_receiver.try_recv().is_err());
@@ -1863,7 +1878,11 @@ mod tests {
             .send((MiningOwned::CloseChannel(close_channel(7)), None))
             .await
             .unwrap();
-        manager.clone().handle_downstream_message().await.unwrap();
+        manager
+            .clone()
+            .handle_next_message_from_sv1_server()
+            .await
+            .unwrap();
 
         assert!(io.upstream_receiver.try_recv().is_ok());
         assert!(!manager.share_sequence_counters.contains_key(&7));
@@ -1887,7 +1906,11 @@ mod tests {
             .send((MiningOwned::CloseChannel(close_channel(42)), None))
             .await
             .unwrap();
-        manager.clone().handle_downstream_message().await.unwrap();
+        manager
+            .clone()
+            .handle_next_message_from_sv1_server()
+            .await
+            .unwrap();
 
         assert!(!manager.extended_channels.contains_key(&42));
         assert_eq!(manager.next_share_sequence_number(42), 2);
@@ -1941,7 +1964,11 @@ mod tests {
             .send((MiningOwned::CloseChannel(close_channel(8)), None))
             .await
             .unwrap();
-        manager.clone().handle_downstream_message().await.unwrap();
+        manager
+            .clone()
+            .handle_next_message_from_sv1_server()
+            .await
+            .unwrap();
         // The group still has a live member.
         assert!(
             manager
@@ -1954,7 +1981,11 @@ mod tests {
             .send((MiningOwned::CloseChannel(close_channel(9)), None))
             .await
             .unwrap();
-        manager.clone().handle_downstream_message().await.unwrap();
+        manager
+            .clone()
+            .handle_next_message_from_sv1_server()
+            .await
+            .unwrap();
         assert!(!manager.group_channels.contains_key(&100));
     }
 
@@ -1977,7 +2008,11 @@ mod tests {
             .send((MiningOwned::CloseChannel(close_channel(42)), None))
             .await
             .unwrap();
-        manager.clone().handle_downstream_message().await.unwrap();
+        manager
+            .clone()
+            .handle_next_message_from_sv1_server()
+            .await
+            .unwrap();
 
         assert!(
             manager
@@ -2020,7 +2055,7 @@ mod tests {
                 .unwrap();
             downstream_handler
                 .clone()
-                .handle_downstream_message()
+                .handle_next_message_from_sv1_server()
                 .await
                 .unwrap();
             manager
@@ -2048,7 +2083,7 @@ mod tests {
                     .unwrap();
                 downstream_handler
                     .clone()
-                    .handle_downstream_message()
+                    .handle_next_message_from_sv1_server()
                     .await
                     .unwrap();
             } else {
@@ -2087,7 +2122,11 @@ mod tests {
                 .send((open_channel_request(cycle + 1, 6), None))
                 .await
                 .unwrap();
-            manager.clone().handle_downstream_message().await.unwrap();
+            manager
+                .clone()
+                .handle_next_message_from_sv1_server()
+                .await
+                .unwrap();
             let Ok(MiningOwned::OpenExtendedMiningChannelSuccess(success)) =
                 io.sv1_server_receiver.try_recv()
             else {
@@ -2102,7 +2141,11 @@ mod tests {
                 ))
                 .await
                 .unwrap();
-            manager.clone().handle_downstream_message().await.unwrap();
+            manager
+                .clone()
+                .handle_next_message_from_sv1_server()
+                .await
+                .unwrap();
             drain(&io.upstream_receiver);
             drain(&io.sv1_server_receiver);
         }
@@ -2306,7 +2349,7 @@ mod tests {
                 .unwrap();
             downstream_handler
                 .clone()
-                .handle_downstream_message()
+                .handle_next_message_from_sv1_server()
                 .await
                 .unwrap();
         }
@@ -3085,7 +3128,7 @@ mod tests {
             .await
             .unwrap();
         Arc::new(submission_manager)
-            .handle_downstream_message()
+            .handle_next_message_from_sv1_server()
             .await
             .unwrap();
         let frame = from_manager
@@ -3340,5 +3383,91 @@ mod tests {
                 0
             );
         }
+    }
+
+    // The loop handles a message it took off a channel to the end, even while the handler waits
+    // and the other channel has a message ready.
+    #[tokio::test]
+    async fn loop_finishes_a_waiting_handler_when_the_other_channel_is_ready() {
+        // The upstream's queue is full, so forwarding to it has to wait.
+        let (upstream_sender, upstream_outbox) = async_channel::bounded(1);
+        let (upstream_inbound_sender, upstream_receiver) = unbounded();
+        let (sv1_server_sender, sv1_server_inbox) = unbounded();
+        let (downstream_sender, sv1_server_receiver) = unbounded();
+        let frame = |channel_id| {
+            OutboundFrame::from_message(AnyMessageOwned::Mining(MiningOwned::CloseChannel(
+                close_channel(channel_id),
+            )))
+            .unwrap()
+        };
+        upstream_sender.send(frame(0)).await.unwrap();
+
+        let manager = ChannelManager::new(
+            upstream_sender,
+            upstream_receiver,
+            sv1_server_sender,
+            sv1_server_receiver,
+            vec![],
+            vec![],
+            TproxyMode::NonAggregated,
+            None,
+            #[cfg(feature = "monitoring")]
+            true,
+        );
+        for channel_id in [7, 9] {
+            manager
+                .extended_channels
+                .insert(channel_id, test_extended_channel(channel_id));
+        }
+        let manager = Arc::new(manager);
+        manager
+            .clone()
+            .run_channel_manager_tasks(
+                CancellationToken::new(),
+                FallbackCoordinator::new(),
+                Arc::new(TaskManager::new()),
+            )
+            .await;
+
+        downstream_sender
+            .send((MiningOwned::CloseChannel(close_channel(7)), None))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !downstream_sender.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the loop never took the message off its queue");
+        use stratum_apps::stratum_core::codec_sv2::EncodableFrame as _;
+        let frame = frame(9);
+        let mut encoded = vec![0; frame.encoded_length()];
+        frame.encode_into(&mut encoded).unwrap();
+        upstream_inbound_sender
+            .send(InboundFrame::from_bytes(encoded.into()).unwrap())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // Make room for the message that is waiting to be forwarded.
+        upstream_outbox.recv().await.unwrap();
+        let wait = Duration::from_secs(5);
+        tokio::time::timeout(wait, upstream_outbox.recv())
+            .await
+            .expect("the message taken from the SV1 server was never forwarded")
+            .unwrap();
+        tokio::time::timeout(wait, async {
+            while manager.extended_channels.contains_key(&9) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the upstream's message was never handled");
+        let forwarded = tokio::time::timeout(wait, sv1_server_inbox.recv())
+            .await
+            .expect("the upstream's message never reached the SV1 server")
+            .unwrap();
+        assert!(matches!(forwarded, MiningOwned::CloseChannel(m) if m.channel_id == 9));
     }
 }

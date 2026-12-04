@@ -13,7 +13,7 @@ use crate::{
     error::{JDSResult, LoopControl},
     io_task::spawn_io_tasks,
 };
-use async_channel::{Receiver, Sender, unbounded};
+use async_channel::{Receiver, RecvError, Sender, unbounded};
 use std::{
     collections::HashSet,
     sync::Arc,
@@ -417,14 +417,17 @@ impl Downstream {
             let mut self_clone_1 = self.clone();
             let self_clone_2 = self.clone();
             loop {
+                // Each message arm only receives. A handler runs in its arm's body, where a message
+                // on another channel cannot stop it, and shutdown is looked at again once it
+                // returns.
                 tokio::select! {
                     _ = cancellation_token.cancelled() => {
                         info!("Downstream {downstream_id}: cancellation token triggered");
                         break;
                     }
 
-                    res = self_clone_1.handle_message_from_downstream() => {
-                        if let Err(e) = res {
+                    received = self.downstream_io.from_downstream_receiver.recv() => {
+                        if let Err(e) = self_clone_1.handle_message_from_downstream(received).await {
                             error!(?e, "Error handling downstream message for {downstream_id}");
                             if let LoopControl::Break = self.handle_error_action(
                                 "Downstream::handle_message_from_downstream",
@@ -434,11 +437,11 @@ impl Downstream {
                             }
                         }
                     }
-                    res = self_clone_2.handle_job_declarator_message() => {
-                        if let Err(e) = res {
+                    received = self.downstream_io.from_job_declarator_receiver.recv() => {
+                        if let Err(e) = self_clone_2.handle_message_from_job_declarator(received).await {
                             error!(?e, "Error handling job declarator message for {downstream_id}");
                             if let LoopControl::Break = self.handle_error_action(
-                                "Downstream::handle_job_declarator_message",
+                                "Downstream::handle_message_from_job_declarator",
                                 &e,
                             ) {
                                 break;
@@ -518,12 +521,14 @@ impl Downstream {
         Ok(())
     }
 
-    // Handles messages from the job declarator to this downstream client.
-    async fn handle_job_declarator_message(&self) -> JDSResult<(), error::Downstream> {
-        let receiver = &self.downstream_io.from_job_declarator_receiver;
-
+    // Handles what the job declarator's channel delivered for this downstream client. A closed
+    // channel disconnects the client.
+    async fn handle_message_from_job_declarator(
+        &self,
+        received: Result<JobDeclarationMessage, RecvError>,
+    ) -> JDSResult<(), error::Downstream> {
         // todo: handle tlv fields?
-        let (msg, _tlv_fields) = match receiver.recv().await {
+        let (msg, _tlv_fields) = match received {
             Ok(msg) => msg,
             Err(e) => {
                 error!("Error receiving message: {:?}", e);
@@ -547,14 +552,14 @@ impl Downstream {
         Ok(())
     }
 
-    // Handles messages from this downstream client.
-    async fn handle_message_from_downstream(&mut self) -> JDSResult<(), error::Downstream> {
-        let mut sv2_frame = self
-            .downstream_io
-            .from_downstream_receiver
-            .recv()
-            .await
-            .map_err(|e| error::JDSError::disconnect(e, self.downstream_id))?;
+    // Handles what this downstream client's channel delivered. A closed channel disconnects the
+    // client.
+    async fn handle_message_from_downstream(
+        &mut self,
+        received: Result<InboundFrame, RecvError>,
+    ) -> JDSResult<(), error::Downstream> {
+        let mut sv2_frame =
+            received.map_err(|e| error::JDSError::disconnect(e, self.downstream_id))?;
         let header = sv2_frame.header();
 
         match protocol_message_type(header.ext_type(), header.msg_type()) {
@@ -622,7 +627,12 @@ impl Downstream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stratum_apps::stratum_core::binary_sv2::U256Owned;
+    use stratum_apps::stratum_core::{
+        binary_sv2::U256Owned,
+        common_messages_sv2::{Protocol, SetupConnectionOwned},
+        job_declaration_sv2::{AllocateMiningJobTokenOwned, AllocateMiningJobTokenSuccessOwned},
+        parsers_sv2::JobDeclarationOwned,
+    };
 
     fn wtxid(byte: u8) -> Wtxid {
         Wtxid::from_byte_array([byte; 32])
@@ -824,5 +834,123 @@ mod tests {
             take_pending_at_other_tips(&pending, &checked_at, next_tip),
             vec![(1, 10, 1, received_at)]
         );
+    }
+
+    // A peer sends framed bytes, so a test standing in for one has to frame and serialize the
+    // message it injects.
+    //
+    // The conversion is only a no-op while this crate is built alone: built next to `pool_sv2`,
+    // the buffer pool of `stratum-core` is enabled and a frame is read from a `Slice`.
+    #[allow(clippy::useless_conversion)]
+    fn serialize_frame(message: AnyMessageOwned) -> InboundFrame {
+        use stratum_apps::stratum_core::codec_sv2::EncodableFrame as _;
+        let frame =
+            OutboundFrame::from_message(message).expect("Failed to frame the injected message");
+        let mut bytes = vec![0u8; frame.encoded_length()];
+        frame
+            .encode_into(&mut bytes)
+            .expect("Failed to serialize the injected frame");
+        InboundFrame::from_bytes(bytes.into()).expect("Injected frame is a whole frame")
+    }
+
+    // The loop handles a message it took off a channel to the end, even while the handler waits
+    // and the other channel has a message ready.
+    #[tokio::test]
+    async fn loop_finishes_a_waiting_handler_when_the_other_channel_is_ready() {
+        // The job declarator's queue is full, so forwarding to it has to wait.
+        let (to_job_declarator_sender, job_declarator_inbox) = async_channel::bounded(1);
+        let (jd_tx, from_job_declarator_receiver) = unbounded();
+        let (to_downstream_sender, downstream_outbox) = unbounded();
+        let (downstream_inbound_tx, from_downstream_receiver) = unbounded();
+
+        let message = |request_id| {
+            JobDeclarationOwned::AllocateMiningJobToken(AllocateMiningJobTokenOwned {
+                user_identifier: "".to_string().try_into().expect("empty string fits"),
+                request_id,
+            })
+        };
+        to_job_declarator_sender
+            .send((1, message(0), None, Instant::now()))
+            .await
+            .unwrap();
+
+        let downstream = Downstream {
+            negotiated_extensions: SharedLock::new(vec![]),
+            pending_declare_mining_jobs: SharedMap::new(),
+            pending_checked_at: SharedLock::new(None),
+            downstream_io: DownstreamIo {
+                to_job_declarator_sender,
+                from_job_declarator_receiver,
+                to_downstream_sender,
+                from_downstream_receiver,
+            },
+            downstream_id: 1,
+            supported_extensions: vec![],
+            required_extensions: vec![],
+            downstream_cancellation_token: CancellationToken::new(),
+        };
+        // The handshake `start` runs before it enters the loop.
+        let empty = || "".to_string().try_into().expect("empty string fits");
+        downstream_inbound_tx
+            .send(serialize_frame(AnyMessageOwned::Common(
+                SetupConnectionOwned {
+                    protocol: Protocol::JobDeclarationProtocol,
+                    min_version: 2,
+                    max_version: 2,
+                    // DECLARE_TX_DATA, which the JDS requires.
+                    flags: 1,
+                    endpoint_host: empty(),
+                    endpoint_port: 0,
+                    vendor: empty(),
+                    hardware_version: empty(),
+                    firmware: empty(),
+                    device_id: empty(),
+                }
+                .into(),
+            )))
+            .await
+            .unwrap();
+        downstream.start(Arc::new(TaskManager::new()), |_| {}).await;
+        downstream_outbox
+            .recv()
+            .await
+            .expect("SetupConnectionSuccess was sent");
+
+        downstream_inbound_tx
+            .send(serialize_frame(AnyMessageOwned::JobDeclaration(message(1))))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !downstream_inbound_tx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the loop never took the message off its queue");
+        let answer = JobDeclarationOwned::AllocateMiningJobTokenSuccess(
+            AllocateMiningJobTokenSuccessOwned {
+                request_id: 2,
+                mining_job_token: vec![].try_into().expect("empty token fits"),
+                coinbase_outputs: vec![].try_into().expect("empty outputs fit"),
+            },
+        );
+        jd_tx.send((answer, None)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // Make room for the message that is waiting to be forwarded.
+        job_declarator_inbox.recv().await.unwrap();
+        let wait = Duration::from_secs(5);
+        let (_, forwarded, _, _) = tokio::time::timeout(wait, job_declarator_inbox.recv())
+            .await
+            .expect("the message taken from the downstream was never forwarded")
+            .unwrap();
+        assert!(matches!(
+            forwarded,
+            JobDeclarationOwned::AllocateMiningJobToken(m) if m.request_id == 1
+        ));
+        tokio::time::timeout(wait, downstream_outbox.recv())
+            .await
+            .expect("the job declarator's message was never forwarded")
+            .unwrap();
     }
 }

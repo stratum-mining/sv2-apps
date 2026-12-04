@@ -5,7 +5,7 @@ use crate::{
     io_task::spawn_io_tasks,
     utils::{ReconnectRequest, UpstreamEntry},
 };
-use async_channel::{Receiver, Sender, unbounded};
+use async_channel::{Receiver, RecvError, Sender, unbounded};
 use std::{
     net::SocketAddr,
     sync::Arc,
@@ -500,14 +500,13 @@ impl Upstream {
         Ok(())
     }
 
-    /// Handles one SV2 frame received from upstream.
-    async fn handle_upstream_message(mut self) -> TproxyResult<(), error::Upstream> {
-        let mut sv2_frame = self
-            .upstream_io
-            .upstream_receiver
-            .recv()
-            .await
-            .map_err(TproxyError::fallback)?;
+    /// Handles what the `upstream_receiver` channel delivered: one SV2 frame from upstream, or a
+    /// fallback error once the channel is closed.
+    async fn handle_message_from_upstream(
+        mut self,
+        received: Result<InboundFrame, RecvError>,
+    ) -> TproxyResult<(), error::Upstream> {
+        let mut sv2_frame = received.map_err(TproxyError::fallback)?;
 
         debug!("Upstream: received frame.");
         let header = sv2_frame.header();
@@ -548,14 +547,14 @@ impl Upstream {
         Ok(())
     }
 
-    /// Handles one SV2 frame received from the channel manager and forwards it upstream.
-    async fn handle_channel_manager_message(&self) -> TproxyResult<(), error::Upstream> {
-        let sv2_frame = self
-            .upstream_io
-            .channel_manager_receiver
-            .recv()
-            .await
-            .map_err(TproxyError::shutdown)?;
+    /// Handles what the `channel_manager_receiver` channel delivered: one SV2 frame from the
+    /// channel manager, which is forwarded upstream, or a shutdown error once the channel is
+    /// closed.
+    async fn handle_message_from_channel_manager(
+        &self,
+        received: Result<OutboundFrame, RecvError>,
+    ) -> TproxyResult<(), error::Upstream> {
+        let sv2_frame = received.map_err(TproxyError::shutdown)?;
 
         debug!(
             "Upstream: sending sv2 frame from channel manager: {:?}",
@@ -584,6 +583,11 @@ impl Upstream {
         let fallback_token = fallback_coordinator.token();
         task_manager.spawn(fallback_coordinator.track(async move {
             loop {
+                // Each message arm only receives. A handler runs in its arm's body, where a message
+                // on another channel cannot stop it, and shutdown and fallback are looked at again
+                // once it returns. A handler that waits holds both back for as long as it waits,
+                // and nothing bounds fallback's wait for this loop, so whatever a handler awaits
+                // has to be bounded.
                 tokio::select! {
                     biased;
 
@@ -599,10 +603,10 @@ impl Upstream {
                         break;
                     }
 
-                    res = self.clone().handle_upstream_message() => {
-                        if let Err(e) = res {
+                    received = self.upstream_io.upstream_receiver.recv() => {
+                        if let Err(e) = self.clone().handle_message_from_upstream(received).await {
                             if let LoopControl::Break = self.handle_error_action(
-                                "Upstream::handle_upstream_message",
+                                "Upstream::handle_message_from_upstream",
                                 &e,
                                 &cancellation_token,
                                 &fallback_token,
@@ -611,10 +615,10 @@ impl Upstream {
                             }
                         }
                     }
-                    res = self.handle_channel_manager_message() => {
-                        if let Err(e) = res {
+                    received = self.upstream_io.channel_manager_receiver.recv() => {
+                        if let Err(e) = self.handle_message_from_channel_manager(received).await {
                             if let LoopControl::Break = self.handle_error_action(
-                                "Upstream::handle_channel_manager_message",
+                                "Upstream::handle_message_from_channel_manager",
                                 &e,
                                 &cancellation_token,
                                 &fallback_token,
@@ -664,5 +668,94 @@ impl Upstream {
             firmware,
             device_id,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stratum_apps::stratum_core::{
+        codec_sv2::EncodableFrame as _, mining_sv2::CloseChannelOwned, parsers_sv2::MiningOwned,
+    };
+
+    // The loop handles a message it took off a channel to the end, even while the handler waits
+    // and the other channel has a message ready.
+    #[tokio::test]
+    async fn loop_finishes_a_waiting_handler_when_the_other_channel_is_ready() {
+        // The channel manager's queue is full, so forwarding to it has to wait.
+        let (channel_manager_sender, channel_manager_inbox) = async_channel::bounded(1);
+        let (from_channel_manager, channel_manager_receiver) = unbounded();
+        let (upstream_sender, upstream_outbox) = unbounded();
+        let (from_upstream, upstream_receiver) = unbounded();
+        let outbound = |channel_id| {
+            OutboundFrame::from_message(AnyMessageOwned::Mining(MiningOwned::CloseChannel(
+                CloseChannelOwned {
+                    channel_id,
+                    reason_code: "".to_string().try_into().expect("empty string fits"),
+                },
+            )))
+            .expect("Failed to frame the injected message")
+        };
+        // A peer sends framed bytes, so standing in for one takes serializing the frame.
+        let inbound = |channel_id| {
+            let frame = outbound(channel_id);
+            let mut bytes = vec![0u8; frame.encoded_length()];
+            frame
+                .encode_into(&mut bytes)
+                .expect("Failed to serialize the injected frame");
+            InboundFrame::from_bytes(bytes.into()).expect("Injected frame is a whole frame")
+        };
+        channel_manager_sender.send(inbound(0)).await.unwrap();
+
+        let upstream = Upstream {
+            upstream_io: UpstreamIo {
+                upstream_receiver,
+                upstream_sender,
+                channel_manager_sender,
+                channel_manager_receiver,
+            },
+            required_extensions: vec![],
+            address: "127.0.0.1:1234".parse().expect("valid socket address"),
+            entry: UpstreamEntry {
+                host: "127.0.0.1".to_string(),
+                port: 1234,
+                authority_pubkey: "9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72"
+                    .parse()
+                    .expect("valid public key"),
+                user_identity: "".to_string(),
+            },
+            protocol_reconnect: SharedLock::new(ProtocolReconnect::default()),
+        };
+        upstream
+            .run_upstream_task(
+                CancellationToken::new(),
+                FallbackCoordinator::new(),
+                Arc::new(TaskManager::new()),
+            )
+            .unwrap();
+
+        from_upstream.send(inbound(1)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !from_upstream.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the loop never took the message off its queue");
+        from_channel_manager.send(outbound(2)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // Make room for the frame that is waiting to be forwarded.
+        channel_manager_inbox.recv().await.unwrap();
+        let wait = Duration::from_secs(5);
+        let mut forwarded = tokio::time::timeout(wait, channel_manager_inbox.recv())
+            .await
+            .expect("the frame taken from upstream was never forwarded")
+            .unwrap();
+        assert_eq!(forwarded.payload(), inbound(1).payload());
+        tokio::time::timeout(wait, upstream_outbox.recv())
+            .await
+            .expect("the channel manager's frame was never forwarded")
+            .unwrap();
     }
 }

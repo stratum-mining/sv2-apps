@@ -10,7 +10,7 @@ use stratum_apps::stratum_core::{
     parsers_sv2::{MiningOwned, TemplateDistributionOwned},
 };
 
-use async_channel::{Receiver, Sender, unbounded};
+use async_channel::{Receiver, RecvError, Sender, unbounded};
 use core::sync::atomic::Ordering;
 use stratum_apps::{
     bitcoin_core_sv2::CancellationToken,
@@ -463,6 +463,9 @@ impl ChannelManager {
             loop {
                 let mut cm_template = cm.clone();
                 let mut cm_downstreams = cm.clone();
+                // Each message arm only receives. A handler runs in its arm's body, where a message
+                // on another channel cannot stop it, and shutdown is looked at again once it
+                // returns.
                 tokio::select! {
                     biased;
                     _ = cancellation_token.cancelled() => {
@@ -472,11 +475,11 @@ impl ChannelManager {
                     res = &mut vardiff_future => {
                         info!("Vardiff loop completed with: {res:?}");
                     }
-                    res = cm_template.handle_template_provider_message() => {
-                        if let Err(e) = res {
+                    received = cm.channel_manager_io.tp_receiver.recv() => {
+                        if let Err(e) = cm_template.handle_message_from_template_provider(received).await {
                             error!(error = ?e, "Error handling Template Receiver message");
                             if let LoopControl::Break = cm.handle_error_action(
-                                "ChannelManager::handle_template_provider_message",
+                                "ChannelManager::handle_message_from_template_provider",
                                 &e,
                                 &cancellation_token,
                             ) {
@@ -484,11 +487,11 @@ impl ChannelManager {
                             }
                         }
                     }
-                    res = cm_downstreams.handle_downstream_mining_message() => {
-                        if let Err(e) = res {
+                    received = cm.channel_manager_io.downstream_receiver.recv() => {
+                        if let Err(e) = cm_downstreams.handle_message_from_downstream(received).await {
                             error!(error = ?e, "Error handling Downstreams message");
                             if let LoopControl::Break = cm.handle_error_action(
-                                "ChannelManager::handle_downstream_mining_message",
+                                "ChannelManager::handle_message_from_downstream",
                                 &e,
                                 &cancellation_token,
                             ) {
@@ -517,24 +520,30 @@ impl ChannelManager {
             .remove(&downstream_id);
     }
 
-    // Handles messages received from the TP subsystem.
+    // Handles what the `tp_receiver` channel delivered from the TP subsystem.
     //
-    // This method listens for incoming frames on the `tp_receiver` channel.
-    // - If the frame contains a TemplateDistribution message, it forwards it to the template
-    //   distribution message handler.
-    // - If the frame contains any unsupported message type, an error is returned.
-    async fn handle_template_provider_message(&mut self) -> PoolResult<(), error::ChannelManager> {
-        if let Ok(message) = self.channel_manager_io.tp_receiver.recv().await {
+    // A TemplateDistribution message is forwarded to the template distribution message handler,
+    // and a closed channel is ignored.
+    async fn handle_message_from_template_provider(
+        &mut self,
+        received: Result<TemplateDistributionOwned, RecvError>,
+    ) -> PoolResult<(), error::ChannelManager> {
+        if let Ok(message) = received {
             self.handle_template_distribution_message_from_server(None, message, None)
                 .await?;
         }
         Ok(())
     }
 
-    async fn handle_downstream_mining_message(&mut self) -> PoolResult<(), error::ChannelManager> {
-        if let Ok((downstream_id, message, tlv_fields)) =
-            self.channel_manager_io.downstream_receiver.recv().await
-        {
+    // Handles what the `downstream_receiver` channel delivered from a downstream.
+    //
+    // A Mining message is forwarded to the mining message handler, and a closed channel is
+    // ignored.
+    async fn handle_message_from_downstream(
+        &mut self,
+        received: Result<(DownstreamId, MiningOwned, Option<Vec<Tlv>>), RecvError>,
+    ) -> PoolResult<(), error::ChannelManager> {
+        if let Ok((downstream_id, message, tlv_fields)) = received {
             let tlv_slice = tlv_fields.as_deref();
             self.handle_mining_message_from_client(Some(downstream_id), message, tlv_slice)
                 .await?;
@@ -817,5 +826,235 @@ impl RouteMessageTo {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ConnectionConfig;
+    use std::time::Duration;
+    use stratum_apps::{
+        network_helpers::ResponderCredentials,
+        stratum_core::{
+            bitcoin::{Amount, ScriptBuf, consensus::Encodable},
+            mining_sv2::{CloseChannelOwned, SetCustomMiningJobOwned},
+            template_distribution_sv2::NewTemplateOwned,
+        },
+        tp_type::TemplateProviderType,
+    };
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    // What a test drives a running channel manager with.
+    struct Running {
+        manager: ChannelManager,
+        cancellation_token: CancellationToken,
+        task_manager: Arc<TaskManager>,
+        from_template_provider: Sender<TemplateDistributionOwned>,
+        // Kept so the channel the downstreams send on stays open.
+        _from_downstreams: Sender<(DownstreamId, MiningOwned, Option<Vec<Tlv>>)>,
+        // What downstream 1 is sent. It holds one message, so sending it a second has to wait.
+        sent_to_downstream: Receiver<DownstreamMessage>,
+    }
+
+    // Starts a channel manager with no JDS that has taken a SetCustomMiningJob from downstream 1
+    // off its queue, and waits to answer it because the downstream's queue is full.
+    async fn channel_manager_waiting_to_answer() -> Running {
+        let key = "9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72";
+        let config = PoolConfig::new(
+            ConnectionConfig::new("127.0.0.1:0".parse().unwrap(), "test-pool".to_string()),
+            TemplateProviderType::Sv2Tp {
+                address: "127.0.0.1:0".to_string(),
+                public_key: key.parse().unwrap(),
+            },
+            ResponderCredentials::PreIssued {
+                static_private_key: "2Zdzjqd9c7EB4C9FBuqyDNzErruL4DNrJHoL5jhdE6QVArUTR8".parse().unwrap(),
+                certificate: "11HpWbvGUzBwSTTVZMX6Dc1bVAupxFfvzkFqWfcQzXwVWWeCFQ6rQTDtrNbv4ncSx11gBb1trRbuhuCuXNptqbQBHnyx4VJKULV9e4AWew".parse().unwrap(),
+                authority_public_key: None,
+            },
+            CoinbaseRewardScript::from_descriptor("raw(51)").unwrap(),
+            6.0,
+            10,
+            1,
+            vec![],
+            vec![],
+            None,
+            None,
+            None,
+        );
+        let coinbase_outputs = vec![TxOut {
+            value: Amount::ZERO,
+            script_pubkey: ScriptBuf::new(),
+        }];
+        let mut encoded_outputs = vec![];
+        coinbase_outputs
+            .consensus_encode(&mut encoded_outputs)
+            .unwrap();
+        let (tp_sender, _sent_to_tp) = unbounded();
+        let (from_template_provider, tp_receiver) = unbounded();
+        let (from_downstreams, downstream_receiver) = unbounded();
+        let manager = ChannelManager::new(
+            config,
+            tp_sender,
+            tp_receiver,
+            downstream_receiver,
+            encoded_outputs,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // The downstream declared custom work, so the template handler skips it and the only
+        // message it is sent is the answer.
+        let downstream = Downstream::for_test(1);
+        downstream
+            .requires_custom_work
+            .store(true, Ordering::SeqCst);
+        manager.downstreams.insert(1, downstream);
+        let (downstream_sender, sent_to_downstream) = async_channel::bounded(1);
+        let empty = || "".to_string().try_into().expect("empty string fits");
+        downstream_sender
+            .send((
+                MiningOwned::CloseChannel(CloseChannelOwned {
+                    channel_id: 0,
+                    reason_code: empty(),
+                }),
+                None,
+            ))
+            .await
+            .unwrap();
+        manager
+            .channel_manager_io
+            .downstream_sender
+            .insert(1, downstream_sender);
+
+        let cancellation_token = CancellationToken::new();
+        let task_manager = Arc::new(TaskManager::new());
+        manager
+            .clone()
+            .start(
+                cancellation_token.clone(),
+                task_manager.clone(),
+                coinbase_outputs,
+            )
+            .await
+            .unwrap();
+
+        let set_custom_mining_job = SetCustomMiningJobOwned {
+            channel_id: 1,
+            request_id: 7,
+            token: vec![].try_into().unwrap(),
+            version: 0,
+            prev_hash: [0; 32].into(),
+            ntime_start: 0,
+            nbits: 0,
+            coinbase_tx_version: 0,
+            coinbase_prefix: vec![].try_into().unwrap(),
+            coinbase_tx_input_n_sequence: 0,
+            coinbase_tx_outputs: vec![].try_into().unwrap(),
+            coinbase_tx_locktime: 0,
+            merkle_path: vec![].try_into().unwrap(),
+        };
+        from_downstreams
+            .send((
+                1,
+                MiningOwned::SetCustomMiningJob(set_custom_mining_job),
+                None,
+            ))
+            .await
+            .unwrap();
+        tokio::time::timeout(WAIT, async {
+            while !from_downstreams.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the loop never took the message off its queue");
+
+        Running {
+            manager,
+            cancellation_token,
+            task_manager,
+            from_template_provider,
+            _from_downstreams: from_downstreams,
+            sent_to_downstream,
+        }
+    }
+
+    // Makes room in the downstream's queue and returns the answer the channel manager was
+    // waiting to send.
+    async fn answer_once_there_is_room(running: &Running) -> MiningOwned {
+        running.sent_to_downstream.recv().await.unwrap();
+        let (answer, _) = tokio::time::timeout(WAIT, running.sent_to_downstream.recv())
+            .await
+            .expect("the request taken off the queue was never answered")
+            .unwrap();
+        answer
+    }
+
+    // The loop handles a message it took off a channel to the end, even while the handler waits
+    // and the other channel has a message ready: the client gets its one answer, and the
+    // template is handled too.
+    #[tokio::test]
+    async fn loop_finishes_a_waiting_handler_when_the_other_channel_is_ready() {
+        let running = channel_manager_waiting_to_answer().await;
+        let template = NewTemplateOwned {
+            template_id: 3,
+            future_template: true,
+            version: 536_870_912,
+            coinbase_tx_version: 2,
+            coinbase_prefix: vec![82, 0].try_into().unwrap(),
+            coinbase_tx_input_sequence: u32::MAX,
+            coinbase_tx_value_remaining: 5_000_000_000,
+            coinbase_tx_outputs_count: 0,
+            coinbase_tx_outputs: vec![].try_into().unwrap(),
+            coinbase_tx_locktime: 0,
+            merkle_path: vec![].try_into().unwrap(),
+        };
+        running
+            .from_template_provider
+            .send(TemplateDistributionOwned::NewTemplate(template))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let answer = answer_once_there_is_room(&running).await;
+        assert!(matches!(
+            answer,
+            MiningOwned::SetCustomMiningJobError(m) if m.request_id == 7
+        ));
+        tokio::time::timeout(WAIT, async {
+            while running
+                .manager
+                .last_future_template
+                .get()
+                .unwrap()
+                .is_none()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the template was never handled");
+        assert!(running.sent_to_downstream.is_empty());
+    }
+
+    // Shutdown lets a handler that is waiting finish: the client gets its one answer, and the
+    // loop exits right after.
+    #[tokio::test]
+    async fn shutdown_lets_a_waiting_handler_finish() {
+        let running = channel_manager_waiting_to_answer().await;
+        running.cancellation_token.cancel();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let answer = answer_once_there_is_room(&running).await;
+        assert!(matches!(
+            answer,
+            MiningOwned::SetCustomMiningJobError(m) if m.request_id == 7
+        ));
+        tokio::time::timeout(WAIT, running.task_manager.join_all())
+            .await
+            .expect("the loop did not exit after shutdown");
     }
 }

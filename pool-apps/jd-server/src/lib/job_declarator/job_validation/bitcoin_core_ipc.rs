@@ -716,11 +716,22 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
             return DeclareMiningJobResult::Error(ERROR_CODE_DECLARE_MINING_JOB_INTERNAL_ERROR);
         }
 
-        // Wait for response
-        let response = match response_rx.await {
-            Ok(resp) => resp,
-            Err(e) => {
+        // Wait for response, or for the engine to shut down (`None`). The thread that answers
+        // requests stops on the same token, dropping the one it is working on and leaving the
+        // queued ones unanswered, so nothing still waiting here would get a response.
+        let response = match self
+            .cancellation_token
+            .run_until_cancelled(response_rx)
+            .await
+        {
+            Some(Ok(resp)) => resp,
+            Some(Err(e)) => {
                 tracing::error!("Failed to receive DeclareMiningJob response: {}", e);
+                // string here is error_code for the DeclareMiningJobError message
+                return DeclareMiningJobResult::Error(ERROR_CODE_DECLARE_MINING_JOB_INTERNAL_ERROR);
+            }
+            None => {
+                tracing::debug!("DeclareMiningJob left unanswered by the engine shutting down");
                 // string here is error_code for the DeclareMiningJobError message
                 return DeclareMiningJobResult::Error(ERROR_CODE_DECLARE_MINING_JOB_INTERNAL_ERROR);
             }
@@ -1552,5 +1563,40 @@ mod tests {
             assert!(matches!(result, DeclareMiningJobResult::Error(code) if code == error_code));
         }
         assert!(engine.downstream_states.is_empty());
+    }
+
+    // A declaration nobody answers stops waiting when the engine is shut down. The request stays
+    // queued here, as it does when the thread that answers them has just stopped.
+    #[tokio::test]
+    async fn a_declaration_left_unanswered_ends_with_the_engine() {
+        let (request_sender, _request_receiver) = async_channel::unbounded();
+        let engine = BitcoinCoreIPCEngine {
+            request_sender,
+            downstream_states: SharedMap::new(),
+            latest_prev_hash: SharedLock::new(None),
+            cancellation_token: CancellationToken::new(),
+            jdp_thread_handle: SharedLock::new(None),
+        };
+        let mut declare_mining_job = accepted_job(1).job.declare_mining_job;
+        declare_mining_job.mining_job_token = 10u64.to_le_bytes().to_vec().try_into().unwrap();
+
+        let declaration = engine.handle_declare_mining_job(7, declare_mining_job, None);
+        tokio::pin!(declaration);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut declaration)
+                .await
+                .is_err(),
+            "the declaration was answered without anyone answering the request"
+        );
+        engine.shutdown();
+
+        let result = tokio::time::timeout(Duration::from_secs(5), declaration)
+            .await
+            .expect("the declaration went on waiting after the engine shut down");
+        assert!(matches!(
+            result,
+            DeclareMiningJobResult::Error(code)
+                if code == ERROR_CODE_DECLARE_MINING_JOB_INTERNAL_ERROR
+        ));
     }
 }
