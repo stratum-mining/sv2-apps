@@ -11,7 +11,7 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     thread::JoinHandle,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use stratum_apps::{
     bitcoin_core_sv2::runtime_api::{
@@ -28,7 +28,9 @@ use stratum_apps::{
             consensus::{Decodable, Encodable},
             hashes::Hash,
         },
-        channels_sv2::{VERSION_ROLLING_MASK, merkle_root::merkle_root_from_path_},
+        channels_sv2::{
+            MAX_FUTURE_BLOCK_TIME, VERSION_ROLLING_MASK, merkle_root::merkle_root_from_path_,
+        },
         job_declaration_sv2::{
             DeclareMiningJobOwned, ERROR_CODE_DECLARE_MINING_JOB_INTERNAL_ERROR,
             ERROR_CODE_DECLARE_MINING_JOB_INVALID_COINBASE_TX,
@@ -47,6 +49,7 @@ use stratum_apps::{
             ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_MERKLE_PATH,
             ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_MINING_JOB_TOKEN,
             ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_NBITS,
+            ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_NTIME_START,
             ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_VERSION,
             ERROR_CODE_SET_CUSTOM_MINING_JOB_JOB_NOT_YET_VALIDATED,
             ERROR_CODE_SET_CUSTOM_MINING_JOB_STALE_CHAIN_TIP, SetCustomMiningJobOwned,
@@ -67,6 +70,9 @@ struct DeclaredCustomJob {
     declare_mining_job: DeclareMiningJobOwned,
     validation_context: ValidationContext, // committed at the time we receive DeclareMiningJob
     merkle_path: Vec<TxMerkleNode>,        // populated only on JdResponse::Success
+    // The lowest time the declared block may carry. Populated only on JdResponse::Success, and
+    // only when Bitcoin Core told it, which takes v32.x or later.
+    min_ntime: Option<u32>,
     validated: bool,
 }
 
@@ -770,12 +776,13 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
                 prev_hash,
                 nbits,
                 txdata,
-                ..
+                min_ntime,
             } => {
                 let declared_custom_job = DeclaredCustomJob {
                     declare_mining_job: declare_mining_job_static,
                     validation_context: ValidationContext { prev_hash, nbits },
                     merkle_path: coinbase_merkle_path(&txdata),
+                    min_ntime,
                     validated: true,
                 };
                 let updated = self.downstream_states.with_mut(&downstream_id, |state| {
@@ -844,6 +851,7 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
                         declare_mining_job: declare_mining_job_static,
                         validation_context,
                         merkle_path: Vec::new(),
+                        min_ntime: None,
                         validated: false, // this is only set to true on JdResponse::Success
                     };
                     let updated = self.downstream_states.with_mut(&downstream_id, |state| {
@@ -946,6 +954,8 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
     // - version
     // - coinbase tx
     // - merkle path
+    //
+    // and that its ntime_start is a time the block it builds on may carry.
     //
     // it's the caller responsability to make sure allocated_token matches the corresponding
     // DeclareMiningJob token.
@@ -1156,6 +1166,32 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
             }
         }
 
+        // Validate ntime_start
+        {
+            let ntime_start = set_custom_mining_job.ntime_start;
+            // Bitcoin Core v30.x and v31.x do not tell the lowest time, so none is enforced there.
+            let too_old = declared_custom_job
+                .min_ntime
+                .is_some_and(|min_ntime| ntime_start < min_ntime);
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |now| now.as_secs());
+            let too_new = u64::from(ntime_start) > now + u64::from(MAX_FUTURE_BLOCK_TIME);
+
+            if too_old || too_new {
+                tracing::debug!(
+                    too_old,
+                    too_new,
+                    ntime_start,
+                    min_ntime = ?declared_custom_job.min_ntime,
+                    "ntime_start is not a time the block may carry"
+                );
+                return SetCustomMiningJobResult::Error(
+                    ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_NTIME_START,
+                );
+            }
+        }
+
         SetCustomMiningJobResult::Success
     }
 }
@@ -1232,6 +1268,7 @@ mod tests {
                 nbits: CompactTarget::from_consensus(NBITS),
             },
             merkle_path: coinbase_merkle_path(&txdata),
+            min_ntime: None,
             validated: true,
         };
         SolvableJob { job, txdata }
@@ -1666,6 +1703,57 @@ mod tests {
                 .unwrap(),
             coinbase_tx_locktime: coinbase.lock_time.to_consensus_u32(),
             merkle_path: merkle_path.try_into().unwrap(),
+        }
+    }
+
+    // A custom job that matches its declaration is accepted only with an `ntime_start` the block
+    // may carry: not below the lowest time Bitcoin Core told for the declared job, which
+    // v30.x and v31.x do not, and no more than two hours ahead of the clock.
+    #[tokio::test]
+    async fn a_custom_job_is_accepted_only_with_a_time_its_block_may_carry() {
+        const MIN_NTIME: u32 = 1_000;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as u32;
+
+        for (min_ntime, ntime_start, accepted) in [
+            (Some(MIN_NTIME), MIN_NTIME, true),
+            (Some(MIN_NTIME), MIN_NTIME - 1, false),
+            (Some(MIN_NTIME), now, true),
+            (Some(MIN_NTIME), now + 3 * 60 * 60, false),
+            (None, 0, true),
+            (None, now + 3 * 60 * 60, false),
+        ] {
+            let (request_sender, _request_receiver) = async_channel::unbounded();
+            let engine = BitcoinCoreIPCEngine {
+                request_sender,
+                downstream_states: SharedMap::new(),
+                latest_prev_hash: SharedLock::new(None),
+                cancellation_token: CancellationToken::new(),
+                jdp_thread_handle: SharedLock::new(None),
+            };
+            let mut job = accepted_job(1).job;
+            job.min_ntime = min_ntime;
+            let mut custom_job = custom_job_of(&job);
+            custom_job.ntime_start = ntime_start;
+            engine.downstream_states.with_mut_or_default(7, |state| {
+                state.insert_declared_custom_job(1, 10, job);
+            });
+
+            let result = engine
+                .handle_set_custom_mining_job(7, custom_job, 10, EXTRANONCE_LEN)
+                .await;
+
+            match result {
+                SetCustomMiningJobResult::Success => {
+                    assert!(accepted, "{min_ntime:?} {ntime_start}")
+                }
+                SetCustomMiningJobResult::Error(code) => {
+                    assert!(!accepted, "{min_ntime:?} {ntime_start}: {code}");
+                    assert_eq!(code, ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_NTIME_START);
+                }
+            }
         }
     }
 

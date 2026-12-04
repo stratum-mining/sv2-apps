@@ -2126,3 +2126,22 @@ async fn pool_rejects_set_custom_mining_job_with_another_coinbase_prefix() {
 
     shutdown_all!(recorded.jdc, recorded.pool);
 }
+
+// This test verifies that the Pool answers a SetCustomMiningJob whose ntime_start is not above
+// the median-time-past of the chain it builds on with invalid-ntime-start.
+#[tokio::test]
+async fn pool_rejects_set_custom_mining_job_with_a_time_before_the_median_time_past() {
+    let recorded = RecordedCustomJob::new("IT_TEST").await;
+
+    let mut altered = recorded.set_custom_mining_job.clone();
+    altered.ntime_start = 1;
+    assert_eq!(
+        recorded.error_code_for(altered).await,
+        ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_NTIME_START
+    );
+
+    // the connection is still served
+    open_channel(&recorded.pool_downstream, 2, "IT_TEST").await;
+
+    shutdown_all!(recorded.jdc, recorded.pool);
+}
