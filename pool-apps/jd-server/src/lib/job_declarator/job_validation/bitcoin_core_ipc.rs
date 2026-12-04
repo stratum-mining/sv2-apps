@@ -770,6 +770,7 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
                 prev_hash,
                 nbits,
                 txdata,
+                ..
             } => {
                 let declared_custom_job = DeclaredCustomJob {
                     declare_mining_job: declare_mining_job_static,

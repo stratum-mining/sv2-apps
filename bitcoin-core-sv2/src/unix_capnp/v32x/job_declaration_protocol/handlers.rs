@@ -93,8 +93,8 @@ impl BitcoinCoreSv2JDP {
         );
 
         // A copy, so the borrow is dropped before the lookup below awaits.
-        let next_block_header = self
-            .next_block_header
+        let (next_block_header, min_ntime) = self
+            .next_block
             .borrow()
             .expect("next block header must be set");
         let initial_validation_context = ValidationContext {
@@ -356,8 +356,8 @@ impl BitcoinCoreSv2JDP {
         };
 
         let latest_validation_context = {
-            let next_block_header = self
-                .next_block_header
+            let (next_block_header, _) = self
+                .next_block
                 .borrow()
                 .expect("next block header must be set");
             ValidationContext {
@@ -372,6 +372,7 @@ impl BitcoinCoreSv2JDP {
                     JdResponse::Success {
                         prev_hash: initial_validation_context.prev_hash,
                         nbits: initial_validation_context.nbits,
+                        min_ntime: Some(min_ntime),
                         txdata,
                     }
                 } else {

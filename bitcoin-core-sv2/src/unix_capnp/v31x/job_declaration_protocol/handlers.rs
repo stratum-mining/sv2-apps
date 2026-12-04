@@ -348,6 +348,7 @@ impl BitcoinCoreSv2JDP {
                     JdResponse::Success {
                         prev_hash: initial_validation_context.prev_hash,
                         nbits: initial_validation_context.nbits,
+                        min_ntime: None,
                         txdata,
                     }
                 } else {
