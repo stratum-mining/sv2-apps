@@ -30,6 +30,7 @@ are also `JobDeclarator` responsability via `TokenManager`.
 
 `BitcoinCoreIPCEngine` accepts a `SetCustomMiningJob` only when it matches the `DeclareMiningJob` its token came from. On top of that:
 - Its `coinbase_prefix` has to begin with a whole push, the block height one, and be all the declared scriptSig has before the extranonce, and the full extranonce of the channel the job is set on has to be the size the declared coinbase leaves room for. Anything else is answered with `invalid-coinbase-prefix`.
+- Its `ntime_start` has to be a time the block it builds on may carry, or it is answered with `invalid-ntime-start`: above the median-time-past of the chain it builds on, and no more than two hours ahead of the JDS's clock. The median-time-past comes from Bitcoin Core's `getblockheader` RPC, which is only reachable over IPC from v32 on, so with Bitcoin Core v30.x and v31.x the lower bound is not enforced. A v32.x node that does not answer that RPC, as with an `-rpcwhitelist` that does not allow `getblockheader` to the empty user name the JDS asks with, shuts the JDS down like any other failed request to Bitcoin Core. The timewarp rule Bitcoin Core applies to the first block of a difficulty period is not enforced either.
 
 ## Token Management
 
