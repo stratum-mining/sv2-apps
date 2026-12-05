@@ -82,7 +82,7 @@ impl PayoutMode {
                 script: miner_script,
                 ..
             } => {
-                let pool_value = (total_value * *percentage as u64) / 100;
+                let pool_value = percentage_share(total_value, *percentage);
                 let miner_value = total_value.saturating_sub(pool_value);
 
                 vec![
@@ -448,6 +448,15 @@ impl fmt::Display for PayoutValidationError {
 
 impl std::error::Error for PayoutValidationError {}
 
+/// Returns `percentage` percent of `total_value`, rounded down.
+///
+/// The product is computed in `u128`, so the split is exact for every `u64` total. The percentage
+/// is capped at 100, so the share never exceeds `total_value`.
+fn percentage_share(total_value: u64, percentage: u8) -> u64 {
+    let share = u128::from(total_value) * u128::from(percentage.min(100)) / 100;
+    u64::try_from(share).unwrap_or(total_value)
+}
+
 fn script_from_address(address: &str) -> Result<CoinbaseRewardScript, PayoutModeError> {
     CoinbaseRewardScript::from_descriptor(&format!("addr({address})")).map_err(|e| {
         PayoutModeError::InvalidPayoutAddress {
@@ -633,6 +642,41 @@ mod tests {
         let full_donation_outputs = full_donation.coinbase_outputs(1_000, &pool_script);
         assert_eq!(full_donation_outputs.len(), 1);
         assert_eq!(full_donation_outputs[0].value.to_sat(), 1_000);
+    }
+
+    #[test]
+    fn splits_donation_outputs_for_large_totals_without_overflow() {
+        let pool_script = script_from_address(OTHER_ADDRESS).unwrap();
+
+        for percentage in 1..100u8 {
+            let donate =
+                PayoutMode::try_from(format!("sri/donate/{percentage}/{MINER_ADDRESS}/w").as_str())
+                    .unwrap();
+
+            for total in [u64::MAX, u64::MAX - 1, u64::MAX / 99 + 1] {
+                let outputs = donate.coinbase_outputs(total, &pool_script);
+                let pool = outputs[0].value.to_sat();
+                let miner = outputs[1].value.to_sat();
+
+                let expected_pool =
+                    total / 100 * percentage as u64 + total % 100 * percentage as u64 / 100;
+                assert_eq!(pool, expected_pool, "{percentage}% of {total}");
+                assert_eq!(pool + miner, total, "{percentage}% of {total}");
+            }
+        }
+    }
+
+    #[test]
+    fn keeps_donation_rounding_for_small_totals() {
+        let pool_script = script_from_address(OTHER_ADDRESS).unwrap();
+        let donate =
+            PayoutMode::try_from(format!("sri/donate/33/{MINER_ADDRESS}/w").as_str()).unwrap();
+
+        for (total, pool) in [(0, 0), (1, 0), (3, 0), (4, 1), (100, 33), (999, 329)] {
+            let outputs = donate.coinbase_outputs(total, &pool_script);
+            assert_eq!(outputs[0].value.to_sat(), pool, "33% of {total}");
+            assert_eq!(outputs[1].value.to_sat(), total - pool, "33% of {total}");
+        }
     }
 
     #[test]
