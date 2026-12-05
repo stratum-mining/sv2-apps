@@ -17,13 +17,13 @@
 //! - Deactivating active tokens after a configurable timeout.
 //! - Checking if a token is allocated.
 //! - Checking if a token is active.
+//!
+//! A token is all a client presents to use it, so its value is drawn at random: no client can
+//! work out a token that was handed to another.
 
 use super::{ACTIVE_TOKEN_TIMEOUT_SECS, ALLOCATED_TOKEN_TIMEOUT_SECS, JANITOR_INTERVAL_SECS};
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 use stratum_apps::{
@@ -65,7 +65,6 @@ pub struct ActiveTokenData {
 /// Manager for the tokens used in the Job Declaration process.
 #[derive(Clone)]
 pub struct TokenManager {
-    token_factory: Arc<AtomicU64>,
     allocated_tokens: SharedMap<JdToken, AllocatedTokenData>,
     active_tokens: SharedMap<JdToken, ActiveTokenData>,
     cancellation_token: CancellationToken,
@@ -80,7 +79,6 @@ impl TokenManager {
     /// It is meant to kill the janitor tasks, and has nothing to do with the `JdToken`s.
     pub fn new(cancellation_token: CancellationToken, task_manager: Arc<TaskManager>) -> Self {
         let token_manager = Self {
-            token_factory: Arc::new(AtomicU64::new(0)),
             allocated_tokens: SharedMap::new(),
             active_tokens: SharedMap::new(),
             cancellation_token,
@@ -90,10 +88,16 @@ impl TokenManager {
         token_manager
     }
 
+    /// A token value no client can predict. With 64 random bits, two tokens in use at the same
+    /// time are not expected to ever share a value.
+    fn new_token() -> JdToken {
+        rand::random()
+    }
+
     /// Allocates a new token and adds it to the allocated tokens set, bound to the given
     /// identity.
     pub fn allocate(&self, downstream_id: DownstreamId, user_identity: String) -> JdToken {
-        let token = self.token_factory.fetch_add(1, Ordering::Relaxed);
+        let token = Self::new_token();
         self.allocated_tokens.insert(
             token,
             AllocatedTokenData {
@@ -146,7 +150,7 @@ impl TokenManager {
             .allocated_tokens
             .remove_if(&allocated_token, |_, data| data.owner == downstream_id)?;
 
-        let activated_token = self.token_factory.fetch_add(1, Ordering::Relaxed);
+        let activated_token = Self::new_token();
         self.active_tokens.insert(
             activated_token,
             ActiveTokenData {
@@ -309,5 +313,16 @@ mod tests {
             data.activated_at = Instant::now() - timeout - Duration::from_secs(1);
         });
         assert!(token_manager.allocated_from_active(active).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_token_does_not_tell_the_next_one() {
+        let token_manager =
+            TokenManager::new(CancellationToken::new(), Arc::new(TaskManager::new()));
+        let allocated = token_manager.allocate(0, "identity".to_string());
+        let active = token_manager.activate(allocated, 0).unwrap();
+        let next = token_manager.allocate(0, "identity".to_string());
+        assert_ne!(active, allocated.wrapping_add(1));
+        assert_ne!(next, active.wrapping_add(1));
     }
 }
