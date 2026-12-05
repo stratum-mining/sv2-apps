@@ -356,7 +356,8 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
         let pending_declare_mining_job_token: JdToken = pending.token();
         let (rounds, received_at) = (pending.rounds(), pending.inserted_at);
 
-        // The token may have expired while the declaration waited. Without the token there
+        // The token may have expired while the declaration waited, or given its place to a
+        // newer one of the client's. Without the token there
         // is nothing to activate, so the declaration is not validated again.
         if !self.token_manager.claim_for_declaration(
             pending_declare_mining_job_token,

@@ -52,6 +52,10 @@ const ALLOCATED_TOKEN_TIMEOUT_SECS: u64 = TEMPORARY_TIMEOUT_MULTIPLIER * 60 * 10
 /// Timeout for active tokens (10 seconds).
 const ACTIVE_TOKEN_TIMEOUT_SECS: u64 = 10;
 
+/// How many allocated tokens one downstream holds at most, and how many active ones. A token
+/// past that number takes the place of the downstream's oldest of its kind.
+const MAX_TOKENS_PER_DOWNSTREAM: usize = 16;
+
 /// How often the janitor tasks run to clean up expired tokens and pending jobs (seconds).
 const JANITOR_INTERVAL_SECS: u64 = 10;
 
@@ -513,8 +517,9 @@ mod tests {
     use std::{sync::atomic::AtomicUsize, time::Duration};
     use stratum_apps::{
         stratum_core::job_declaration_sv2::{
-            DeclareMiningJobOwned, ERROR_CODE_DECLARE_MINING_JOB_MISSING_TXS,
-            ProvideMissingTransactionsSuccessOwned, PushSolutionOwned,
+            AllocateMiningJobTokenOwned, DeclareMiningJobOwned,
+            ERROR_CODE_DECLARE_MINING_JOB_MISSING_TXS, ProvideMissingTransactionsSuccessOwned,
+            PushSolutionOwned,
         },
         utils::types::RequestId,
     };
@@ -741,6 +746,40 @@ mod tests {
             }
             other => panic!("expected DeclareMiningJobError, got {other:?}"),
         }
+    }
+
+    // A client that keeps asking for tokens is answered every time, and the tokens it holds stay
+    // as many as one downstream may hold: its oldest are no longer allocated.
+    #[tokio::test]
+    async fn a_client_asking_for_tokens_without_end_keeps_only_its_latest() {
+        let (mut jd, _engine, client_inbox) = job_declarator_missing_transactions().await;
+        let requests = 3 * MAX_TOKENS_PER_DOWNSTREAM;
+        for request_id in 0..requests as u32 {
+            let request = AllocateMiningJobTokenOwned {
+                user_identifier: "farm_01".to_string().try_into().unwrap(),
+                request_id,
+            };
+            jd.handle_allocate_mining_job_token(Some(0), request, None)
+                .await
+                .unwrap();
+            // Each token is allocated at a later time, whatever the clock's resolution.
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let mut allocated = 0;
+        while let Ok((message, _)) = client_inbox.try_recv() {
+            let JobDeclarationOwned::AllocateMiningJobTokenSuccess(success) = message else {
+                panic!("expected AllocateMiningJobTokenSuccess, got {message:?}");
+            };
+            let token = JdToken::from_le_bytes(success.mining_job_token.try_as_array().unwrap());
+            let is_allocated = jd.token_manager.claim_for_declaration(token, 0, 0);
+            assert_eq!(
+                is_allocated,
+                success.request_id as usize >= requests - MAX_TOKENS_PER_DOWNSTREAM
+            );
+            allocated += usize::from(is_allocated);
+        }
+        assert_eq!(allocated, MAX_TOKENS_PER_DOWNSTREAM);
     }
 
     /// A job declarator whose validator finds transactions missing in every declaration, with
