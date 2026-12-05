@@ -115,6 +115,9 @@ pub enum JDSErrorKind {
     ClientNotFound(DownstreamId),
     ClientSenderNotFound(DownstreamId),
     PendingDeclareMiningJobNotFound(RequestId),
+    /// The downstream left a declaration waiting for transactions past the number one downstream
+    /// may have waiting.
+    TooManyPendingDeclarations(DownstreamId),
     UnsupportedProtocol,
     UnsupportedConnectionFlags,
     ProtocolVersionMismatch,
