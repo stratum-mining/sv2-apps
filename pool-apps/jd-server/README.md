@@ -50,7 +50,7 @@ The `JobDeclarator` keeps a declaration while it waits for transactions. The `Jo
 
 When `DeclareMiningJob` is successfully validated, the allocated token is removed from the allocated-token set and a new active token is created. The allocated token value is retained only as an internal lookup key: when `SetCustomMiningJob` later presents the active token, the `JobDeclarator` maps it back to the original allocated token value so the `JobValidationEngine` can find the stored declaration.
 
-Active tokens are single-use. During `SetCustomMiningJob` handling, the `JobDeclarator` deactivates the active token before passing the original allocated token value to the `JobValidationEngine`.
+Active tokens are single-use. During `SetCustomMiningJob` handling, the `JobDeclarator` spends the active token before passing the original allocated token value to the `JobValidationEngine`: checking it and removing it are one step, so the same token never reaches the `JobValidationEngine` twice. The token stays spent when the `JobValidationEngine` refuses the job, and the client has to declare the job again to get another.
 
 Each token is also bound to the identity it was allocated under, taken from `AllocateMiningJobToken.user_identifier`, and the active token inherits it on activation. When the Pool validates a `SetCustomMiningJob` through the `JobDeclarator`, it passes the `user_identity` of the channel the job is set on, and the job is rejected unless that identity matches the one bound to the token.
 
