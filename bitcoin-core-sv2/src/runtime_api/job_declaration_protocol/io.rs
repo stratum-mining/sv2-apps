@@ -43,6 +43,12 @@ pub enum JdResponse {
     Success {
         prev_hash: BlockHash,
         nbits: CompactTarget,
+        /// The lowest time the block following `prev_hash` may carry: one second past the
+        /// median-time-past of the chain ending at `prev_hash`.
+        ///
+        /// It is asked of Bitcoin Core's `getblockheader` RPC, which the IPC interface only
+        /// reaches from v32 on, so it is `None` on the v30.x and v31.x backends.
+        min_ntime: Option<u32>,
         /// Full non-coinbase transaction list in declaration order.
         ///
         /// This is used by `jd-server` both to reconstruct solved blocks when handling

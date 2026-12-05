@@ -2,13 +2,13 @@
 
 use stratum_apps::{
     stratum_core::{
-        bitcoin::{BlockHash, Wtxid},
+        bitcoin::{BlockHash, Script, Wtxid},
         job_declaration_sv2::{
             DeclareMiningJobOwned, ProvideMissingTransactionsSuccessOwned, PushSolutionOwned,
         },
         mining_sv2::SetCustomMiningJobOwned,
     },
-    utils::types::{DownstreamId, JdToken, RequestId},
+    utils::types::{DownstreamId, JdToken},
 };
 
 pub mod bitcoin_core_ipc;
@@ -37,11 +37,25 @@ pub mod bitcoin_core_ipc;
 #[async_trait::async_trait]
 pub trait JobValidationEngine: Send + Sync {
     /// Handles a declare mining job request.
+    ///
+    /// A declaration that waits for transactions is validated again with what the client has
+    /// supplied, as `provide_missing_transactions_success`. The JDS keeps it meanwhile, so an
+    /// implementation only has to keep the declarations it accepts, each under the token it was
+    /// made with: that token is what `handle_set_custom_mining_job` is later called with.
+    ///
+    /// `pool_payout_script` is the script of the pool payout output, the first one
+    /// `AllocateMiningJobToken.Success` hands out. The declared coinbase has to allocate sats,
+    /// and only to that script: what a job pays the pool is then all it pays, and the Pool has
+    /// no shared reward to account for. Outputs without value, and the order of them all, are
+    /// the client's. Bitcoin Core refuses a coinbase that allocates more than its block
+    /// earns. One that allocates less is accepted: telling needs the fees of the declared
+    /// transactions, and such a client only pays the pool less.
     async fn handle_declare_mining_job(
         &self,
         downstream_id: DownstreamId,
         declare_mining_job: DeclareMiningJobOwned,
         provide_missing_transactions_success: Option<ProvideMissingTransactionsSuccessOwned>,
+        pool_payout_script: &Script,
     ) -> DeclareMiningJobResult;
 
     /// Submits a mining solution to the backend.
@@ -56,11 +70,16 @@ pub trait JobValidationEngine: Send + Sync {
 
     /// Validates a `SetCustomMiningJob` (Mining Protocol) against the previously declared job
     /// identified by `allocated_token`.
+    ///
+    /// `full_extranonce_size` is that of the channel the job is being set on. The coinbase the
+    /// channel mines on has to be the declared one for every extranonce, so it must be the size
+    /// of the extranonce the declared coinbase leaves room for.
     async fn handle_set_custom_mining_job(
         &self,
         downstream_id: DownstreamId,
         set_custom_mining_job: SetCustomMiningJobOwned,
         allocated_token: JdToken,
+        full_extranonce_size: usize,
     ) -> SetCustomMiningJobResult;
 
     /// Removes validation state associated with a downstream connection.
@@ -68,21 +87,10 @@ pub trait JobValidationEngine: Send + Sync {
     /// Called by [`crate::job_declarator::JobDeclarator`] when a downstream disconnects.
     fn cleanup_downstream(&self, downstream_id: DownstreamId);
 
-    /// Removes the state kept for a declaration the JDS refuses without validating it again,
-    /// so nothing the declaration brought outlives the refusal.
-    ///
-    /// Default implementation keeps nothing per declaration, so there is nothing to remove.
-    fn cleanup_declaration(
-        &self,
-        _downstream_id: DownstreamId,
-        _request_id: RequestId,
-        _allocated_token: JdToken,
-    ) {
-    }
-
     /// The chain tip the backend validated its latest declaration against, from any downstream,
     /// once it has validated one. The JDS refuses the declarations a client left waiting since
-    /// another tip.
+    /// another tip, and answers `stale-chain-tip` when a declaration that waited for
+    /// transactions is not accepted at another tip than it was first validated at.
     ///
     /// Default implementation knows no tip, so nothing waiting is ever refused for it.
     fn latest_prev_hash(&self) -> Option<BlockHash> {

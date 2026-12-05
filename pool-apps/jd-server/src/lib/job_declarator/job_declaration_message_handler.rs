@@ -2,7 +2,7 @@ use crate::{
     error,
     error::JDSError,
     job_declarator::{
-        JobDeclarationMessage, JobDeclarator,
+        JobDeclarationMessage, JobDeclarator, MAX_PENDING_DECLARATIONS_PER_DOWNSTREAM,
         downstream::{PendingDeclareMiningJob, take_pending_at_other_tips},
         job_validation::DeclareMiningJobResult,
     },
@@ -164,8 +164,23 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
             }
         };
 
-        // was `DeclareMiningJob.mining_job_token` previously allocated for this client?
-        if !self.token_manager.is_allocated(token, client_id) {
+        // Was `DeclareMiningJob.mining_job_token` allocated for this client, and is this the
+        // one declaration made with it? A declaration waits for transactions under its request
+        // id, so one that is waiting is not declared again either, with any token. The
+        // declaration already waiting, and its token, stay as they are.
+        let request_id_waiting = self
+            .downstream_clients
+            .with(&client_id, |downstream| {
+                downstream
+                    .pending_declare_mining_jobs
+                    .contains_key(&msg.request_id)
+            })
+            .unwrap_or(false);
+        if request_id_waiting
+            || !self
+                .token_manager
+                .claim_for_declaration(token, client_id, msg.request_id)
+        {
             // Send DeclareMiningJobError back to client
             let error_message = DeclareMiningJobErrorOwned {
                 request_id: msg.request_id,
@@ -190,7 +205,12 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
         // validate job
         let result = self
             .job_validator
-            .handle_declare_mining_job(client_id, msg.clone(), None)
+            .handle_declare_mining_job(
+                client_id,
+                msg.clone(),
+                None,
+                &self.coinbase_reward_script.script_pubkey(),
+            )
             .await;
         // Read once, so what this answer is tagged with and what the waiting declarations are
         // compared against below are the same tip.
@@ -280,6 +300,21 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
 
         self.refuse_pending_declarations_at_other_tips(client_id, latest_prev_hash, &client_sender)
             .await?;
+        // Counted here, where this declaration has joined the ones waiting and those left from
+        // another tip are gone. Disconnecting the client drops what it has waiting, and its
+        // tokens.
+        let waiting = self
+            .downstream_clients
+            .with(&client_id, |downstream| {
+                downstream.pending_declare_mining_jobs.len()
+            })
+            .unwrap_or(0);
+        if waiting > MAX_PENDING_DECLARATIONS_PER_DOWNSTREAM {
+            return Err(JDSError::disconnect(
+                error::JDSErrorKind::TooManyPendingDeclarations(client_id),
+                client_id,
+            ));
+        }
         self.respond_to_declaration(
             client_id,
             &client_sender,
@@ -336,6 +371,24 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
         let pending_declare_mining_job_token: JdToken = pending.token();
         let (rounds, received_at) = (pending.rounds(), pending.inserted_at);
 
+        // The token may have expired while the declaration waited, or given its place to a
+        // newer one of the client's. Without the token there
+        // is nothing to activate, so the declaration is not validated again.
+        if !self.token_manager.claim_for_declaration(
+            pending_declare_mining_job_token,
+            client_id,
+            msg.request_id,
+        ) {
+            let refusal = self.refuse_declaration(
+                msg.request_id,
+                pending_declare_mining_job_token,
+                ERROR_CODE_DECLARE_MINING_JOB_INVALID_MINING_JOB_TOKEN,
+            );
+            return self
+                .respond_to_declaration(client_id, &client_sender, refusal, rounds, received_at)
+                .await;
+        }
+
         // The validator gets everything the client has supplied for this declaration, this
         // answer included, since a round only asks for what the node did not hold on the round
         // before. An answer with more transactions than the declaration lists, or more bytes
@@ -350,7 +403,6 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
                 "Rejecting DeclareMiningJob: more transactions supplied than declared, or more bytes than a block holds"
             );
             let refusal = self.refuse_declaration(
-                client_id,
                 msg.request_id,
                 pending_declare_mining_job_token,
                 ERROR_CODE_DECLARE_MINING_JOB_INVALID_JOB,
@@ -367,9 +419,15 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
                 client_id,
                 pending.declare_mining_job.clone(),
                 Some(supplied),
+                &self.coinbase_reward_script.script_pubkey(),
             )
             .await;
         let latest_prev_hash = self.job_validator.latest_prev_hash();
+        // Whether the chain tip moved since the declaration was first validated. A round that
+        // does not accept it then ends it with `stale-chain-tip`, whatever else it found.
+        let tip_moved = pending
+            .prev_hash
+            .is_some_and(|prev_hash| latest_prev_hash != Some(prev_hash));
         let response = match result {
             // if job is valid, activate token and return DeclareMiningJobSuccess
             DeclareMiningJobResult::Success => {
@@ -410,6 +468,11 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
                 self.token_manager
                     .deallocate(pending_declare_mining_job_token);
 
+                let error_code = if tip_moved {
+                    ERROR_CODE_DECLARE_MINING_JOB_STALE_CHAIN_TIP
+                } else {
+                    error_code
+                };
                 let declare_mining_job_error = DeclareMiningJobErrorOwned {
                     request_id: msg.request_id,
                     error_code: error_code
@@ -426,6 +489,11 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
             // Transactions the node held on the round before can be gone from its mempool by
             // now. Those are asked for in one more round; a transaction the client was already
             // asked for and still did not supply rejects this DeclareMiningJob instead.
+            DeclareMiningJobResult::MissingTransactions(_) if tip_moved => self.refuse_declaration(
+                msg.request_id,
+                pending_declare_mining_job_token,
+                ERROR_CODE_DECLARE_MINING_JOB_STALE_CHAIN_TIP,
+            ),
             DeclareMiningJobResult::MissingTransactions(missing_wtxids) => {
                 match pending.next_round(client_id, &missing_wtxids) {
                     Some(unknown_tx_position_list) => {
@@ -461,7 +529,6 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
                         )
                     }
                     None => self.refuse_declaration(
-                        client_id,
                         msg.request_id,
                         pending_declare_mining_job_token,
                         ERROR_CODE_DECLARE_MINING_JOB_MISSING_TXS,
@@ -534,7 +601,6 @@ impl JobDeclarator {
                 "Refusing DeclareMiningJob: the chain tip moved while it waited on the client"
             );
             let refusal = self.refuse_declaration(
-                client_id,
                 request_id,
                 token,
                 ERROR_CODE_DECLARE_MINING_JOB_STALE_CHAIN_TIP,
@@ -587,19 +653,17 @@ impl JobDeclarator {
         Ok(())
     }
 
-    /// Refuses a declaration the JDS does not validate again, with `error_code`: its token is
-    /// released and the validator drops what it kept for it, so nothing the declaration brought
+    /// Refuses a declaration the JDS does not validate again, with `error_code`, and releases
+    /// its token. The caller has taken it out of the waiting declarations, and the validator
+    /// keeps nothing for a declaration it has not accepted, so nothing the declaration brought
     /// outlives the answer. Returns the `DeclareMiningJob.Error` to send.
     pub(super) fn refuse_declaration(
         &self,
-        client_id: usize,
         request_id: u32,
         token: JdToken,
         error_code: &'static str,
     ) -> JobDeclarationOwned {
         self.token_manager.deallocate(token);
-        self.job_validator
-            .cleanup_declaration(client_id, request_id, token);
         JobDeclarationOwned::DeclareMiningJobError(DeclareMiningJobErrorOwned {
             request_id,
             error_code: error_code

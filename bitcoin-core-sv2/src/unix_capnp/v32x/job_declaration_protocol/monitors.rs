@@ -9,7 +9,9 @@ use tracing::{debug, error, warn};
 impl BitcoinCoreSv2JDP {
     /// Spawns a `spawn_local` task that issues `waitNext` requests to Bitcoin Core and
     /// refreshes the next block header whenever the template
-    /// changes. Returns the [`JoinHandle`] so the caller can await clean shutdown.
+    /// changes, along with the lowest time that block may carry when the chain tip did. Failing
+    /// at either cancels the token. Returns the [`JoinHandle`] so the caller can await clean
+    /// shutdown.
     pub fn monitor_and_update_chain_tip_state(&self) -> JoinHandle<()> {
         let self_clone = self.clone();
 

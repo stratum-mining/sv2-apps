@@ -102,6 +102,7 @@ impl BitcoinCoreSv2JDP {
             nbits: next_block_header.bits,
         };
         let ntime = next_block_header.time;
+        let min_ntime = *self.next_block_min_time.borrow();
 
         // A coinbase must carry exactly one input. Reject anything else before assembling the
         // block: a zero-input coinbase re-serializes into bytes Bitcoin Core's deserializer reads
@@ -372,6 +373,7 @@ impl BitcoinCoreSv2JDP {
                     JdResponse::Success {
                         prev_hash: initial_validation_context.prev_hash,
                         nbits: initial_validation_context.nbits,
+                        min_ntime,
                         txdata,
                     }
                 } else {
