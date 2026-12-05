@@ -449,7 +449,7 @@ impl TranslatorRuntime<Sv1ServerReady> {
                 error!("Fatal shutdown signal during upstream setup: {:?}", e.kind);
                 return Attempt::Abort(e.kind);
             }
-            warn!("Could not connect to {upstream}: {e:?}");
+            warn!("Could not connect to {upstream}: {}", e.kind);
             return Attempt::Failed;
         }
 
@@ -577,9 +577,11 @@ impl TranslatorRuntime<UpstreamReady> {
                         required_extensions,
                         SharedLock::new(ProtocolReconnect::default()),
                     )
-                    .await?
+                    .await
+                    .map_err(|e| e.kind)?
                     .setup_connection()
                     .await
+                    .map_err(|e| e.kind)
                 }
             },
         );
