@@ -463,52 +463,24 @@ impl JobDeclarator {
             }
         };
 
-        // this allows JobValidationEngine to lookup the corresponding DeclareMiningJob
-        let (allocated_token, downstream_id, bound_identity) =
-            match self.token_manager.allocated_from_active(active_token) {
-                Some(data) => {
-                    debug!(
-                        request_id,
-                        channel_id,
-                        active_token,
-                        allocated_token = data.allocated_token,
-                        downstream_id = data.owner,
-                        "SetCustomMiningJob: active token mapped to allocated token"
-                    );
-                    (data.allocated_token, data.owner, data.user_identity)
-                }
-                None => {
-                    debug!(
-                        request_id,
-                        channel_id,
-                        active_token,
-                        "SetCustomMiningJob: active token not found in TokenManager"
-                    );
-                    return Ok(SetCustomMiningJobResponse::error(
-                        request_id,
-                        channel_id,
-                        ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_MINING_JOB_TOKEN,
-                    ));
-                }
-            };
-
-        // The identity bound to the token at allocation time must match the identity of the
-        // channel presenting it now. A mismatch leaves the token active so a retry from the
-        // correct channel can still succeed.
-        if user_identity != bound_identity {
+        // The token is spent here, before the job is validated: whatever the validator answers,
+        // it authorizes nothing more. It is only spent for the identity it was allocated under,
+        // so a channel under another identity is refused and leaves it active.
+        let Some(spent) = self.token_manager.spend(active_token, user_identity) else {
             debug!(
                 request_id,
-                channel_id, active_token, "SetCustomMiningJob: user_identity mismatch"
+                channel_id,
+                active_token,
+                "SetCustomMiningJob: no active token to spend under this user_identity"
             );
             return Ok(SetCustomMiningJobResponse::error(
                 request_id,
                 channel_id,
                 ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_MINING_JOB_TOKEN,
             ));
-        }
-
-        // Clean up TokenManager
-        self.token_manager.deactivate(active_token);
+        };
+        // this allows JobValidationEngine to lookup the corresponding DeclareMiningJob
+        let (allocated_token, downstream_id) = (spent.allocated_token, spent.owner);
 
         match self
             .job_validator
@@ -708,6 +680,43 @@ mod tests {
                 .load(Ordering::SeqCst),
             1,
             "a matching identity must reach the validator exactly once"
+        );
+    }
+
+    // A token sets one job: presented again, it is refused without reaching the validator.
+    #[tokio::test]
+    async fn set_custom_mining_job_spends_its_token() {
+        let engine = Arc::new(CountingEngine::default());
+        let mut jd = new_test_job_declarator(engine.clone()).await;
+        let allocated_token = jd.token_manager.allocate(0, "farm_01".to_string());
+        let active_token = jd.token_manager.activate(allocated_token, 0).unwrap();
+
+        let first = jd
+            .handle_set_custom_mining_job(
+                dummy_set_custom_mining_job(1, 1, active_token),
+                "farm_01",
+                0,
+                None,
+            )
+            .await
+            .unwrap();
+        let second = jd
+            .handle_set_custom_mining_job(
+                dummy_set_custom_mining_job(2, 1, active_token),
+                "farm_01",
+                0,
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert!(matches!(first, SetCustomMiningJobResponse::Ok(_)));
+        assert!(matches!(second, SetCustomMiningJobResponse::Error(_)));
+        assert_eq!(
+            engine
+                .handle_set_custom_mining_job_calls
+                .load(Ordering::SeqCst),
+            1
         );
     }
 
