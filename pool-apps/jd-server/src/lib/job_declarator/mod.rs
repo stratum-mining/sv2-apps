@@ -52,6 +52,11 @@ const ALLOCATED_TOKEN_TIMEOUT_SECS: u64 = TEMPORARY_TIMEOUT_MULTIPLIER * 60 * 10
 /// Timeout for active tokens (10 seconds).
 const ACTIVE_TOKEN_TIMEOUT_SECS: u64 = 10;
 
+/// How many allocated tokens one downstream holds at most, and how many active ones. A token
+/// past that number takes the place of the downstream's oldest of its kind, an allocated token
+/// that backs a declaration going last.
+const MAX_TOKENS_PER_DOWNSTREAM: usize = 16;
+
 /// How often the janitor tasks run to clean up expired tokens and pending jobs (seconds).
 const JANITOR_INTERVAL_SECS: u64 = 10;
 
@@ -515,8 +520,9 @@ mod tests {
         stratum_core::{
             bitcoin::{BlockHash, hashes::Hash},
             job_declaration_sv2::{
-                DeclareMiningJobOwned, ERROR_CODE_DECLARE_MINING_JOB_MISSING_TXS,
-                ProvideMissingTransactionsSuccessOwned, PushSolutionOwned,
+                AllocateMiningJobTokenOwned, DeclareMiningJobOwned,
+                ERROR_CODE_DECLARE_MINING_JOB_MISSING_TXS, ProvideMissingTransactionsSuccessOwned,
+                PushSolutionOwned,
             },
         },
         utils::types::RequestId,
@@ -529,7 +535,8 @@ mod tests {
     /// calls too, so a test can tell whether a declaration reached the validator. With a
     /// `declaration_gate`, a declaration waits in the validator for a permit, as it waits for a
     /// node. With `missing_transactions`, every declaration is answered as missing some.
-    /// `prev_hash` is the chain tip it tells the job declarator it validated at.
+    /// `prev_hash` is the chain tip it tells the job declarator it validated at, and
+    /// `forgotten_jobs` the allocated tokens of the accepted jobs it was told to drop.
     #[derive(Default)]
     struct CountingEngine {
         handle_set_custom_mining_job_calls: AtomicUsize,
@@ -537,6 +544,7 @@ mod tests {
         declaration_gate: Option<tokio::sync::Semaphore>,
         missing_transactions: bool,
         prev_hash: std::sync::Mutex<Option<BlockHash>>,
+        forgotten_jobs: std::sync::Mutex<Vec<JdToken>>,
     }
 
     #[async_trait::async_trait]
@@ -548,11 +556,11 @@ mod tests {
             _provide_missing_transactions_success: Option<ProvideMissingTransactionsSuccessOwned>,
             _pool_payout_script: &stratum_apps::stratum_core::bitcoin::Script,
         ) -> DeclareMiningJobResult {
+            self.handle_declare_mining_job_calls
+                .fetch_add(1, Ordering::SeqCst);
             if let Some(gate) = &self.declaration_gate {
                 gate.acquire().await.expect("gate stays open").forget();
             }
-            self.handle_declare_mining_job_calls
-                .fetch_add(1, Ordering::SeqCst);
             if self.missing_transactions {
                 DeclareMiningJobResult::MissingTransactions(Vec::new())
             } else {
@@ -583,6 +591,10 @@ mod tests {
 
         fn latest_prev_hash(&self) -> Option<BlockHash> {
             *self.prev_hash.lock().unwrap()
+        }
+
+        fn forget_accepted_job(&self, _downstream_id: DownstreamId, allocated_token: JdToken) {
+            self.forgotten_jobs.lock().unwrap().push(allocated_token);
         }
     }
 
@@ -631,7 +643,8 @@ mod tests {
         let active_token = jd
             .token_manager
             .activate(allocated_token, 0)
-            .expect("allocated token should activate for its own owner");
+            .expect("allocated token should activate for its own owner")
+            .active_token;
 
         let msg = dummy_set_custom_mining_job(1, 1, active_token);
 
@@ -670,7 +683,8 @@ mod tests {
         let active_token = jd
             .token_manager
             .activate(allocated_token, 0)
-            .expect("allocated token should activate for its own owner");
+            .expect("allocated token should activate for its own owner")
+            .active_token;
 
         let msg = dummy_set_custom_mining_job(1, 1, active_token);
 
@@ -698,7 +712,11 @@ mod tests {
         let engine = Arc::new(CountingEngine::default());
         let mut jd = new_test_job_declarator(engine.clone()).await;
         let allocated_token = jd.token_manager.allocate(0, "farm_01".to_string());
-        let active_token = jd.token_manager.activate(allocated_token, 0).unwrap();
+        let active_token = jd
+            .token_manager
+            .activate(allocated_token, 0)
+            .unwrap()
+            .active_token;
 
         let first = jd
             .handle_set_custom_mining_job(
@@ -750,6 +768,40 @@ mod tests {
             }
             other => panic!("expected DeclareMiningJobError, got {other:?}"),
         }
+    }
+
+    // A client that keeps asking for tokens is answered every time, and the tokens it holds stay
+    // as many as one downstream may hold: its oldest are no longer allocated.
+    #[tokio::test]
+    async fn a_client_asking_for_tokens_without_end_keeps_only_its_latest() {
+        let (mut jd, _engine, client_inbox) = job_declarator_missing_transactions().await;
+        let requests = 3 * MAX_TOKENS_PER_DOWNSTREAM;
+        for request_id in 0..requests as u32 {
+            let request = AllocateMiningJobTokenOwned {
+                user_identifier: "farm_01".to_string().try_into().unwrap(),
+                request_id,
+            };
+            jd.handle_allocate_mining_job_token(Some(0), request, None)
+                .await
+                .unwrap();
+            // Each token is allocated at a later time, whatever the clock's resolution.
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let mut allocated = 0;
+        while let Ok((message, _)) = client_inbox.try_recv() {
+            let JobDeclarationOwned::AllocateMiningJobTokenSuccess(success) = message else {
+                panic!("expected AllocateMiningJobTokenSuccess, got {message:?}");
+            };
+            let token = JdToken::from_le_bytes(success.mining_job_token.try_as_array().unwrap());
+            let is_allocated = jd.token_manager.claim_for_declaration(token, 0, 0);
+            assert_eq!(
+                is_allocated,
+                success.request_id as usize >= requests - MAX_TOKENS_PER_DOWNSTREAM
+            );
+            allocated += usize::from(is_allocated);
+        }
+        assert_eq!(allocated, MAX_TOKENS_PER_DOWNSTREAM);
     }
 
     /// A job declarator whose validator finds transactions missing in every declaration, with
@@ -880,6 +932,73 @@ mod tests {
                 .load(Ordering::SeqCst),
             1
         );
+    }
+
+    // The validator keeps an accepted declaration for its active token to resolve to. When that
+    // token gives its place to a newer one, the validator is told to drop the declaration.
+    #[tokio::test]
+    async fn the_validator_drops_the_job_of_a_replaced_active_token() {
+        let engine = Arc::new(CountingEngine::default());
+        let mut jd = new_test_job_declarator(engine.clone()).await;
+        let (client_sender, _client_inbox) = unbounded();
+        jd.job_declarator_io
+            .downstream_client_senders
+            .insert(0, client_sender);
+        jd.downstream_clients.insert(0, Downstream::disconnected(0));
+
+        let mut tokens = Vec::new();
+        for request_id in 0..=MAX_TOKENS_PER_DOWNSTREAM as u32 {
+            let token = jd.token_manager.allocate(0, String::new());
+            jd.handle_declare_mining_job(Some(0), declaration(request_id, token), None)
+                .await
+                .unwrap();
+            tokens.push(token);
+            // So that the next one is activated later, whatever the clock's resolution.
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(*engine.forgotten_jobs.lock().unwrap(), [tokens[0]]);
+    }
+
+    // The same goes for a declaration the validator accepted whose token cannot be activated,
+    // here because it went while the validator was at work: it is refused, and dropped.
+    #[tokio::test]
+    async fn the_validator_drops_a_job_whose_token_cannot_be_activated() {
+        let engine = Arc::new(CountingEngine {
+            declaration_gate: Some(tokio::sync::Semaphore::new(0)),
+            ..Default::default()
+        });
+        let jd = new_test_job_declarator(engine.clone()).await;
+        let (client_sender, client_inbox) = unbounded();
+        jd.job_declarator_io
+            .downstream_client_senders
+            .insert(0, client_sender);
+        jd.downstream_clients.insert(0, Downstream::disconnected(0));
+        let token = jd.token_manager.allocate(0, String::new());
+
+        let mut declaring = jd.clone();
+        let declared = tokio::spawn(async move {
+            declaring
+                .handle_declare_mining_job(Some(0), declaration(1, token), None)
+                .await
+        });
+        // Once the declaration is with the validator, which waits at its gate.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while engine
+                .handle_declare_mining_job_calls
+                .load(Ordering::SeqCst)
+                == 0
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the declaration never reached the validator");
+        jd.token_manager.deallocate(token);
+        engine.declaration_gate.as_ref().unwrap().add_permits(1);
+        declared.await.unwrap().unwrap();
+
+        assert_refused_for_its_token(&client_inbox, 1);
+        assert_eq!(*engine.forgotten_jobs.lock().unwrap(), [token]);
     }
 
     // A declaration that waited for transactions and is not accepted at another chain tip than

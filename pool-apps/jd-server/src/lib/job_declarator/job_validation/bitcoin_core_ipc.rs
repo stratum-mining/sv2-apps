@@ -536,6 +536,12 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
         self.downstream_states.remove(&downstream_id);
     }
 
+    fn forget_accepted_job(&self, downstream_id: DownstreamId, allocated_token: JdToken) {
+        self.downstream_states.with_mut(&downstream_id, |state| {
+            state.declared_custom_jobs.remove(&allocated_token);
+        });
+    }
+
     fn latest_prev_hash(&self) -> Option<BlockHash> {
         self.latest_prev_hash.get().unwrap_or(None)
     }
@@ -1195,6 +1201,37 @@ mod tests {
         state.prune_expired_jobs(7, accepted_at + token_timeout + Duration::from_secs(1));
         assert!(state.declared_custom_jobs.is_empty());
         assert!(state.most_recent_success.is_some());
+    }
+
+    // The engine drops the one accepted job it is told to, and keeps nothing for a downstream it
+    // does not know.
+    #[test]
+    fn forgetting_an_accepted_job_drops_that_job_alone() {
+        let (request_sender, _request_receiver) = async_channel::unbounded();
+        let engine = BitcoinCoreIPCEngine {
+            request_sender,
+            downstream_states: SharedMap::new(),
+            latest_prev_hash: SharedLock::new(None),
+            cancellation_token: CancellationToken::new(),
+            jdp_thread_handle: SharedLock::new(None),
+        };
+        engine.downstream_states.with_mut_or_default(7, |state| {
+            state.declared_custom_jobs.insert(10, accepted_job(1).job);
+            state.declared_custom_jobs.insert(11, accepted_job(1).job);
+        });
+
+        engine.forget_accepted_job(7, 10);
+        engine.forget_accepted_job(8, 10);
+
+        let left = engine.downstream_states.with(&7, |state| {
+            state
+                .declared_custom_jobs
+                .keys()
+                .copied()
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(left, Some(vec![11]));
+        assert!(!engine.downstream_states.contains_key(&8));
     }
 
     // Two declarations a client makes under one request id, each with its own token, are kept

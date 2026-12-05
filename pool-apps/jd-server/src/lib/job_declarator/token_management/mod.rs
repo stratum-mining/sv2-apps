@@ -21,7 +21,10 @@
 //! A token is all a client presents to use it, so its value is drawn at random: no client can
 //! work out a token that was handed to another.
 
-use super::{ACTIVE_TOKEN_TIMEOUT_SECS, ALLOCATED_TOKEN_TIMEOUT_SECS, JANITOR_INTERVAL_SECS};
+use super::{
+    ACTIVE_TOKEN_TIMEOUT_SECS, ALLOCATED_TOKEN_TIMEOUT_SECS, JANITOR_INTERVAL_SECS,
+    MAX_TOKENS_PER_DOWNSTREAM,
+};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -32,7 +35,7 @@ use stratum_apps::{
     task_manager::TaskManager,
     utils::types::{DownstreamId, JdToken, RequestId},
 };
-use tracing::debug;
+use tracing::{debug, info};
 
 /// Data associated with an allocated token.
 #[derive(Clone)]
@@ -60,6 +63,16 @@ pub struct ActiveTokenData {
     pub owner: DownstreamId,
     /// The identity the token was allocated under.
     pub user_identity: String,
+}
+
+/// What activating an allocated token gives.
+pub struct Activated {
+    /// The new active token.
+    pub active_token: JdToken,
+    /// The allocated token behind the active token that gave its place to the new one, when
+    /// the downstream already held [`MAX_TOKENS_PER_DOWNSTREAM`] active tokens. Nothing presents
+    /// that active token any more, so what was kept for it can go.
+    pub replaced: Option<JdToken>,
 }
 
 /// Manager for the tokens used in the Job Declaration process.
@@ -94,9 +107,57 @@ impl TokenManager {
         rand::random()
     }
 
+    /// Makes room in `tokens` for one more token of `downstream_id`: if it holds
+    /// [`MAX_TOKENS_PER_DOWNSTREAM`] there, the first of them to go is removed, and returned.
+    /// `owner_and_rank` tells whose a token is and ranks it: the lowest rank goes first. `kind`
+    /// names the tokens in `tokens` for the log, `"allocated"` or `"active"`.
+    ///
+    /// This goes through all of `tokens`, which is as many as every downstream may hold.
+    ///
+    /// Counting a downstream's tokens and removing one are separate steps, and the caller adds
+    /// the new token after both. The bound therefore holds as long as one downstream's tokens are
+    /// allocated and activated one call at a time, as the job declarator's message loop does.
+    fn make_room<V, R: Ord + Copy>(
+        kind: &'static str,
+        tokens: &SharedMap<JdToken, V>,
+        downstream_id: DownstreamId,
+        owner_and_rank: impl Fn(&V) -> (DownstreamId, R),
+    ) -> Option<V> {
+        let mut held = 0;
+        let mut first_to_go: Option<(R, JdToken)> = None;
+        tokens.for_each(|token, data| {
+            let (owner, rank) = owner_and_rank(data);
+            if owner == downstream_id {
+                held += 1;
+                if first_to_go.is_none_or(|(lowest, _)| rank < lowest) {
+                    first_to_go = Some((rank, token));
+                }
+            }
+        });
+        if held >= MAX_TOKENS_PER_DOWNSTREAM
+            && let Some((_, token)) = first_to_go
+            && let Some((_, replaced)) = tokens.remove(&token)
+        {
+            info!(
+                event = "token_replaced",
+                kind, token, downstream_id, "TokenManager: replaced a downstream's token"
+            );
+            return Some(replaced);
+        }
+        None
+    }
+
     /// Allocates a new token and adds it to the allocated tokens set, bound to the given
     /// identity.
+    ///
+    /// A downstream that already holds [`MAX_TOKENS_PER_DOWNSTREAM`] allocated tokens loses the
+    /// oldest of them, which is from then on refused like any token that is not allocated. A
+    /// token that backs a declaration goes only when every one of them backs one, so a
+    /// declaration waiting for transactions keeps its token while there is another to take.
     pub fn allocate(&self, downstream_id: DownstreamId, user_identity: String) -> JdToken {
+        Self::make_room("allocated", &self.allocated_tokens, downstream_id, |data| {
+            (data.owner, (data.declared_as.is_some(), data.allocated_at))
+        });
         let token = Self::new_token();
         self.allocated_tokens.insert(
             token,
@@ -137,19 +198,26 @@ impl TokenManager {
     /// Takes an allocated token and removes it from the internal set.
     /// Creates a corresponding active token and adds it to the internal set.
     ///
-    /// Returns `Some` with the new active token if the allocated token was present
-    /// and owned by `downstream_id`. Returns `None` if the allocated token has
+    /// Returns `Some` with the new active token, and what it replaced, if the allocated token was
+    /// present and owned by `downstream_id`. Returns `None` if the allocated token has
     /// already been removed (e.g. by disconnect cleanup) or is owned by a
     /// different downstream.
+    ///
+    /// A downstream that already holds [`MAX_TOKENS_PER_DOWNSTREAM`] active tokens loses the
+    /// oldest of them, which is from then on refused like any token that is not active.
     pub fn activate(
         &self,
         allocated_token: JdToken,
         downstream_id: DownstreamId,
-    ) -> Option<JdToken> {
+    ) -> Option<Activated> {
         let (_, allocated_data) = self
             .allocated_tokens
             .remove_if(&allocated_token, |_, data| data.owner == downstream_id)?;
 
+        let replaced = Self::make_room("active", &self.active_tokens, downstream_id, |data| {
+            (data.owner, data.activated_at)
+        })
+        .map(|data| data.allocated_token);
         let activated_token = Self::new_token();
         self.active_tokens.insert(
             activated_token,
@@ -171,7 +239,10 @@ impl TokenManager {
             "TokenManager: activated token"
         );
 
-        Some(activated_token)
+        Some(Activated {
+            active_token: activated_token,
+            replaced,
+        })
     }
 
     /// Spends an active token: removes it and returns what it stood for, if it is active, was
@@ -308,7 +379,7 @@ mod tests {
     async fn an_active_token_is_not_spent_once_it_has_lasted_its_time() {
         let token_manager = token_manager();
         let allocated = token_manager.allocate(0, "identity".to_string());
-        let active = token_manager.activate(allocated, 0).unwrap();
+        let active = token_manager.activate(allocated, 0).unwrap().active_token;
 
         // Still in the map, as it is until the janitor's next pass.
         let timeout = Duration::from_secs(ACTIVE_TOKEN_TIMEOUT_SECS);
@@ -322,7 +393,7 @@ mod tests {
     async fn an_active_token_is_spent_by_one_caller_under_its_identity() {
         let token_manager = token_manager();
         let allocated = token_manager.allocate(0, "identity".to_string());
-        let active = token_manager.activate(allocated, 0).unwrap();
+        let active = token_manager.activate(allocated, 0).unwrap().active_token;
 
         // Another identity does not get it, and does not take it from its owner.
         assert!(token_manager.spend(active, "another identity").is_none());
@@ -340,11 +411,69 @@ mod tests {
         assert_eq!(spent, 1);
     }
 
+    /// Allocates a token to downstream 0 at a later time than any before it, whatever the
+    /// clock's resolution.
+    fn allocate_later(token_manager: &TokenManager) -> JdToken {
+        std::thread::sleep(Duration::from_millis(1));
+        token_manager.allocate(0, String::new())
+    }
+
+    #[tokio::test]
+    async fn a_token_past_what_a_downstream_holds_replaces_its_oldest() {
+        let token_manager = token_manager();
+        let of_another = token_manager.allocate(1, String::new());
+        // The oldest of all backs a declaration, so it is not the one to go.
+        let declared = allocate_later(&token_manager);
+        assert!(token_manager.claim_for_declaration(declared, 0, 0));
+        let tokens: Vec<_> = (0..MAX_TOKENS_PER_DOWNSTREAM)
+            .map(|_| allocate_later(&token_manager))
+            .collect();
+
+        // The oldest that backs no declaration is gone, the others are there, and so is another
+        // downstream's.
+        assert!(token_manager.claim_for_declaration(declared, 0, 0));
+        assert!(!token_manager.claim_for_declaration(tokens[0], 0, 1));
+        for token in &tokens[1..] {
+            assert!(token_manager.claim_for_declaration(*token, 0, 1));
+        }
+        assert!(token_manager.claim_for_declaration(of_another, 1, 0));
+        assert_eq!(
+            token_manager.allocated_tokens.len(),
+            1 + MAX_TOKENS_PER_DOWNSTREAM
+        );
+
+        // Now that every token of the downstream backs a declaration, the oldest of them goes.
+        let past_all_declared = allocate_later(&token_manager);
+        assert!(!token_manager.claim_for_declaration(declared, 0, 0));
+        assert_eq!(
+            token_manager.allocated_tokens.len(),
+            1 + MAX_TOKENS_PER_DOWNSTREAM
+        );
+
+        // Active tokens are counted apart, the same way.
+        let active_of_another = token_manager.activate(of_another, 1).unwrap().active_token;
+        let mut active = Vec::new();
+        for token in tokens[1..].iter().chain([&past_all_declared]) {
+            active.push(token_manager.activate(*token, 0).unwrap().active_token);
+            // So that the next one is activated later, whatever the clock's resolution.
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let last = allocate_later(&token_manager);
+        active.push(token_manager.activate(last, 0).unwrap().active_token);
+        assert_eq!(
+            token_manager.active_tokens.len(),
+            1 + MAX_TOKENS_PER_DOWNSTREAM
+        );
+        assert!(token_manager.spend(active[0], "").is_none());
+        assert!(token_manager.spend(active[1], "").is_some());
+        assert!(token_manager.spend(active_of_another, "").is_some());
+    }
+
     #[tokio::test]
     async fn a_token_does_not_tell_the_next_one() {
         let token_manager = token_manager();
         let allocated = token_manager.allocate(0, "identity".to_string());
-        let active = token_manager.activate(allocated, 0).unwrap();
+        let active = token_manager.activate(allocated, 0).unwrap().active_token;
         let next = token_manager.allocate(0, "identity".to_string());
         assert_ne!(active, allocated.wrapping_add(1));
         assert_ne!(next, active.wrapping_add(1));
