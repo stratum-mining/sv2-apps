@@ -15,8 +15,8 @@
 //! - Deallocating allocated tokens after a configurable timeout.
 //! - Activating tokens that are allocated.
 //! - Deactivating active tokens after a configurable timeout.
-//! - Checking if a token is allocated.
-//! - Checking if a token is active.
+//! - Claiming an allocated token for the one declaration it backs.
+//! - Spending an active token, once.
 //!
 //! A token is all a client presents to use it, so its value is drawn at random: no client can
 //! work out a token that was handed to another.
@@ -174,39 +174,40 @@ impl TokenManager {
         Some(activated_token)
     }
 
-    /// Removes an active token from the internal set.
-    pub fn deactivate(&self, active_token: JdToken) {
-        let removed = self.active_tokens.remove(&active_token);
-        debug!(
-            active_token,
-            removed = removed.is_some(),
-            mapped_allocated_token = removed.as_ref().map(|(_, data)| data.allocated_token),
-            mapped_downstream_id = removed.as_ref().map(|(_, data)| data.owner),
-            active_tokens_len = self.active_tokens.len(),
-            "TokenManager::deactivate"
-        );
-    }
-
-    /// Returns the allocated token, owning downstream, and bound identity that correspond to
-    /// an active token. Returns `None` if the active token is not found, or if it was activated
-    /// longer ago than an active token lasts: the janitor only removes it some time after that.
-    pub fn allocated_from_active(&self, active_token: JdToken) -> Option<ActiveTokenData> {
-        let mapped = self
+    /// Spends an active token: removes it and returns what it stood for, if it is active, was
+    /// allocated under `user_identity` and was activated no longer ago than an active token
+    /// lasts. Otherwise the token is left as it is and `None` is returned.
+    ///
+    /// The check and the removal are one step, so of any number of callers presenting the same
+    /// token, one gets it.
+    pub fn spend(&self, active_token: JdToken, user_identity: &str) -> Option<ActiveTokenData> {
+        // Why the token is not spent, for the log: the three cases are answered alike.
+        let mut refused = "not active";
+        let spent = self
             .active_tokens
-            .with(&active_token, |data| data.clone())
-            .filter(|data| {
-                data.activated_at.elapsed() <= Duration::from_secs(ACTIVE_TOKEN_TIMEOUT_SECS)
-            });
+            .remove_if(&active_token, |_, data| {
+                if data.user_identity != user_identity {
+                    refused = "another user_identity";
+                } else if data.activated_at.elapsed()
+                    > Duration::from_secs(ACTIVE_TOKEN_TIMEOUT_SECS)
+                {
+                    refused = "expired";
+                } else {
+                    return true;
+                }
+                false
+            })
+            .map(|(_, data)| data);
         debug!(
             active_token,
-            mapped_allocated_token = mapped.as_ref().map(|data| data.allocated_token),
-            mapped_downstream_id = mapped.as_ref().map(|data| data.owner),
-            found = mapped.is_some(),
+            mapped_allocated_token = spent.as_ref().map(|data| data.allocated_token),
+            mapped_downstream_id = spent.as_ref().map(|data| data.owner),
+            spent = spent.is_some(),
+            refused = spent.is_none().then_some(refused),
             active_tokens_len = self.active_tokens.len(),
-            allocated_tokens_len = self.allocated_tokens.len(),
-            "TokenManager::allocated_from_active lookup"
+            "TokenManager::spend"
         );
-        mapped
+        spent
     }
 
     /// Clears all allocated and active tokens.
@@ -299,26 +300,49 @@ impl TokenManager {
 mod tests {
     use super::*;
 
+    fn token_manager() -> TokenManager {
+        TokenManager::new(CancellationToken::new(), Arc::new(TaskManager::new()))
+    }
+
     #[tokio::test]
-    async fn an_active_token_is_not_found_once_it_has_lasted_its_time() {
-        let token_manager =
-            TokenManager::new(CancellationToken::new(), Arc::new(TaskManager::new()));
+    async fn an_active_token_is_not_spent_once_it_has_lasted_its_time() {
+        let token_manager = token_manager();
         let allocated = token_manager.allocate(0, "identity".to_string());
         let active = token_manager.activate(allocated, 0).unwrap();
-        assert!(token_manager.allocated_from_active(active).is_some());
 
         // Still in the map, as it is until the janitor's next pass.
         let timeout = Duration::from_secs(ACTIVE_TOKEN_TIMEOUT_SECS);
         token_manager.active_tokens.with_mut(&active, |data| {
             data.activated_at = Instant::now() - timeout - Duration::from_secs(1);
         });
-        assert!(token_manager.allocated_from_active(active).is_none());
+        assert!(token_manager.spend(active, "identity").is_none());
+    }
+
+    #[tokio::test]
+    async fn an_active_token_is_spent_by_one_caller_under_its_identity() {
+        let token_manager = token_manager();
+        let allocated = token_manager.allocate(0, "identity".to_string());
+        let active = token_manager.activate(allocated, 0).unwrap();
+
+        // Another identity does not get it, and does not take it from its owner.
+        assert!(token_manager.spend(active, "another identity").is_none());
+
+        let spent = std::thread::scope(|scope| {
+            let callers: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| token_manager.spend(active, "identity").is_some()))
+                .collect();
+            callers
+                .into_iter()
+                .map(|caller| caller.join().unwrap())
+                .filter(|spent| *spent)
+                .count()
+        });
+        assert_eq!(spent, 1);
     }
 
     #[tokio::test]
     async fn a_token_does_not_tell_the_next_one() {
-        let token_manager =
-            TokenManager::new(CancellationToken::new(), Arc::new(TaskManager::new()));
+        let token_manager = token_manager();
         let allocated = token_manager.allocate(0, "identity".to_string());
         let active = token_manager.activate(allocated, 0).unwrap();
         let next = token_manager.allocate(0, "identity".to_string());
