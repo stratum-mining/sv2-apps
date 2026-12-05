@@ -87,6 +87,14 @@ pub trait JobValidationEngine: Send + Sync {
     /// Called by [`crate::job_declarator::JobDeclarator`] when a downstream disconnects.
     fn cleanup_downstream(&self, downstream_id: DownstreamId);
 
+    /// Drops the declaration accepted with `allocated_token`, which is left without an active
+    /// token before a `SetCustomMiningJob` presented one: the token could not be activated, or
+    /// its active token gave its place to a newer one of the downstream's. No
+    /// `handle_set_custom_mining_job` call is made for it any more.
+    ///
+    /// Default implementation keeps nothing per declaration, so there is nothing to drop.
+    fn forget_accepted_job(&self, _downstream_id: DownstreamId, _allocated_token: JdToken) {}
+
     /// The chain tip the backend validated its latest declaration against, from any downstream,
     /// once it has validated one. The JDS refuses the declarations a client left waiting since
     /// another tip, and answers `stale-chain-tip` when a declaration that waited for

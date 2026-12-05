@@ -217,35 +217,33 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
         let latest_prev_hash = self.job_validator.latest_prev_hash();
         let response = match result {
             // if job is valid, activate token and return DeclareMiningJobSuccess
-            DeclareMiningJobResult::Success => {
-                match self.token_manager.activate(token, client_id) {
-                    Some(activated_token) => {
-                        let declare_mining_job_success = DeclareMiningJobSuccessOwned {
-                            request_id: msg.request_id,
-                            new_mining_job_token: activated_token
-                                .to_le_bytes()
-                                .to_vec()
-                                .try_into()
-                                .expect("must always be valid B0_255"),
-                        };
-                        JobDeclarationOwned::DeclareMiningJobSuccess(declare_mining_job_success)
-                    }
-                    None => {
-                        let declare_mining_job_error = DeclareMiningJobErrorOwned {
-                            request_id: msg.request_id,
-                            error_code: ERROR_CODE_DECLARE_MINING_JOB_INVALID_MINING_JOB_TOKEN
-                                .as_bytes()
-                                .to_vec()
-                                .try_into()
-                                .expect("error code string must be valid B0_255"),
-                            error_details: Vec::new()
-                                .try_into()
-                                .expect("empty array must be valid B0_64K"),
-                        };
-                        JobDeclarationOwned::DeclareMiningJobError(declare_mining_job_error)
-                    }
+            DeclareMiningJobResult::Success => match self.activate_accepted(client_id, token) {
+                Some(activated_token) => {
+                    let declare_mining_job_success = DeclareMiningJobSuccessOwned {
+                        request_id: msg.request_id,
+                        new_mining_job_token: activated_token
+                            .to_le_bytes()
+                            .to_vec()
+                            .try_into()
+                            .expect("must always be valid B0_255"),
+                    };
+                    JobDeclarationOwned::DeclareMiningJobSuccess(declare_mining_job_success)
                 }
-            }
+                None => {
+                    let declare_mining_job_error = DeclareMiningJobErrorOwned {
+                        request_id: msg.request_id,
+                        error_code: ERROR_CODE_DECLARE_MINING_JOB_INVALID_MINING_JOB_TOKEN
+                            .as_bytes()
+                            .to_vec()
+                            .try_into()
+                            .expect("error code string must be valid B0_255"),
+                        error_details: Vec::new()
+                            .try_into()
+                            .expect("empty array must be valid B0_64K"),
+                    };
+                    JobDeclarationOwned::DeclareMiningJobError(declare_mining_job_error)
+                }
+            },
             // if job is invalid, return DeclareMiningJobError
             DeclareMiningJobResult::Error(error) => {
                 // make sure we clean up the allocated token
@@ -356,8 +354,9 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
         let pending_declare_mining_job_token: JdToken = pending.token();
         let (rounds, received_at) = (pending.rounds(), pending.inserted_at);
 
-        // The token may have expired while the declaration waited. Without the token there
-        // is nothing to activate, so the declaration is not validated again.
+        // The token may have expired while the declaration waited, or given its place to a
+        // newer one of the client's. Without the token there is nothing to activate, so the
+        // declaration is not validated again.
         if !self.token_manager.claim_for_declaration(
             pending_declare_mining_job_token,
             client_id,
@@ -420,10 +419,7 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
         let response = match result {
             // if job is valid, activate token and return DeclareMiningJobSuccess
             DeclareMiningJobResult::Success => {
-                match self
-                    .token_manager
-                    .activate(pending_declare_mining_job_token, client_id)
-                {
+                match self.activate_accepted(client_id, pending_declare_mining_job_token) {
                     Some(activated_token) => {
                         let declare_mining_job_success = DeclareMiningJobSuccessOwned {
                             request_id: msg.request_id,
@@ -630,6 +626,22 @@ impl JobDeclarator {
             );
         }
         Ok(())
+    }
+
+    /// Activates the allocated token of a declaration the validator accepted, and returns the
+    /// active token. The validator keeps an accepted declaration for its active token to
+    /// resolve to, so it is told of each one left without: this declaration when its token
+    /// cannot be activated, and the one whose active token gave its place to the new one.
+    fn activate_accepted(&self, client_id: usize, allocated_token: JdToken) -> Option<JdToken> {
+        let Some(activated) = self.token_manager.activate(allocated_token, client_id) else {
+            self.job_validator
+                .forget_accepted_job(client_id, allocated_token);
+            return None;
+        };
+        if let Some(replaced) = activated.replaced {
+            self.job_validator.forget_accepted_job(client_id, replaced);
+        }
+        Some(activated.active_token)
     }
 
     /// Refuses a declaration the JDS does not validate again, with `error_code`, and releases
