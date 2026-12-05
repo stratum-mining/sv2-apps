@@ -2,7 +2,7 @@ use crate::{
     error,
     error::JDSError,
     job_declarator::{
-        JobDeclarationMessage, JobDeclarator,
+        JobDeclarationMessage, JobDeclarator, MAX_PENDING_DECLARATIONS_PER_DOWNSTREAM,
         downstream::{PendingDeclareMiningJob, take_pending_at_other_tips},
         job_validation::DeclareMiningJobResult,
     },
@@ -298,6 +298,21 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
 
         self.refuse_pending_declarations_at_other_tips(client_id, latest_prev_hash, &client_sender)
             .await?;
+        // Counted here, where this declaration has joined the ones waiting and those left from
+        // another tip are gone. Disconnecting the client drops what it has waiting, and its
+        // tokens.
+        let waiting = self
+            .downstream_clients
+            .with(&client_id, |downstream| {
+                downstream.pending_declare_mining_jobs.len()
+            })
+            .unwrap_or(0);
+        if waiting > MAX_PENDING_DECLARATIONS_PER_DOWNSTREAM {
+            return Err(JDSError::disconnect(
+                error::JDSErrorKind::TooManyPendingDeclarations(client_id),
+                client_id,
+            ));
+        }
         self.respond_to_declaration(
             client_id,
             &client_sender,

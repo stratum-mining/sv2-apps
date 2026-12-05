@@ -57,6 +57,10 @@ const ACTIVE_TOKEN_TIMEOUT_SECS: u64 = 10;
 /// that backs a declaration going last.
 const MAX_TOKENS_PER_DOWNSTREAM: usize = 16;
 
+/// How many declarations one downstream has waiting for transactions at most. A client that
+/// leaves one more waiting is disconnected.
+const MAX_PENDING_DECLARATIONS_PER_DOWNSTREAM: usize = 4;
+
 /// How often the janitor tasks run to clean up expired tokens and pending jobs (seconds).
 const JANITOR_INTERVAL_SECS: u64 = 10;
 
@@ -802,6 +806,43 @@ mod tests {
             allocated += usize::from(is_allocated);
         }
         assert_eq!(allocated, MAX_TOKENS_PER_DOWNSTREAM);
+    }
+
+    // A client with as many declarations waiting for transactions as one downstream may is
+    // disconnected when it leaves another waiting, which drops them all with their tokens.
+    //
+    // Reported, with the test this one follows, by CypherBoxLLC, Bamskki and 0bytes.
+    #[tokio::test]
+    async fn a_client_leaving_too_many_declarations_waiting_is_disconnected() {
+        let (mut jd, _engine, client_inbox) = job_declarator_missing_transactions().await;
+        let mut tokens = Vec::new();
+        let mut last = Ok(());
+        for request_id in 0..=MAX_PENDING_DECLARATIONS_PER_DOWNSTREAM as u32 {
+            last.unwrap();
+            tokens.push(jd.token_manager.allocate(0, String::new()));
+            last = jd
+                .handle_declare_mining_job(
+                    Some(0),
+                    declaration(request_id, tokens[tokens.len() - 1]),
+                    None,
+                )
+                .await;
+        }
+        assert_eq!(client_inbox.len(), MAX_PENDING_DECLARATIONS_PER_DOWNSTREAM);
+
+        let error = last.unwrap_err();
+        assert!(matches!(
+            error.kind,
+            error::JDSErrorKind::TooManyPendingDeclarations(0)
+        ));
+        jd.handle_error_action("test", &error);
+        assert!(!jd.downstream_clients.contains_key(&0));
+        for (request_id, token) in tokens.into_iter().enumerate() {
+            assert!(
+                !jd.token_manager
+                    .claim_for_declaration(token, 0, request_id as u32)
+            );
+        }
     }
 
     /// A job declarator whose validator finds transactions missing in every declaration, with
