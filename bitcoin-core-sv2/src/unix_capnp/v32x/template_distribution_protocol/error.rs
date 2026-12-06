@@ -25,7 +25,6 @@ pub enum BitcoinCoreSv2TDPError {
     FailedToGetWaitNextRequestOptions,
     CreateNewBlockRequestInterrupted,
     FailedToWaitForMonitorIpcTemplatesTask,
-    FailedToCreateSolutionDir,
     BootstrapCancelled,
     InvalidBlockRewardRemaining(i64),
 }
