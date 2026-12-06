@@ -120,16 +120,23 @@ impl PayoutMode {
 
     /// Verifies that spendable outputs match the miner-side payout encoded by this mode.
     ///
-    /// OP_RETURN outputs are ignored. [`PayoutMode::FullDonation`] has no miner payout address, so
-    /// it returns success without checking a miner output.
+    /// The values of all outputs, OP_RETURN included, must add up to at most
+    /// [`Amount::MAX_MONEY`]. Apart from that, OP_RETURN outputs are ignored.
+    /// [`PayoutMode::FullDonation`] has no miner payout address, so it does not check a miner
+    /// output.
     pub fn validate_coinbase_outputs(
         &self,
         outputs: &[TxOut],
     ) -> Result<(), PayoutValidationError> {
+        check_output_values(outputs)?;
+
         let Some(script_pubkey) = self.miner_script_pubkey() else {
             return Ok(());
         };
 
+        // Both sums below cover a subset of `outputs`, so they are bounded by the checked total
+        // and cannot overflow. This also keeps the percentage math in `expected_*_miner_sats` in
+        // range.
         let total_spendable_sats = outputs
             .iter()
             .filter(|output| !output.script_pubkey.is_op_return())
@@ -190,6 +197,9 @@ impl PayoutMode {
     /// The extranonce bytes are zero-filled because payout verification only needs the transaction
     /// to decode and expose its outputs; the actual extranonce value does not affect the output
     /// set.
+    ///
+    /// The bytes must decode to exactly one transaction with nothing left over, and that
+    /// transaction must be a coinbase: a single input spending the null outpoint.
     pub fn validate_coinbase_tx_parts(
         &self,
         coinbase_tx_prefix: &[u8],
@@ -205,6 +215,9 @@ impl PayoutMode {
 
         let coinbase: Transaction = deserialize(&coinbase)
             .map_err(|e| PayoutValidationError::DecodeCoinbaseTransaction(e.to_string()))?;
+        if !coinbase.is_coinbase() {
+            return Err(PayoutValidationError::NotCoinbaseTransaction);
+        }
 
         self.validate_coinbase_outputs(&coinbase.output)
     }
@@ -423,6 +436,10 @@ pub enum PayoutValidationError {
     },
     /// Failed to decode the reconstructed coinbase transaction.
     DecodeCoinbaseTransaction(String),
+    /// The reconstructed transaction does not have a single input spending the null outpoint.
+    NotCoinbaseTransaction,
+    /// The coinbase output values add up to more than [`Amount::MAX_MONEY`].
+    OutputValueOutOfRange,
 }
 
 impl fmt::Display for PayoutValidationError {
@@ -442,6 +459,15 @@ impl fmt::Display for PayoutValidationError {
             Self::DecodeCoinbaseTransaction(e) => {
                 write!(f, "failed to decode coinbase transaction: {e}")
             }
+            Self::NotCoinbaseTransaction => write!(
+                f,
+                "transaction is not a coinbase: expected a single input spending the null outpoint"
+            ),
+            Self::OutputValueOutOfRange => write!(
+                f,
+                "coinbase output values exceed the maximum of {} sats",
+                Amount::MAX_MONEY.to_sat()
+            ),
         }
     }
 }
@@ -462,6 +488,17 @@ fn address_part_from_user_identity(user_identity: &str) -> &str {
         .split_once('.')
         .map(|(address, _)| address)
         .unwrap_or(user_identity)
+}
+
+/// Checks that the output values add up to at most [`Amount::MAX_MONEY`], as consensus requires.
+fn check_output_values(outputs: &[TxOut]) -> Result<(), PayoutValidationError> {
+    outputs.iter().try_fold(0u64, |total, output| {
+        total
+            .checked_add(output.value.to_sat())
+            .filter(|&total| total <= Amount::MAX_MONEY.to_sat())
+            .ok_or(PayoutValidationError::OutputValueOutOfRange)
+    })?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -783,5 +820,178 @@ mod tests {
         expected
             .validate_coinbase_tx_parts(&prefix, &suffix, FULL_EXTRANONCE_SIZE)
             .unwrap();
+    }
+
+    #[test]
+    fn rejects_output_values_that_overflow_the_sum() {
+        let expected =
+            PayoutMode::try_from(format!("sri/solo/{MINER_ADDRESS}/w1").as_str()).unwrap();
+
+        // The two large outputs add up to exactly 2^64, so a wrapping sum would leave a spendable
+        // total of 1_000 and make the miner output look like the full reward.
+        let err = validate_tx_outputs(
+            &expected,
+            vec![
+                tx_out(1_000, MINER_ADDRESS),
+                tx_out(1 << 63, OTHER_ADDRESS),
+                tx_out(1 << 63, OTHER_ADDRESS),
+            ],
+        )
+        .unwrap_err();
+
+        assert_eq!(err, PayoutValidationError::OutputValueOutOfRange);
+    }
+
+    #[test]
+    fn rejects_output_values_above_max_money() {
+        let max_money = Amount::MAX_MONEY.to_sat();
+        let solo = PayoutMode::try_from(format!("sri/solo/{MINER_ADDRESS}/w1").as_str()).unwrap();
+        let donate =
+            PayoutMode::try_from(format!("sri/donate/10/{MINER_ADDRESS}/w1").as_str()).unwrap();
+        let op_return = TxOut {
+            value: Amount::from_sat(1),
+            script_pubkey: ScriptBuf::new_op_return([0u8; 4]),
+        };
+
+        for (mode, outputs) in [
+            (&solo, vec![tx_out(max_money + 1, MINER_ADDRESS)]),
+            (&solo, vec![tx_out(u64::MAX, MINER_ADDRESS)]),
+            (
+                &solo,
+                vec![tx_out(max_money, MINER_ADDRESS), op_return.clone()],
+            ),
+            (
+                &donate,
+                vec![tx_out(max_money, OTHER_ADDRESS), tx_out(1, MINER_ADDRESS)],
+            ),
+            (
+                &PayoutMode::FullDonation,
+                vec![tx_out(max_money + 1, OTHER_ADDRESS)],
+            ),
+        ] {
+            assert_eq!(
+                validate_tx_outputs(mode, outputs).unwrap_err(),
+                PayoutValidationError::OutputValueOutOfRange
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_output_total_equal_to_max_money() {
+        let max_money = Amount::MAX_MONEY.to_sat();
+        let solo = PayoutMode::try_from(format!("sri/solo/{MINER_ADDRESS}/w1").as_str()).unwrap();
+        let donate =
+            PayoutMode::try_from(format!("sri/donate/1/{MINER_ADDRESS}/w1").as_str()).unwrap();
+        let legacy = PayoutMode::try_from(MINER_ADDRESS).unwrap();
+
+        validate_tx_outputs(&solo, vec![tx_out(max_money, MINER_ADDRESS)]).unwrap();
+        validate_tx_outputs(
+            &donate,
+            vec![
+                tx_out(max_money / 100, OTHER_ADDRESS),
+                tx_out(max_money - max_money / 100, MINER_ADDRESS),
+            ],
+        )
+        .unwrap();
+        validate_tx_outputs(
+            &legacy,
+            vec![
+                tx_out(max_money / 10, OTHER_ADDRESS),
+                tx_out(max_money - max_money / 10, MINER_ADDRESS),
+            ],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn rejects_transaction_that_is_not_a_coinbase() {
+        let expected =
+            PayoutMode::try_from(format!("sri/solo/{MINER_ADDRESS}/w1").as_str()).unwrap();
+        let (prefix, suffix) = coinbase_tx_parts(vec![tx_out(1_000, MINER_ADDRESS)], &[]);
+
+        // Prefix layout: version (4), input count (1), previous txid (32), previous vout (4).
+        let mut spends_txid = prefix.clone();
+        spends_txid[5] = 0x01;
+        let mut spends_vout_zero = prefix.clone();
+        spends_vout_zero[37..41].copy_from_slice(&[0; 4]);
+
+        for prefix in [spends_txid, spends_vout_zero] {
+            assert_eq!(
+                expected
+                    .validate_coinbase_tx_parts(&prefix, &suffix, FULL_EXTRANONCE_SIZE)
+                    .unwrap_err(),
+                PayoutValidationError::NotCoinbaseTransaction
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_coinbase_like_transaction_with_two_inputs() {
+        let expected =
+            PayoutMode::try_from(format!("sri/solo/{MINER_ADDRESS}/w1").as_str()).unwrap();
+        let (mut prefix, _) = coinbase_tx_parts(vec![], &[]);
+        prefix[4] = 0x02;
+
+        // First input keeps the null outpoint. The second spends a regular outpoint.
+        let mut suffix = Vec::new();
+        suffix.extend([0xff, 0xff, 0xff, 0xff]);
+        suffix.extend([0x11; 32]);
+        suffix.extend([0, 0, 0, 0]);
+        suffix.push(0x00);
+        suffix.extend([0xff, 0xff, 0xff, 0xff]);
+        suffix.extend(serialize(&vec![tx_out(1_000, MINER_ADDRESS)]));
+        suffix.extend([0, 0, 0, 0]);
+
+        assert_eq!(
+            expected
+                .validate_coinbase_tx_parts(&prefix, &suffix, FULL_EXTRANONCE_SIZE)
+                .unwrap_err(),
+            PayoutValidationError::NotCoinbaseTransaction
+        );
+    }
+
+    // Loupe #33: the removed suffix-only parser read outputs from a fixed offset in the suffix and
+    // ignored anything after them. These cases pin the full-transaction behavior from #614.
+    #[test]
+    fn ignores_decoy_outputs_hidden_in_scriptsig_bytes_of_the_suffix() {
+        let expected =
+            PayoutMode::try_from(format!("sri/solo/{MINER_ADDRESS}/w1").as_str()).unwrap();
+
+        // The suffix starts with scriptSig bytes laid out like a sequence followed by an output
+        // vector that pays the miner. The real outputs pay someone else.
+        let mut decoy = vec![0xff, 0xff, 0xff, 0xff];
+        decoy.extend(serialize(&vec![tx_out(1_000, MINER_ADDRESS)]));
+        let (prefix, suffix) = coinbase_tx_parts(vec![tx_out(1_000, OTHER_ADDRESS)], &decoy);
+
+        let err = expected
+            .validate_coinbase_tx_parts(&prefix, &suffix, FULL_EXTRANONCE_SIZE)
+            .unwrap_err();
+
+        assert!(matches!(
+            err,
+            PayoutValidationError::PayoutMismatch {
+                expected_sats: 1_000,
+                actual_sats: 0,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn rejects_trailing_bytes_after_the_coinbase_transaction() {
+        let expected =
+            PayoutMode::try_from(format!("sri/solo/{MINER_ADDRESS}/w1").as_str()).unwrap();
+        let (prefix, mut suffix) = coinbase_tx_parts(vec![tx_out(1_000, OTHER_ADDRESS)], &[]);
+        suffix.extend(serialize(&vec![tx_out(1_000, MINER_ADDRESS)]));
+        suffix.extend([0, 0, 0, 0]);
+
+        let err = expected
+            .validate_coinbase_tx_parts(&prefix, &suffix, FULL_EXTRANONCE_SIZE)
+            .unwrap_err();
+
+        assert!(matches!(
+            err,
+            PayoutValidationError::DecodeCoinbaseTransaction(_)
+        ));
     }
 }
