@@ -10,25 +10,26 @@ use stratum_apps::stratum_core::{
     parsers_sv2::{MiningOwned, TemplateDistributionOwned},
 };
 
-use stratum_apps::stratum_core::{
-    bitcoin::Target,
-    channels_sv2::{
-        Vardiff, VardiffState,
-        extranonce_manager::ExtranonceAllocatorError,
-        server::{
-            error::{ExtendedChannelError, StandardChannelError},
-            extended::ExtendedChannel,
-            share_accounting::{ShareValidationError, ShareValidationResult},
-            standard::StandardChannel,
+use stratum_apps::{
+    stratum_core::{
+        bitcoin::Target,
+        channels_sv2::{
+            Vardiff, VardiffState,
+            extranonce_manager::ExtranonceAllocatorError,
+            server::{
+                error::{ExtendedChannelError, StandardChannelError},
+                extended::ExtendedChannel,
+                share_accounting::{ShareValidationError, ShareValidationResult},
+                standard::StandardChannel,
+            },
         },
+        extensions_sv2::EXTENSION_TYPE_WORKER_HASHRATE_TRACKING,
+        handlers_sv2::HandleMiningMessagesFromClientOwnedAsync,
+        mining_sv2::*,
+        parsers_sv2::Tlv,
+        template_distribution_sv2::SubmitSolutionOwned,
     },
-    extensions_sv2::{
-        EXTENSION_TYPE_WORKER_HASHRATE_TRACKING, TLV_FIELD_TYPE_USER_IDENTITY, UserIdentity,
-    },
-    handlers_sv2::HandleMiningMessagesFromClientOwnedAsync,
-    mining_sv2::*,
-    parsers_sv2::{Tlv, TlvField},
-    template_distribution_sv2::SubmitSolutionOwned,
+    utils::user_identity::user_identity_from_tlvs,
 };
 use tracing::{error, info, warn};
 
@@ -963,20 +964,15 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
         let downstream_id =
             client_id.expect("client_id must be present for downstream_id extraction");
 
-        // Extract user_identity from TLV fields if the extension is negotiated
+        // Extract user_identity from TLV fields if the extension is negotiated. A value that is
+        // not a valid UserIdentity is a malformed message, and disconnects the client like one.
         let negotiated_extensions = self.get_negotiated_extensions_with_client(client_id);
         let user_identity = if negotiated_extensions
             .as_ref()
             .is_ok_and(|exts| exts.contains(&EXTENSION_TYPE_WORKER_HASHRATE_TRACKING))
         {
-            tlv_fields.and_then(|tlvs| {
-                tlvs.iter()
-                    .find(|tlv| {
-                        tlv.r#type.extension_type == EXTENSION_TYPE_WORKER_HASHRATE_TRACKING
-                            && tlv.r#type.field_type == TLV_FIELD_TYPE_USER_IDENTITY
-                    })
-                    .and_then(|tlv| UserIdentity::from_tlv(tlv).ok())
-            })
+            user_identity_from_tlvs(tlv_fields)
+                .map_err(|error| PoolError::disconnect(error, downstream_id))?
         } else {
             None
         };
