@@ -405,7 +405,7 @@ mod tests {
             (long.as_str(), &long[..MAX_USER_IDENTITY_LENGTH]),
         ] {
             let tlv_user_identity = tlv_user_identity_from_sv1_worker_name(worker_name).unwrap();
-            assert_eq!(tlv_user_identity.as_str(), Some(expected));
+            assert_eq!(tlv_user_identity.as_str(), expected);
         }
     }
 }

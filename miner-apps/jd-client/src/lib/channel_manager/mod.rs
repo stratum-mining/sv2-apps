@@ -1663,7 +1663,10 @@ impl ChannelManager {
                                 + self.reserved_downstream_rollable_extranonce_size as u16;
                             let identity = self.user_identity().to_string();
                             let upstream_open = OpenExtendedMiningChannelOwned {
-                                user_identity: identity.as_str().try_into().unwrap(),
+                                user_identity: identity
+                                    .as_str()
+                                    .try_into()
+                                    .map_err(JDCError::shutdown)?,
                                 request_id: UPSTREAM_CHANNEL_REQUEST_ID,
                                 nominal_hash_rate: downstream_channel_request.nominal_hash_rate,
                                 max_target: downstream_channel_request.max_target,
@@ -1820,10 +1823,7 @@ impl ChannelManager {
             let identifier = self.user_identity().to_string();
             let message =
                 JobDeclarationOwned::AllocateMiningJobToken(AllocateMiningJobTokenOwned {
-                    user_identifier: identifier
-                        .as_str()
-                        .try_into()
-                        .expect("Static string should always convert"),
+                    user_identifier: identifier.as_str().try_into().map_err(JDCError::shutdown)?,
                     request_id,
                 });
 

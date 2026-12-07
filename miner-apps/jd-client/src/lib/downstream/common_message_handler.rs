@@ -150,12 +150,12 @@ impl HandleCommonMessagesFromClientOwnedAsync for Downstream {
 
         #[cfg(feature = "monitoring")]
         {
-            let vendor = msg.vendor.as_utf8_or_hex();
-            let hardware_version = msg.hardware_version.as_utf8_or_hex();
+            let vendor = msg.vendor.as_str();
+            let hardware_version = msg.hardware_version.as_str();
             self.client_kind
                 .set(Sv2ClientKind::from_setup_connection(
-                    &vendor,
-                    &hardware_version,
+                    vendor,
+                    hardware_version,
                 ))
                 .map_err(JDCError::shutdown)?;
         }

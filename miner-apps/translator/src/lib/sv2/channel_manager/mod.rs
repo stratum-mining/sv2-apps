@@ -654,7 +654,7 @@ impl ChannelManager {
         match message {
             MiningOwned::OpenExtendedMiningChannel(m) => {
                 let mut open_channel_msg = m.clone();
-                let mut user_identity = m.user_identity.as_utf8_or_hex();
+                let mut user_identity = m.user_identity.as_str().to_string();
                 let hashrate = m.nominal_hash_rate;
                 let min_extranonce_size = m.min_extranonce_size as usize;
                 let max_target = Target::from_le_bytes(m.max_target.to_array());
@@ -698,8 +698,10 @@ impl ChannelManager {
                             // SRI patterns are passed unchanged to preserve pool-side parsing.
                             // See: https://github.com/stratum-mining/sv2-apps/issues/369
                             user_identity = aggregated_upstream_user_identity(&user_identity);
-                            open_channel_msg.user_identity =
-                                user_identity.as_str().try_into().unwrap();
+                            open_channel_msg.user_identity = user_identity
+                                .as_str()
+                                .try_into()
+                                .map_err(TproxyError::shutdown)?;
                         }
                     }
                 }
@@ -2958,7 +2960,7 @@ mod tests {
         };
         assert_eq!(error.request_id, 7);
         assert_eq!(
-            error.error_code.as_utf8_or_hex(),
+            error.error_code.as_str(),
             ERROR_CODE_OPEN_MINING_CHANNEL_CHANNEL_CAPACITY_EXHAUSTED
         );
         assert!(sv1_server_receiver.try_recv().is_err());

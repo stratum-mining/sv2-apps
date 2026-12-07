@@ -62,6 +62,10 @@ mod tests {
         let too_long = tlv(TLV_FIELD_TYPE_USER_IDENTITY, &[b'a'; 33]);
 
         assert!(user_identity_from_tlvs(Some(&[too_long.clone()])).is_err());
+        for not_printable in [&b"w\xc3\xb6rker"[..], b"w\trker", b"w\x7frker"] {
+            let tlvs = [tlv(TLV_FIELD_TYPE_USER_IDENTITY, not_printable)];
+            assert!(user_identity_from_tlvs(Some(&tlvs)).is_err());
+        }
         assert!(user_identity_from_tlvs(Some(&[valid, too_long])).is_err());
     }
 }

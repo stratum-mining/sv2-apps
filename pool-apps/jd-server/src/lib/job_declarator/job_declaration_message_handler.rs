@@ -66,7 +66,7 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
         let client_id =
             client_id.ok_or_else(|| JDSError::shutdown(error::JDSErrorKind::ClientNotFound(0)))?;
 
-        let user_identity = msg.user_identifier.as_utf8_or_hex();
+        let user_identity = msg.user_identifier.as_str().to_string();
 
         let allocated_token = self.token_manager.allocate(client_id, user_identity);
 
@@ -566,7 +566,7 @@ impl JobDeclarator {
                 Some((success.request_id, "accepted".to_string()))
             }
             JobDeclarationOwned::DeclareMiningJobError(error) => {
-                Some((error.request_id, error.error_code.as_utf8_or_hex()))
+                Some((error.request_id, error.error_code.as_str().to_string()))
             }
             _ => None,
         };

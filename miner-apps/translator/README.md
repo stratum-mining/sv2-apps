@@ -418,16 +418,17 @@ failure instead, the miner fails again after reconnecting and causes another fal
 trusts the miners connected to it (see [Trust Model](#trust-model)).
 
 An upstream can also ask tProxy to move with `Reconnect`, for example before maintenance. tProxy
-disconnects its miners as for a fallback, then connects to the requested host and port with the
-same authority key and user identity, so the request can only point to another server of the same
-pool. Once connected, the endpoint takes the rank of the upstream that sent the request, and
-leaving that upstream to follow it is not a failure. If the requested endpoint cannot be used or
-reached, tProxy goes through the configured upstreams from the top again, the one that sent the
-request included. A request arriving less than 5 minutes after the last one tProxy followed is
-ignored, and tProxy stays on the current upstream. A `ChannelEndpointChanged` reconnects to the
-current upstream the same way, so that extensions are negotiated again. Within 5 minutes of the
-last followed request it is ignored like a `Reconnect`, and the extensions negotiated on the
-current connection stay in use.
+disconnects its miners as for a fallback, then connects to the requested host and port with the same
+authority key and user identity, so the request can only point to another server of the same pool.
+Once connected, the endpoint takes the rank of the upstream that sent the request, and leaving that
+upstream to follow it is not a failure. If the requested endpoint cannot be used or reached, tProxy
+goes through the configured upstreams from the top again, the one that sent the request included. A
+`Reconnect` that does not decode, such as one whose host holds a character that is not printable
+ASCII, is ignored like any other malformed message. A request arriving less than 5 minutes after the
+last one tProxy followed is ignored, and tProxy stays on the current upstream. A
+`ChannelEndpointChanged` reconnects to the current upstream the same way, so that extensions are
+negotiated again. Within 5 minutes of the last followed request it is ignored like a `Reconnect`,
+and the extensions negotiated on the current connection stay in use.
 
 Fallback is also triggered by an upstream payout that fails verification (see
 [Solo/Donation Payout Verification](#solodonation-payout-verification)) and by a `SetTarget` above

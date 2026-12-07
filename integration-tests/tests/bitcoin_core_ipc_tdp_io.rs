@@ -208,7 +208,7 @@ async fn assert_tdp_request_tx_data_not_found(
     match not_found_response {
         TemplateDistributionOwned::RequestTransactionDataError(message) => {
             assert_eq!(
-                message.error_code.as_utf8_or_hex(),
+                message.error_code.as_str(),
                 ERROR_CODE_REQUEST_TRANSACTION_DATA_TEMPLATE_ID_NOT_FOUND,
                 "unknown template id must return template-id-not-found",
             );
@@ -258,7 +258,7 @@ async fn assert_tdp_old_template_eventually_stale(
 
         match stale_response {
             TemplateDistributionOwned::RequestTransactionDataError(message) => {
-                let error_code = message.error_code.as_utf8_or_hex();
+                let error_code = message.error_code.as_str();
                 if error_code == ERROR_CODE_REQUEST_TRANSACTION_DATA_STALE_TEMPLATE_ID {
                     break;
                 }
@@ -382,7 +382,7 @@ async fn assert_tdp_template_is_retired(
 
     match response {
         TemplateDistributionOwned::RequestTransactionDataError(message) => {
-            let error_code = message.error_code.as_utf8_or_hex();
+            let error_code = message.error_code.as_str();
             // stale-template-id while a retired template waits out its grace period, and
             // template-id-not-found once it has been destroyed.
             assert!(
