@@ -219,6 +219,10 @@ Keep pool usernames/worker names unique for connected miners. If two connected m
 name, telemetry is not assigned to either of them and the monitoring API reports
 `duplicate_worker_name`.
 
+When the upstream negotiates extension 0x0002 (worker-specific hashrate tracking), Translator Proxy
+sends each worker name with its shares. It replaces every character that is not printable ASCII
+by `?` and keeps the first 32 bytes, so worker names should also be unique in that form.
+
 #### **Upstream Configuration**
 - `address`/`port`: SV2 upstream server connection details
 - `authority_pubkey`: Public key for SV2 connection authentication
