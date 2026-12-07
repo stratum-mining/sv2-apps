@@ -112,7 +112,7 @@ does not reset the shared allocator, job history, or keepalive timer.
 - `aggregate_channels`: 
   - `true`: All miners share one upstream extended channel (more efficient)
   - `false`: Each miner gets its own upstream extended channel (more isolated)
-- `user_identity`: Username for pool authentication (auto-suffixed per miner)
+- `user_identity`: Username for pool authentication (auto-suffixed per miner). Printable ASCII characters only.
 - `verify_payout`: When `true`, verify upstream coinbase payouts against a payout address encoded
   by `user_identity`. Keep `false` for standard pool mining, including pools that use a Bitcoin
   address as the username.

@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use std::net::SocketAddr;
 use stratum_apps::{
-    config_helpers::opt_path_from_toml,
+    config_helpers::{opt_path_from_toml, user_identity_from_toml},
     key_utils::Secp256k1PublicKey,
     payout::{MissingMinerPayoutMode, PayoutMode, PayoutModeError},
     utils::types::{Hashrate, SharesPerMinute},
@@ -90,6 +90,10 @@ pub struct Upstream {
     /// The user identity/username to use when connecting to the pool.
     /// This will be appended with a counter for each mining channel (e.g., username.miner1,
     /// username.miner2).
+    ///
+    /// Only printable ASCII characters (`0x20` to `0x7E`) can be sent upstream. A config file
+    /// that holds any other character fails to load; [`Upstream::new`] does not check.
+    #[serde(deserialize_with = "user_identity_from_toml")]
     pub user_identity: String,
 }
 
@@ -548,6 +552,18 @@ mod tests {
         "#;
         let upstream: Upstream = toml::from_str(toml).unwrap();
         assert_eq!(upstream.user_identity, "");
+    }
+
+    #[test]
+    fn test_upstream_user_identity_toml_not_printable_ascii_is_rejected() {
+        let toml = r#"
+            address = "127.0.0.1"
+            port = 4444
+            authority_pubkey = "9bDuixKmZqAJnrmP746n8zU1wyAQRrus7th9dxnkPg6RzQvCnan"
+            user_identity = "josé.worker"
+        "#;
+        let error = toml::from_str::<Upstream>(toml).unwrap_err();
+        assert!(error.to_string().contains("printable ASCII"));
     }
 
     #[test]

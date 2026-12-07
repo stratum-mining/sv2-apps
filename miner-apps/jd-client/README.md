@@ -96,7 +96,7 @@ Make sure the machine running the JDC has its clock synced with an NTP server. C
 The `[[upstreams]]` array lists the Pool + JDS pairs JDC connects to, tried in the order they appear
 in the file. Each entry requires a `user_identity`: the account name JDC presents to that upstream.
 JDC sends it unchanged as `OpenExtendedMiningChannel.user_identity` to the Pool and as
-`AllocateMiningJobToken.user_identifier` to the JDS.
+`AllocateMiningJobToken.user_identifier` to the JDS, so it can only hold printable ASCII characters.
 
 ```toml
 [[upstreams]]

@@ -5,7 +5,7 @@ use std::{
     str::FromStr,
 };
 use stratum_apps::{
-    config_helpers::{CoinbaseRewardScript, opt_path_from_toml},
+    config_helpers::{CoinbaseRewardScript, opt_path_from_toml, user_identity_from_toml},
     key_utils::Secp256k1PublicKey,
     network_helpers::ResponderCredentials,
     stratum_core::bitcoin::{Amount, TxOut},
@@ -335,6 +335,11 @@ pub struct Upstream {
     // The network address of the JDS.
     pub jds_address: String,
     pub jds_port: u16,
+    /// The account name JDC presents to this upstream.
+    ///
+    /// Only printable ASCII characters (`0x20` to `0x7E`) can be sent upstream. A config file
+    /// that holds any other character fails to load; [`Upstream::new`] does not check.
+    #[serde(deserialize_with = "user_identity_from_toml")]
     pub user_identity: String,
 }
 
@@ -418,6 +423,22 @@ mod tests {
         );
         let upstream: Upstream = toml::from_str(&toml).unwrap();
         assert_eq!(upstream.user_identity, "");
+    }
+
+    #[test]
+    fn test_upstream_user_identity_toml_not_printable_ascii_is_rejected() {
+        let toml = format!(
+            r#"
+            authority_pubkey = "{TEST_PUBKEY}"
+            pool_address = "127.0.0.1"
+            pool_port = 3333
+            jds_address = "127.0.0.1"
+            jds_port = 3334
+            user_identity = "josé.worker"
+            "#
+        );
+        let error = toml::from_str::<Upstream>(&toml).unwrap_err();
+        assert!(error.to_string().contains("printable ASCII"));
     }
 }
 

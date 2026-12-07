@@ -60,6 +60,27 @@ where
     .transpose()
 }
 
+/// Deserialize a `user_identity`, which the Sv2 messages that carry it restrict to printable
+/// ASCII characters (`0x20` to `0x7E`).
+///
+/// Fails on any other character. The length is not checked here: it is up to whoever builds
+/// the message, and an app can send the configured value with a suffix of its own.
+pub fn user_identity_from_toml<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let user_identity = String::deserialize(deserializer)?;
+    if !user_identity
+        .bytes()
+        .all(|byte| matches!(byte, 0x20..=0x7E))
+    {
+        return Err(de::Error::custom(
+            "user_identity must only hold printable ASCII characters (0x20 to 0x7E)",
+        ));
+    }
+    Ok(user_identity)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,5 +177,33 @@ mod tests {
             "error looking key 'THIS_VAR_DOES_NOT_EXIST' up: environment variable not found",
             cfg.to_string()
         );
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct UserIdentityConfig {
+        #[serde(deserialize_with = "user_identity_from_toml")]
+        user_identity: String,
+    }
+
+    #[test]
+    fn user_identity_is_printable_ascii() {
+        let parse = |user_identity: &str| {
+            Config::builder()
+                .add_source(File::from_str(
+                    &format!("user_identity = \"{user_identity}\""),
+                    FileFormat::Toml,
+                ))
+                .build()
+                .unwrap()
+                .try_deserialize::<UserIdentityConfig>()
+        };
+
+        for accepted in ["", "account.worker 1~"] {
+            assert_eq!(parse(accepted).unwrap().user_identity, accepted);
+        }
+        for rejected in ["josé.worker", "tab\\tworker", "del\\u007Fworker"] {
+            let error = parse(rejected).unwrap_err();
+            assert!(error.to_string().contains("printable ASCII"), "{error}");
+        }
     }
 }
