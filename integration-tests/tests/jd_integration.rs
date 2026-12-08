@@ -655,6 +655,173 @@ async fn pool_rejects_reused_set_custom_mining_job_token() {
     shutdown_all!(translator, jdc, pool);
 }
 
+fn open_extended_mining_channel_message(
+    request_id: u32,
+    user_identity: &'static str,
+) -> AnyMessageOwned {
+    AnyMessageOwned::Mining(MiningOwned::OpenExtendedMiningChannel(
+        OpenExtendedMiningChannelOwned {
+            request_id,
+            user_identity: user_identity.try_into().unwrap(),
+            nominal_hash_rate: 1000.0,
+            max_target: [0xff; 32].into(),
+            min_extranonce_size: 0,
+        },
+    ))
+}
+
+// Opens an extended channel on `client`'s connection and gives its id.
+async fn open_channel(client: &MockClient, request_id: u32, user_identity: &'static str) -> u32 {
+    client
+        .send(open_extended_mining_channel_message(
+            request_id,
+            user_identity,
+        ))
+        .await;
+    client
+        .wait_for_message_type(MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS)
+        .await;
+    let success = loop {
+        match client.next_message() {
+            Some((
+                _,
+                AnyMessageOwned::Mining(MiningOwned::OpenExtendedMiningChannelSuccess(msg)),
+            )) => {
+                break msg;
+            }
+            _ => continue,
+        }
+    };
+    assert_eq!(success.request_id, request_id);
+    success.channel_id
+}
+
+// A SetCustomMiningJob of a real JDC that the Pool never got, so its token is unspent, and a
+// mock client with a channel on that Pool to send it from.
+//
+// The fields drop in this order, the clients before what they are connected to.
+struct RecordedCustomJob {
+    set_custom_mining_job: SetCustomMiningJobOwned,
+    channel_id: u32,
+    pool_downstream: MockClient,
+    _jdc_downstream: MockClient,
+    jdc: jd_client_sv2::JobDeclaratorClient,
+    _jdc_pool_sniffers: [sniffer::Sniffer<'static>; 2],
+    pool: pool_sv2::PoolSv2,
+    _tp: template_provider::TemplateProvider,
+}
+
+impl RecordedCustomJob {
+    // JDC's token is allocated under "IT_TEST". `pool_user_identity` is the identity the mock
+    // client opens its channel on the Pool under.
+    async fn new(pool_user_identity: &'static str) -> Self {
+        start_tracing();
+        let (tp, tp_addr) = start_template_provider(None, DifficultyLevel::Low);
+        let (pool, pool_addr, jds_addr, _) =
+            start_pool_with_jds(tp.bitcoin_core(), vec![], vec![], false).await;
+
+        // JDC reaches the Pool through two chained sniffers: the first records JDC's
+        // SetCustomMiningJob, the second drops it, so the Pool never consumes the token.
+        let ignore_set_custom_mining_job = IgnoreMessage::new(
+            MessageDirection::ToUpstream,
+            MESSAGE_TYPE_SET_CUSTOM_MINING_JOB,
+        );
+        let (jdc_pool_drop_sniffer, jdc_pool_drop_sniffer_addr) = start_sniffer(
+            "jdc-pool-drop",
+            pool_addr,
+            false,
+            vec![ignore_set_custom_mining_job.into()],
+            None,
+        );
+        let (jdc_pool_record_sniffer, jdc_pool_record_sniffer_addr) = start_sniffer(
+            "jdc-pool-record",
+            jdc_pool_drop_sniffer_addr,
+            false,
+            vec![],
+            None,
+        );
+        let (jdc, jdc_addr, _) = start_jdc(
+            &[(jdc_pool_record_sniffer_addr, jds_addr)],
+            sv2_tp_config(tp_addr),
+            vec![],
+            vec![],
+            false,
+            None,
+        );
+
+        // A mock downstream opening a channel on JDC is enough to trigger job declaration, and
+        // unlike a real miner it never finds a block, so the recorded job stays valid.
+        let jdc_downstream = MockClient::new(
+            jdc_addr,
+            Some(ClientSetupConnection::new(Protocol::MiningProtocol)),
+        )
+        .await;
+        jdc_downstream
+            .send(open_extended_mining_channel_message(1, "IT_TEST"))
+            .await;
+
+        jdc_pool_record_sniffer
+            .wait_for_message_type(
+                MessageDirection::ToUpstream,
+                MESSAGE_TYPE_SET_CUSTOM_MINING_JOB,
+            )
+            .await;
+        let set_custom_mining_job = loop {
+            match jdc_pool_record_sniffer.next_message_from_downstream() {
+                Some((_, AnyMessageOwned::Mining(MiningOwned::SetCustomMiningJob(msg)))) => {
+                    break msg;
+                }
+                _ => continue,
+            }
+        };
+
+        let pool_downstream = MockClient::new(
+            pool_addr,
+            Some(ClientSetupConnection::new(Protocol::MiningProtocol)),
+        )
+        .await;
+        pool_downstream
+            .wait_for_message_type_and_clean_queue(MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS)
+            .await;
+        let channel_id = open_channel(&pool_downstream, 1, pool_user_identity).await;
+
+        Self {
+            set_custom_mining_job,
+            channel_id,
+            pool_downstream,
+            _jdc_downstream: jdc_downstream,
+            jdc,
+            _jdc_pool_sniffers: [jdc_pool_record_sniffer, jdc_pool_drop_sniffer],
+            pool,
+            _tp: tp,
+        }
+    }
+
+    // Sends `job` on the mock client's channel and gives the error code the Pool answers with.
+    async fn error_code_for(&self, mut job: SetCustomMiningJobOwned) -> String {
+        job.channel_id = self.channel_id;
+        let request_id = job.request_id;
+        self.pool_downstream
+            .send(AnyMessageOwned::Mining(MiningOwned::SetCustomMiningJob(
+                job,
+            )))
+            .await;
+        self.pool_downstream
+            .wait_for_message_type(MESSAGE_TYPE_SET_CUSTOM_MINING_JOB_ERROR)
+            .await;
+        let error = loop {
+            match self.pool_downstream.next_message() {
+                Some((_, AnyMessageOwned::Mining(MiningOwned::SetCustomMiningJobError(msg)))) => {
+                    break msg;
+                }
+                _ => continue,
+            }
+        };
+        assert_eq!(error.request_id, request_id);
+        error.error_code.as_str().to_string()
+    }
+}
+
 // This test verifies that Pool/JDS reject a SetCustomMiningJob when the requesting channel's
 // user_identity differs from the identity its token was allocated under, even though the token
 // itself is still active and the job is valid. Replaying the same job on a channel with the
@@ -662,163 +829,21 @@ async fn pool_rejects_reused_set_custom_mining_job_token() {
 // about identity.
 #[tokio::test]
 async fn pool_rejects_set_custom_mining_job_with_mismatched_user_identity() {
-    start_tracing();
-    let (tp, tp_addr) = start_template_provider(None, DifficultyLevel::Low);
-    let (pool, pool_addr, jds_addr, _) =
-        start_pool_with_jds(tp.bitcoin_core(), vec![], vec![], false).await;
+    let recorded = RecordedCustomJob::new("other_identity").await;
 
-    // JDC reaches the Pool through two chained sniffers: the first records JDC's
-    // SetCustomMiningJob, the second drops it, so the Pool never consumes the token.
-    let ignore_set_custom_mining_job = IgnoreMessage::new(
-        MessageDirection::ToUpstream,
-        MESSAGE_TYPE_SET_CUSTOM_MINING_JOB,
-    );
-    let (_jdc_pool_drop_sniffer, jdc_pool_drop_sniffer_addr) = start_sniffer(
-        "jdc-pool-drop",
-        pool_addr,
-        false,
-        vec![ignore_set_custom_mining_job.into()],
-        None,
-    );
-    let (jdc_pool_record_sniffer, jdc_pool_record_sniffer_addr) = start_sniffer(
-        "jdc-pool-record",
-        jdc_pool_drop_sniffer_addr,
-        false,
-        vec![],
-        None,
-    );
-    let (jdc, jdc_addr, _) = start_jdc(
-        &[(jdc_pool_record_sniffer_addr, jds_addr)],
-        sv2_tp_config(tp_addr),
-        vec![],
-        vec![],
-        false,
-        None,
-    );
-
-    // A mock downstream opening a channel on JDC is enough to trigger job declaration, and
-    // unlike a real miner it never finds a block, so the recorded job stays valid.
-    let jdc_downstream = MockClient::new(
-        jdc_addr,
-        Some(ClientSetupConnection::new(Protocol::MiningProtocol)),
-    )
-    .await;
-    jdc_downstream
-        .send(AnyMessageOwned::Mining(
-            MiningOwned::OpenExtendedMiningChannel(OpenExtendedMiningChannelOwned {
-                request_id: 1,
-                user_identity: "IT_TEST".try_into().unwrap(),
-                nominal_hash_rate: 1000.0,
-                max_target: [0xff; 32].into(),
-                min_extranonce_size: 0,
-            }),
-        ))
-        .await;
-
-    jdc_pool_record_sniffer
-        .wait_for_message_type(
-            MessageDirection::ToUpstream,
-            MESSAGE_TYPE_SET_CUSTOM_MINING_JOB,
-        )
-        .await;
-    let jdc_set_custom_mining_job = loop {
-        match jdc_pool_record_sniffer.next_message_from_downstream() {
-            Some((_, AnyMessageOwned::Mining(MiningOwned::SetCustomMiningJob(msg)))) => break msg,
-            _ => continue,
-        }
-    };
-
-    // Present JDC's still-active token from a separate connection, on a channel opened under
-    // a different identity.
-    let pool_downstream = MockClient::new(
-        pool_addr,
-        Some(ClientSetupConnection::new(Protocol::MiningProtocol)),
-    )
-    .await;
-
-    pool_downstream
-        .wait_for_message_type_and_clean_queue(MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS)
-        .await;
-
-    pool_downstream
-        .send(AnyMessageOwned::Mining(
-            MiningOwned::OpenExtendedMiningChannel(OpenExtendedMiningChannelOwned {
-                request_id: 1,
-                user_identity: "other_identity".try_into().unwrap(),
-                nominal_hash_rate: 1000.0,
-                max_target: [0xff; 32].into(),
-                min_extranonce_size: 0,
-            }),
-        ))
-        .await;
-    pool_downstream
-        .wait_for_message_type(MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS)
-        .await;
-    let mock_channel_id = loop {
-        match pool_downstream.next_message() {
-            Some((
-                _,
-                AnyMessageOwned::Mining(MiningOwned::OpenExtendedMiningChannelSuccess(msg)),
-            )) => break msg.channel_id,
-            _ => continue,
-        }
-    };
-
-    let mut mismatched = jdc_set_custom_mining_job.clone();
-    mismatched.channel_id = mock_channel_id;
-    pool_downstream
-        .send(AnyMessageOwned::Mining(MiningOwned::SetCustomMiningJob(
-            mismatched,
-        )))
-        .await;
-
-    pool_downstream
-        .wait_for_message_type(MESSAGE_TYPE_SET_CUSTOM_MINING_JOB_ERROR)
-        .await;
-    let set_custom_mining_job_error = loop {
-        match pool_downstream.next_message() {
-            Some((_, AnyMessageOwned::Mining(MiningOwned::SetCustomMiningJobError(msg)))) => {
-                break msg;
-            }
-            _ => continue,
-        }
-    };
     assert_eq!(
-        set_custom_mining_job_error.request_id,
-        jdc_set_custom_mining_job.request_id
-    );
-    assert_eq!(
-        set_custom_mining_job_error.error_code.as_str(),
+        recorded
+            .error_code_for(recorded.set_custom_mining_job.clone())
+            .await,
         ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_MINING_JOB_TOKEN,
         "SetCustomMiningJobError should use invalid-mining-job-token for a mismatched identity"
     );
 
     // Same token and job, only the channel identity changes.
-    pool_downstream
-        .send(AnyMessageOwned::Mining(
-            MiningOwned::OpenExtendedMiningChannel(OpenExtendedMiningChannelOwned {
-                request_id: 2,
-                user_identity: "IT_TEST".try_into().unwrap(),
-                nominal_hash_rate: 1000.0,
-                max_target: [0xff; 32].into(),
-                min_extranonce_size: 0,
-            }),
-        ))
-        .await;
-    pool_downstream
-        .wait_for_message_type(MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS)
-        .await;
-    let matching_channel_id = loop {
-        match pool_downstream.next_message() {
-            Some((
-                _,
-                AnyMessageOwned::Mining(MiningOwned::OpenExtendedMiningChannelSuccess(msg)),
-            )) => break msg.channel_id,
-            _ => continue,
-        }
-    };
+    let pool_downstream = &recorded.pool_downstream;
+    let matching_channel_id = open_channel(pool_downstream, 2, "IT_TEST").await;
 
-    let mut matching = jdc_set_custom_mining_job.clone();
+    let mut matching = recorded.set_custom_mining_job.clone();
     matching.channel_id = matching_channel_id;
     pool_downstream
         .send(AnyMessageOwned::Mining(MiningOwned::SetCustomMiningJob(
@@ -839,14 +864,14 @@ async fn pool_rejects_set_custom_mining_job_with_mismatched_user_identity() {
     };
     assert_eq!(
         set_custom_mining_job_success.request_id,
-        jdc_set_custom_mining_job.request_id
+        recorded.set_custom_mining_job.request_id
     );
     assert_eq!(
         set_custom_mining_job_success.channel_id,
         matching_channel_id
     );
 
-    shutdown_all!(jdc, pool);
+    shutdown_all!(recorded.jdc, recorded.pool);
 }
 
 // This test verifies that JDS does not exit when it receives a `SubmitSolution`
