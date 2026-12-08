@@ -178,13 +178,15 @@ Then commit the updated file along with your code changes.
 
 The `sv2-ui` project consumes this schema to generate TypeScript types and API clients. Keeping it in sync ensures the frontend stays compatible with the backend.
 
-#### API Compatibility Guidelines
+#### API Stability
 
-When modifying the monitoring API, follow these guidelines:
+The monitoring API is not stable yet. A PR may change or remove an existing endpoint, field or response structure when that is the better design. It does not have to add next to what already exists.
 
-1. **Keep existing fields backward-compatible** - The `/api/v1` endpoint fields should remain stable
-2. **Add new data via optional fields or new endpoints** - Don't modify existing response structures
-3. **Don't change field types or semantics** - Existing field definitions within the same API version are immutable
+A PR that changes something an existing client relies on must:
+
+1. **Regenerate `openapi.json`** - As described above. CI fails otherwise
+2. **List what breaks in its description** - The endpoints and fields that change or go away, so they can be called out as breaking changes in the release notes (see [RELEASE.md](RELEASE.md))
+3. **Say what a consumer has to change** - Merging the PR opens an issue in the `sv2-ui` repository that links back to it, and its description is what the `sv2-ui` maintainers read first
 
 ### Versioning and public dependencies
 
