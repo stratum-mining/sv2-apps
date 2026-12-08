@@ -18,7 +18,9 @@ authority_public_key = "9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72"
 # How many shares we expect to receive in a minute (determines difficulty targets)
 shares_per_minute = 6.0
 
-# How many shares do we want to acknowledge in a batch
+# How many accepted shares are acknowledged together, at most. Accepted shares are also
+# acknowledged every 30 seconds, so a batch only fills on a channel that submits more than
+# this many shares in that time. With 0, shares are acknowledged only every 30 seconds.
 share_batch_size = 10
 
 # Number of rollable extranonce bytes reserved for extended downstreams (default 8)
