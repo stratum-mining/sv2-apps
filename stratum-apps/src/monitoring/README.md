@@ -2,6 +2,8 @@
 
 HTTP JSON API and Prometheus metrics for SV2 applications.
 
+This API is not stable yet: endpoints and fields can change or go away between releases. Breaking changes are listed in the release notes.
+
 ## API Endpoints
 
 Endpoints returning lists support pagination via `?offset=N&limit=M` query params.
