@@ -38,7 +38,7 @@ async fn pool_monitoring_with_sv2_mining_device() {
     start_tracing();
     let (_tp, tp_addr) = start_template_provider(None, DifficultyLevel::Low);
     let (pool, pool_addr, pool_monitoring) =
-        start_pool(sv2_tp_config(tp_addr), vec![], vec![], true).await;
+        start_pool(sv2_tp_config(tp_addr), vec![], vec![], true, 1).await;
     let (sniffer, sniffer_addr) = start_sniffer("A", pool_addr, false, vec![], None);
     // Give the mining device an explicit user_id so its user_identity label on
     // the pool's per-channel metrics is a meaningful value to assert against.
@@ -108,7 +108,7 @@ async fn pool_and_tproxy_monitoring_with_sv1_miner() {
     start_tracing();
     let (_tp, tp_addr) = start_template_provider(None, DifficultyLevel::Low);
     let (pool, pool_addr, pool_monitoring) =
-        start_pool(sv2_tp_config(tp_addr), vec![], vec![], true).await;
+        start_pool(sv2_tp_config(tp_addr), vec![], vec![], true, 1).await;
     let (sniffer, sniffer_addr) = start_sniffer("0", pool_addr, false, vec![], None);
     let (tproxy, tproxy_addr, tproxy_monitoring) =
         start_sv2_translator(&[sniffer_addr], false, vec![], vec![], None, true).await;
@@ -338,7 +338,7 @@ async fn pool_api_endpoints_static() {
     start_tracing();
     let (_tp, tp_addr) = start_template_provider(None, DifficultyLevel::Low);
     let (pool, _pool_addr, pool_monitoring) =
-        start_pool(sv2_tp_config(tp_addr), vec![], vec![], true).await;
+        start_pool(sv2_tp_config(tp_addr), vec![], vec![], true, 1).await;
     let pool_mon =
         MonitoringApi::builder(pool_monitoring.expect("pool monitoring should be enabled")).build();
 
@@ -386,7 +386,7 @@ async fn pool_api_endpoints_with_miner() {
     start_tracing();
     let (_tp, tp_addr) = start_template_provider(None, DifficultyLevel::Low);
     let (pool, pool_addr, pool_monitoring) =
-        start_pool(sv2_tp_config(tp_addr), vec![], vec![], true).await;
+        start_pool(sv2_tp_config(tp_addr), vec![], vec![], true, 1).await;
     let (sniffer, sniffer_addr) = start_sniffer("A", pool_addr, false, vec![], None);
     // Explicit user_id so the per-channel Prometheus user_identity label is meaningful.
     start_mining_device_sv2(
@@ -505,7 +505,7 @@ async fn tproxy_api_endpoints_static() {
     start_tracing();
     let (_tp, tp_addr) = start_template_provider(None, DifficultyLevel::Low);
     let (pool, pool_addr, _pool_monitoring) =
-        start_pool(sv2_tp_config(tp_addr), vec![], vec![], false).await;
+        start_pool(sv2_tp_config(tp_addr), vec![], vec![], false, 1).await;
     let (tproxy, _tproxy_addr, tproxy_monitoring) =
         start_sv2_translator(&[pool_addr], false, vec![], vec![], None, true).await;
     let tproxy_mon =
@@ -542,7 +542,7 @@ async fn tproxy_api_endpoints_with_miner() {
     start_tracing();
     let (_tp, tp_addr) = start_template_provider(None, DifficultyLevel::Low);
     let (pool, pool_addr, _pool_monitoring) =
-        start_pool(sv2_tp_config(tp_addr), vec![], vec![], false).await;
+        start_pool(sv2_tp_config(tp_addr), vec![], vec![], false, 1).await;
     let (sniffer, sniffer_addr) = start_sniffer("0", pool_addr, false, vec![], None);
     let (tproxy, tproxy_addr, tproxy_monitoring) =
         start_sv2_translator(&[sniffer_addr], false, vec![], vec![], None, true).await;

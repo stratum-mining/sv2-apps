@@ -29,7 +29,9 @@ pool_signature = "Stratum V2 SRI Pool"
 
 # How many shares we expect to receive in a minute (determines difficulty targets)
 shares_per_minute = 6.0
-# How many shares do we want to acknowledge in a batch
+# How many accepted shares are acknowledged together, at most. Accepted shares are also
+# acknowledged every 30 seconds, so a batch only fills on a channel that submits more than
+# this many shares in that time. With 0, shares are acknowledged only every 30 seconds.
 share_batch_size = 10
 # Past jobs retained per channel for late-share validation (optional). Unset or 0 uses the
 # channels_sv2 default of 16; set `ceil(16s / your job interval)` to reclaim ~4.5 kB per job.

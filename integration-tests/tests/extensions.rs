@@ -40,6 +40,7 @@ async fn test_extension_negotiation_with_tlv_in_submit_shares() {
         supported_extensions.clone(),
         vec![],
         false,
+        1,
     )
     .await;
     let (pool_translator_sniffer, pool_translator_sniffer_addr) =
