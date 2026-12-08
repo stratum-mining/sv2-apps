@@ -328,30 +328,37 @@ pub(crate) fn aggregated_upstream_user_identity(user_identity: &str) -> String {
 /// Builds the TLV `UserIdentity` used by extension 0x0002 from an SV1 worker name.
 ///
 /// This is intentionally TLV-specific: the full SV1 username and derived worker
-/// name stay unmodified in translator state, and truncation only happens when
+/// name stay unmodified in translator state, and they are only adapted when
 /// extension 0x0002 has been negotiated and the wire TLV is being built.
+///
+/// The TLV value holds at most 32 bytes of printable ASCII (`0x20` to `0x7E`), while an SV1
+/// worker name is any string the miner sends. Every character outside that range is replaced
+/// by `?`, and the result is truncated to 32 bytes, so that no SV1 worker name can keep its
+/// shares from being submitted. Worker names that only differ in replaced characters, or past
+/// the truncation point, reach the upstream as the same `user_identity`.
+///
+/// This runs for every share, and so does the warning about an adapted worker name.
 pub(crate) fn tlv_user_identity_from_sv1_worker_name(
     sv1_worker_name: &str,
 ) -> Result<UserIdentity, TproxyErrorKind> {
-    let len = sv1_worker_name.len();
-    let tlv_user_identity = if len <= MAX_USER_IDENTITY_LENGTH {
-        sv1_worker_name
-    } else {
-        let mut end = MAX_USER_IDENTITY_LENGTH;
-        while end > 0 && !sv1_worker_name.is_char_boundary(end) {
-            end -= 1;
-        }
-        let tlv_user_identity = &sv1_worker_name[..end];
+    let mut tlv_user_identity: String = sv1_worker_name
+        .chars()
+        .map(|c| if matches!(c, ' '..='~') { c } else { '?' })
+        .collect();
+    // Only ASCII is left, so any byte offset is a character boundary.
+    tlv_user_identity.truncate(MAX_USER_IDENTITY_LENGTH);
+    if tlv_user_identity != sv1_worker_name {
         warn!(
-            "extension 0x0002 negotiated; sv1_worker_name '{}' exceeds {} bytes ({} bytes), \
-             truncating TLV user_identity to '{}'",
-            sv1_worker_name, MAX_USER_IDENTITY_LENGTH, len, tlv_user_identity
+            "extension 0x0002 negotiated; sv1_worker_name '{}' is not at most {} bytes of \
+             printable ASCII, sending TLV user_identity '{}'",
+            sv1_worker_name.escape_debug(),
+            MAX_USER_IDENTITY_LENGTH,
+            tlv_user_identity
         );
-        tlv_user_identity
-    };
+    }
 
-    UserIdentity::new(tlv_user_identity)
-        .map_err(|_| TproxyErrorKind::InvalidUserIdentity(tlv_user_identity.to_string()))
+    UserIdentity::new(&tlv_user_identity)
+        .map_err(|_| TproxyErrorKind::InvalidUserIdentity(tlv_user_identity))
 }
 
 #[cfg(test)]
@@ -386,13 +393,19 @@ mod tests {
     }
 
     #[test]
-    fn truncates_tlv_user_identity_without_splitting_utf8() {
-        let worker_name = format!("{}é", "a".repeat(MAX_USER_IDENTITY_LENGTH - 1));
-        let tlv_user_identity = tlv_user_identity_from_sv1_worker_name(&worker_name)
-            .expect("truncated worker name should build a valid TLV UserIdentity");
-        let expected = "a".repeat(MAX_USER_IDENTITY_LENGTH - 1);
-
-        assert_eq!(tlv_user_identity.len(), MAX_USER_IDENTITY_LENGTH - 1);
-        assert_eq!(tlv_user_identity.as_str(), Some(expected.as_str()));
+    fn adapts_sv1_worker_name_to_tlv_user_identity() {
+        let long = "a".repeat(MAX_USER_IDENTITY_LENGTH + 1);
+        let cyrillic = format!("{}{}", "ж".repeat(7), "a".repeat(19));
+        for (worker_name, expected) in [
+            ("worker 1~", "worker 1~"),
+            ("wörker\t1", "w?rker?1"),
+            ("a\x1fb\x7fc", "a?b?c"),
+            // 33 bytes, 26 characters: nothing is lost to truncation.
+            (cyrillic.as_str(), "???????aaaaaaaaaaaaaaaaaaa"),
+            (long.as_str(), &long[..MAX_USER_IDENTITY_LENGTH]),
+        ] {
+            let tlv_user_identity = tlv_user_identity_from_sv1_worker_name(worker_name).unwrap();
+            assert_eq!(tlv_user_identity.as_str(), expected);
+        }
     }
 }

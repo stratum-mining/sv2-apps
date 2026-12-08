@@ -242,8 +242,7 @@ async fn jdc_sends_per_upstream_identity() {
         }
     };
 
-    let identity_str =
-        std::str::from_utf8(oemc.user_identity.as_ref()).expect("user_identity is not valid UTF-8");
+    let identity_str = oemc.user_identity.as_str();
     assert_eq!(
         identity_str, PER_UPSTREAM_IDENTITY,
         "expected per-upstream identity '{PER_UPSTREAM_IDENTITY}', got '{identity_str}'"

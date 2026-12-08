@@ -24,18 +24,15 @@ use stratum_apps::{
                 standard::StandardChannel,
             },
         },
-        extensions_sv2::{
-            EXTENSION_TYPE_WORKER_HASHRATE_TRACKING, TLV_FIELD_TYPE_USER_IDENTITY, UserIdentity,
-        },
+        extensions_sv2::EXTENSION_TYPE_WORKER_HASHRATE_TRACKING,
         handlers_sv2::HandleMiningMessagesFromClientOwnedAsync,
         mining_sv2::*,
         parsers_sv2::{
             AnyMessageOwned, JobDeclarationOwned, MiningOwned, TemplateDistributionOwned, Tlv,
-            TlvField,
         },
         template_distribution_sv2::SubmitSolutionOwned,
     },
-    utils::types::OutboundFrame,
+    utils::{types::OutboundFrame, user_identity::user_identity_from_tlvs},
 };
 use tracing::{debug, error, info, warn};
 
@@ -217,7 +214,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
         let request_id = msg.request_id;
-        let user_identity = msg.user_identity.as_utf8_or_hex();
+        let user_identity = msg.user_identity.as_str();
         let downstream_id =
             client_id.expect("client_id must be present for downstream_id extraction");
 
@@ -438,7 +435,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
         msg: OpenExtendedMiningChannelOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        let user_identity = msg.user_identity.as_utf8_or_hex();
+        let user_identity = msg.user_identity.as_str();
         let downstream_id =
             client_id.expect("client_id must be present for downstream_id extraction");
 
@@ -1143,6 +1140,15 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
         let downstream_id =
             client_id.expect("client_id must be present for downstream_id extraction");
         let negotiated_extensions = self.get_negotiated_extensions_with_client(client_id);
+        // A user_identity TLV that is not a valid UserIdentity is a malformed message, and
+        // disconnects the client like one. JDC has no other use for the value.
+        if negotiated_extensions
+            .as_ref()
+            .is_ok_and(|exts| exts.contains(&EXTENSION_TYPE_WORKER_HASHRATE_TRACKING))
+        {
+            user_identity_from_tlvs(tlv_fields)
+                .map_err(|error| JDCError::disconnect(error, downstream_id))?;
+        }
 
         let build_error = |code: &str| {
             MiningOwned::SubmitSharesError(SubmitSharesErrorOwned {
@@ -1164,24 +1170,6 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
         let messages = self.with_registered_downstream(downstream_id, |downstream| {
             let validation = downstream.extended_channels.with_mut(&channel_id, |extended_channel| {
                 let mut messages: Vec<RouteMessageTo> = vec![];
-                // here we extract and set the user_identity from the TLV fields if the extension is negotiated
-                let _user_identity = if negotiated_extensions
-                    .as_ref()
-                    .is_ok_and(|exts| exts.contains(&EXTENSION_TYPE_WORKER_HASHRATE_TRACKING))
-                {
-                    tlv_fields.and_then(|tlvs| {
-                        tlvs.iter()
-                            .find(|tlv| {
-                                tlv.r#type.extension_type
-                                    == EXTENSION_TYPE_WORKER_HASHRATE_TRACKING
-                                    && tlv.r#type.field_type == TLV_FIELD_TYPE_USER_IDENTITY
-                            })
-                            .and_then(|tlv| UserIdentity::from_tlv(tlv).ok())
-                    })
-                } else {
-                    None
-                };
-
                 let res = extended_channel.validate_share(msg.clone());
                 let mut is_downstream_share_valid = false;
                 let mut downstream_share_hash: Option<sha256d::Hash> = None;

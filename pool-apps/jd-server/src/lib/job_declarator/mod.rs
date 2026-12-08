@@ -652,7 +652,7 @@ mod tests {
         match response {
             SetCustomMiningJobResponse::Error(err) => {
                 assert_eq!(
-                    err.error_code.as_utf8_or_hex(),
+                    err.error_code.as_str(),
                     ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_MINING_JOB_TOKEN,
                     "mismatched identity should be rejected as invalid-mining-job-token"
                 );
@@ -717,7 +717,7 @@ mod tests {
             JobDeclarationOwned::DeclareMiningJobError(err) => {
                 assert_eq!(err.request_id, 7);
                 assert_eq!(
-                    err.error_code.as_utf8_or_hex(),
+                    err.error_code.as_str(),
                     ERROR_CODE_DECLARE_MINING_JOB_MISSING_TXS
                 );
             }

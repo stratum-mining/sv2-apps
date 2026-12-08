@@ -529,7 +529,7 @@ impl Device {
     fn handle_submit_shares_error(&mut self, m: SubmitSharesErrorOwned) {
         error!(
             "Received SubmitSharesError with error code {}",
-            std::str::from_utf8(m.error_code.as_ref()).unwrap_or("unknown error code")
+            m.error_code.as_str()
         );
     }
 

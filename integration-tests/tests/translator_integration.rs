@@ -2656,8 +2656,7 @@ async fn tproxy_sends_per_upstream_user_identity() {
         }
     };
 
-    let identity_str =
-        std::str::from_utf8(oemc.user_identity.as_ref()).expect("user_identity is not valid UTF-8");
+    let identity_str = oemc.user_identity.as_str();
     let expected = format!("{}.miner1", PER_UPSTREAM_IDENTITY);
     assert_eq!(
         identity_str, expected,
@@ -2737,8 +2736,7 @@ async fn tproxy_per_upstream_user_identity_switches_on_fallback() {
         }
     };
 
-    let identity_str =
-        std::str::from_utf8(oemc.user_identity.as_ref()).expect("user_identity is not valid UTF-8");
+    let identity_str = oemc.user_identity.as_str();
     let expected = format!("{}.miner1", FALLBACK_IDENTITY);
     assert_eq!(
         identity_str, expected,

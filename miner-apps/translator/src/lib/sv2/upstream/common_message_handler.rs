@@ -67,11 +67,13 @@ impl HandleCommonMessagesFromServerOwnedAsync for Upstream {
     ) -> Result<(), Self::Error> {
         info!("Received: {}", msg);
         // A host tProxy cannot use is handled like an unreachable one: tProxy moves on to the
-        // configured upstreams.
-        let new_host = std::str::from_utf8(msg.new_host.as_bytes())
-            .ok()
-            .filter(|host| !host.chars().any(|c| c.is_whitespace() || c.is_control()))
-            .ok_or(TproxyError::fallback(TproxyErrorKind::InvalidReconnectHost))?;
+        // configured upstreams. A `Str0255` only holds printable ASCII, which leaves the space
+        // to rule out here: a `Reconnect` whose `new_host` holds any other byte does not decode,
+        // and is logged and dropped before it reaches this handler.
+        let new_host = msg.new_host.as_str();
+        if new_host.contains(' ') {
+            return Err(TproxyError::fallback(TproxyErrorKind::InvalidReconnectHost));
+        }
 
         // The spec forbids reconnecting to a server signed by a different authority key, so the
         // new endpoint keeps this upstream's key, as well as its user identity.
@@ -198,20 +200,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reconnect_that_does_not_decode_is_logged_and_dropped() {
+        let mut upstream = upstream();
+
+        // ext_type 0, msg_type 0x04 (Reconnect), 5 bytes of payload: a `new_host` of two bytes
+        // that are not printable ASCII, then the port.
+        let header = stratum_apps::stratum_core::framing_sv2::header::Header::from_bytes(&[
+            0, 0, 0x04, 5, 0, 0,
+        ])
+        .unwrap();
+        let mut payload = [2, 0xff, 0xfe, 0x5c, 0x11];
+        let error = upstream
+            .handle_common_message_frame_from_server(None, header, &mut payload)
+            .await
+            .unwrap_err();
+        assert!(matches!(error.action, Action::Log));
+        assert!(matches!(error.kind, TproxyErrorKind::ParserError(_)));
+    }
+
+    #[tokio::test]
     async fn reconnect_to_an_unusable_host_falls_back() {
         let mut upstream = upstream();
 
-        for new_host in [
-            Str0255Owned::new(vec![0xff, 0xfe]).unwrap(),
-            "pool .example".try_into().unwrap(),
-        ] {
-            let error = upstream
-                .handle_reconnect(None, reconnect(new_host, 4444), None)
-                .await
-                .unwrap_err();
-            assert!(matches!(error.action, Action::Fallback));
-            assert!(matches!(error.kind, TproxyErrorKind::InvalidReconnectHost));
-        }
+        let error = upstream
+            .handle_reconnect(
+                None,
+                reconnect("pool .example".try_into().unwrap(), 4444),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error.action, Action::Fallback));
+        assert!(matches!(error.kind, TproxyErrorKind::InvalidReconnectHost));
     }
 
     #[tokio::test]

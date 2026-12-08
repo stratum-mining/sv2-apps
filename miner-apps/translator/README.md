@@ -112,7 +112,7 @@ does not reset the shared allocator, job history, or keepalive timer.
 - `aggregate_channels`: 
   - `true`: All miners share one upstream extended channel (more efficient)
   - `false`: Each miner gets its own upstream extended channel (more isolated)
-- `user_identity`: Username for pool authentication (auto-suffixed per miner)
+- `user_identity`: Username for pool authentication (auto-suffixed per miner). Printable ASCII characters only.
 - `verify_payout`: When `true`, verify upstream coinbase payouts against a payout address encoded
   by `user_identity`. Keep `false` for standard pool mining, including pools that use a Bitcoin
   address as the username.
@@ -218,6 +218,10 @@ port matches `downstream_port`.
 Keep pool usernames/worker names unique for connected miners. If two connected miners use the same
 name, telemetry is not assigned to either of them and the monitoring API reports
 `duplicate_worker_name`.
+
+When the upstream negotiates extension 0x0002 (worker-specific hashrate tracking), Translator Proxy
+sends each worker name with its shares. It replaces every character that is not printable ASCII
+by `?` and keeps the first 32 bytes, so worker names should also be unique in that form.
 
 #### **Upstream Configuration**
 - `address`/`port`: SV2 upstream server connection details
@@ -414,16 +418,17 @@ failure instead, the miner fails again after reconnecting and causes another fal
 trusts the miners connected to it (see [Trust Model](#trust-model)).
 
 An upstream can also ask tProxy to move with `Reconnect`, for example before maintenance. tProxy
-disconnects its miners as for a fallback, then connects to the requested host and port with the
-same authority key and user identity, so the request can only point to another server of the same
-pool. Once connected, the endpoint takes the rank of the upstream that sent the request, and
-leaving that upstream to follow it is not a failure. If the requested endpoint cannot be used or
-reached, tProxy goes through the configured upstreams from the top again, the one that sent the
-request included. A request arriving less than 5 minutes after the last one tProxy followed is
-ignored, and tProxy stays on the current upstream. A `ChannelEndpointChanged` reconnects to the
-current upstream the same way, so that extensions are negotiated again. Within 5 minutes of the
-last followed request it is ignored like a `Reconnect`, and the extensions negotiated on the
-current connection stay in use.
+disconnects its miners as for a fallback, then connects to the requested host and port with the same
+authority key and user identity, so the request can only point to another server of the same pool.
+Once connected, the endpoint takes the rank of the upstream that sent the request, and leaving that
+upstream to follow it is not a failure. If the requested endpoint cannot be used or reached, tProxy
+goes through the configured upstreams from the top again, the one that sent the request included. A
+`Reconnect` that does not decode, such as one whose host holds a character that is not printable
+ASCII, is ignored like any other malformed message. A request arriving less than 5 minutes after the
+last one tProxy followed is ignored, and tProxy stays on the current upstream. A
+`ChannelEndpointChanged` reconnects to the current upstream the same way, so that extensions are
+negotiated again. Within 5 minutes of the last followed request it is ignored like a `Reconnect`,
+and the extensions negotiated on the current connection stay in use.
 
 Fallback is also triggered by an upstream payout that fails verification (see
 [Solo/Donation Payout Verification](#solodonation-payout-verification)) and by a `SetTarget` above

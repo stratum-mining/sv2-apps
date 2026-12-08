@@ -1073,7 +1073,7 @@ async fn jdc_refuses_a_first_open_with_an_invalid_hash_rate_without_touching_the
         next_open_mining_channel_error(&downstream)
             .await
             .error_code
-            .as_utf8_or_hex(),
+            .as_str(),
         ERROR_CODE_OPEN_MINING_CHANNEL_INVALID_NOMINAL_HASHRATE
     );
     assert_refused_open_stays_local(&jdc).await;
@@ -1206,7 +1206,7 @@ async fn jdc_refuses_a_first_open_with_a_zero_max_target_without_touching_the_po
         next_open_mining_channel_error(&downstream)
             .await
             .error_code
-            .as_utf8_or_hex(),
+            .as_str(),
         ERROR_CODE_OPEN_MINING_CHANNEL_MAX_TARGET_OUT_OF_RANGE
     );
     assert_refused_open_stays_local(&jdc).await;
@@ -1340,7 +1340,7 @@ async fn jdc_refuses_a_standard_first_open_with_an_invalid_hash_rate_without_tou
         next_open_mining_channel_error(&downstream)
             .await
             .error_code
-            .as_utf8_or_hex(),
+            .as_str(),
         ERROR_CODE_OPEN_MINING_CHANNEL_INVALID_NOMINAL_HASHRATE
     );
     assert_refused_open_stays_local(&jdc).await;

@@ -68,7 +68,7 @@ impl HandleCommonMessagesFromServerOwnedAsync for Sv2Tp {
     ) -> Result<(), Self::Error> {
         error!(
             "Received `SetupConnectionError` from TP with error code {}",
-            std::str::from_utf8(msg.error_code.as_ref()).unwrap_or("unknown error code")
+            msg.error_code.as_str()
         );
         Err(PoolError::shutdown(PoolErrorKind::SetupConnectionError))
     }

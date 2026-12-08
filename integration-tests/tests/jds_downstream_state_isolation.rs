@@ -158,7 +158,7 @@ fn assert_no_set_custom_mining_job_error(sniffer: &Sniffer<'_>) {
         if let AnyMessageOwned::Mining(MiningOwned::SetCustomMiningJobError(msg)) = message {
             panic!(
                 "unexpected SetCustomMiningJobError while validating colliding request_id flow: {}",
-                msg.error_code.as_utf8_or_hex()
+                msg.error_code.as_str()
             );
         }
     }

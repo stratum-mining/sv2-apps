@@ -567,12 +567,12 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
         warn!("Received: {} ❌", msg);
-        let error_code = msg.error_code.as_utf8_or_hex();
+        let error_code = msg.error_code.as_str();
 
         self.upstream_channel
             .with(|upstream_channel| {
                 if let Some(upstream_channel) = upstream_channel.as_mut() {
-                    upstream_channel.on_share_rejection(&error_code);
+                    upstream_channel.on_share_rejection(error_code);
                 }
             })
             .map_err(JDCError::shutdown)?;
@@ -740,7 +740,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
             return Ok(());
         };
 
-        let error_code = msg.error_code.as_utf8_or_hex();
+        let error_code = msg.error_code.as_str();
         if error_code == ERROR_CODE_SET_CUSTOM_MINING_JOB_STALE_CHAIN_TIP {
             warn!(
                 "Received non-fatal SetCustomMiningJobError from upstream: stale-chain-tip (request_id={})",
