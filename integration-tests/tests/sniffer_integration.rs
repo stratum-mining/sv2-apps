@@ -72,7 +72,7 @@ async fn test_sniffer_interception() {
         vec![setup_connection_replacement.into()],
         None,
     );
-    let (pool, _, _) = start_pool(sv2_tp_config(sniffer_b_addr), vec![], vec![], false).await;
+    let (pool, _, _) = start_pool(sv2_tp_config(sniffer_b_addr), vec![], vec![], false, 1).await;
     sniffer_a
         .wait_for_message_type(MessageDirection::ToUpstream, MESSAGE_TYPE_SETUP_CONNECTION)
         .await;
@@ -119,7 +119,7 @@ async fn test_sniffer_wait_for_message_type_with_remove() {
     start_tracing();
     let (_tp, tp_addr) = start_template_provider(None, DifficultyLevel::Low);
     let (sniffer, sniffer_addr) = start_sniffer("", tp_addr, false, vec![], None);
-    let (pool, _, _) = start_pool(sv2_tp_config(sniffer_addr), vec![], vec![], false).await;
+    let (pool, _, _) = start_pool(sv2_tp_config(sniffer_addr), vec![], vec![], false, 1).await;
     assert!(
         sniffer
             .wait_for_message_type_and_clean_queue(

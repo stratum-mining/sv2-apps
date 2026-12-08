@@ -112,7 +112,7 @@ fn assert_payout_percentage(payout_info: &PayoutInfo, expected_percentages: &[(S
 async fn pool_solo_mining_invalid_payout_address() {
     start_tracing();
     let (_tp, tp_addr) = start_template_provider(None, DifficultyLevel::Low);
-    let (pool, pool_addr, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false).await;
+    let (pool, pool_addr, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false, 1).await;
 
     let mock_downstream = MockClient::new(
         pool_addr,
@@ -252,7 +252,7 @@ async fn pool_rejected_open_does_not_mutate_connection_payout_policy() {
     start_tracing();
     let (tp, tp_addr) = start_template_provider(None, DifficultyLevel::Low);
     tp.fund_wallet().unwrap();
-    let (pool, pool_addr, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false).await;
+    let (pool, pool_addr, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false, 1).await;
     let mock_downstream = MockClient::new(
         pool_addr,
         Some(ClientSetupConnection::new(Protocol::MiningProtocol)),
@@ -342,7 +342,7 @@ async fn pool_rejects_incompatible_extended_channel_payout_policy() {
     start_tracing();
     let (tp, tp_addr) = start_template_provider(None, DifficultyLevel::Low);
     tp.fund_wallet().unwrap();
-    let (pool, pool_addr, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false).await;
+    let (pool, pool_addr, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false, 1).await;
     let mock_downstream = MockClient::new(
         pool_addr,
         Some(ClientSetupConnection::new(Protocol::MiningProtocol)),
@@ -405,7 +405,7 @@ async fn pool_rejects_incompatible_standard_channel_payout_policy() {
     start_tracing();
     let (tp, tp_addr) = start_template_provider(None, DifficultyLevel::Low);
     tp.fund_wallet().unwrap();
-    let (pool, pool_addr, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false).await;
+    let (pool, pool_addr, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false, 1).await;
     let mock_downstream = MockClient::new(
         pool_addr,
         Some(ClientSetupConnection {
@@ -483,7 +483,7 @@ async fn pool_rejects_incompatible_standard_channel_payout_policy() {
 async fn pool_solo_mining_wrong_user_identity() {
     start_tracing();
     let (_tp, tp_addr) = start_template_provider(None, DifficultyLevel::Low);
-    let (pool, pool_addr, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false).await;
+    let (pool, pool_addr, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false, 1).await;
 
     let mock_downstream = MockClient::new(
         pool_addr,
@@ -566,7 +566,7 @@ async fn pool_solo_mining_random_user_identity() {
     start_tracing();
     let (tp, tp_addr) = start_template_provider(None, DifficultyLevel::Low);
     tp.fund_wallet().unwrap();
-    let (pool, pool_addr, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false).await;
+    let (pool, pool_addr, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false, 1).await;
 
     let mock_downstream = MockClient::new(
         pool_addr,
@@ -725,7 +725,7 @@ async fn pool_solo_mining_legacy_pattern() {
     start_tracing();
     let (tp, tp_addr) = start_template_provider(None, DifficultyLevel::Low);
     tp.fund_wallet().unwrap();
-    let (pool, pool_addr, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false).await;
+    let (pool, pool_addr, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false, 1).await;
 
     let mock_downstream = MockClient::new(
         pool_addr,
@@ -884,7 +884,7 @@ async fn pool_solo_mining_solo_pattern() {
     start_tracing();
     let (tp, tp_addr) = start_template_provider(None, DifficultyLevel::Low);
     tp.fund_wallet().unwrap();
-    let (pool, pool_addr, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false).await;
+    let (pool, pool_addr, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false, 1).await;
 
     let mock_downstream = MockClient::new(
         pool_addr,
@@ -1047,7 +1047,7 @@ async fn pool_solo_mining_full_donate() {
     start_tracing();
     let (tp, tp_addr) = start_template_provider(None, DifficultyLevel::Low);
     tp.fund_wallet().unwrap();
-    let (pool, pool_addr, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false).await;
+    let (pool, pool_addr, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false, 1).await;
 
     let mock_downstream = MockClient::new(
         pool_addr,
@@ -1206,7 +1206,7 @@ async fn pool_solo_mining_full_donate_no_worker_name() {
     start_tracing();
     let (tp, tp_addr) = start_template_provider(None, DifficultyLevel::Low);
     tp.fund_wallet().unwrap();
-    let (pool, pool_addr, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false).await;
+    let (pool, pool_addr, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false, 1).await;
 
     let mock_downstream = MockClient::new(
         pool_addr,
@@ -1365,7 +1365,7 @@ async fn pool_solo_mining_partial_donation() {
     start_tracing();
     let (tp, tp_addr) = start_template_provider(None, DifficultyLevel::Low);
     tp.fund_wallet().unwrap();
-    let (pool, pool_addr, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false).await;
+    let (pool, pool_addr, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false, 1).await;
 
     let mock_downstream = MockClient::new(
         pool_addr,

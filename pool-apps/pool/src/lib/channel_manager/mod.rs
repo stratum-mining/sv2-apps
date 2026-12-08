@@ -6,7 +6,7 @@ use std::{
     },
 };
 use stratum_apps::stratum_core::{
-    mining_sv2::SetTargetOwned,
+    mining_sv2::{SetTargetOwned, SubmitSharesSuccessOwned},
     parsers_sv2::{MiningOwned, TemplateDistributionOwned},
 };
 
@@ -23,7 +23,10 @@ use stratum_apps::{
         channels_sv2::{
             Vardiff, VardiffState,
             extranonce_manager::{ExtranonceAllocator, bytes_needed},
-            server::{extended::ExtendedChannel, group::GroupChannel, standard::StandardChannel},
+            server::{
+                extended::ExtendedChannel, group::GroupChannel, share_accounting::ShareAccounting,
+                standard::StandardChannel,
+            },
         },
         handlers_sv2::{
             HandleMiningMessagesFromClientOwnedAsync,
@@ -34,7 +37,9 @@ use stratum_apps::{
     },
     sync::{SharedLock, SharedMap},
     task_manager::TaskManager,
-    utils::types::{ChannelId, DownstreamId, SharesPerMinute, VardiffKey},
+    utils::types::{
+        ChannelId, DownstreamId, SHARE_ACKNOWLEDGMENT_PERIOD, SharesPerMinute, VardiffKey,
+    },
 };
 use tokio::{net::TcpListener, select};
 use tracing::{debug, error, info, warn};
@@ -460,6 +465,8 @@ impl ChannelManager {
             let cm = self.clone();
             let vardiff_future = self.run_vardiff_loop();
             tokio::pin!(vardiff_future);
+            let mut share_acknowledgment_ticker =
+                tokio::time::interval(SHARE_ACKNOWLEDGMENT_PERIOD);
             loop {
                 let mut cm_template = cm.clone();
                 let mut cm_downstreams = cm.clone();
@@ -474,6 +481,9 @@ impl ChannelManager {
                     }
                     res = &mut vardiff_future => {
                         info!("Vardiff loop completed with: {res:?}");
+                    }
+                    _ = share_acknowledgment_ticker.tick() => {
+                        cm.acknowledge_partial_share_batches().await;
                     }
                     received = cm.channel_manager_io.tp_receiver.recv() => {
                         if let Err(e) = cm_template.handle_message_from_template_provider(received).await {
@@ -660,6 +670,45 @@ impl ChannelManager {
 
             if let Err(e) = self.run_vardiff().await {
                 error!(error = ?e, "Vardiff iteration failed");
+            }
+        }
+    }
+
+    // Sends a `SubmitShares.Success` on every channel (both standard and extended) that holds
+    // accepted shares not acknowledged yet, covering exactly those shares.
+    async fn acknowledge_partial_share_batches(&self) {
+        let mut messages: Vec<RouteMessageTo> = vec![];
+        self.downstreams.for_each(|downstream_id, downstream| {
+            let mut acknowledge = |channel_id, share_accounting: &ShareAccounting| {
+                let success = SubmitSharesSuccessOwned {
+                    channel_id,
+                    last_sequence_number: share_accounting.get_last_share_sequence_number(),
+                    new_submits_accepted_count: share_accounting.get_last_batch_accepted(),
+                    new_shares_sum: share_accounting.get_last_batch_work_sum(),
+                };
+                info!("Acknowledging a partial share batch (downstream_id: {downstream_id}): {success} ✅");
+                messages.push((downstream_id, MiningOwned::SubmitSharesSuccess(success)).into());
+            };
+            downstream
+                .standard_channels
+                .for_each_mut(|channel_id, channel| {
+                    if channel.close_partial_share_batch() {
+                        acknowledge(channel_id, channel.get_share_accounting());
+                    }
+                });
+            downstream
+                .extended_channels
+                .for_each_mut(|channel_id, channel| {
+                    if channel.close_partial_share_batch() {
+                        acknowledge(channel_id, channel.get_share_accounting());
+                    }
+                });
+        });
+
+        for message in messages {
+            // A send can only fail if the receiver side of the channel is closed.
+            if let Err(e) = message.forward(&self.channel_manager_io).await {
+                error!("Failed to forward message {e:?}");
             }
         }
     }

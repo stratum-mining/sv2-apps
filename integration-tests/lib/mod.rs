@@ -140,6 +140,7 @@ pub async fn start_pool(
     supported_extensions: Vec<u16>,
     required_extensions: Vec<u16>,
     enable_monitoring: bool,
+    share_batch_size: usize,
 ) -> (PoolSv2, SocketAddr, Option<SocketAddr>) {
     use pool_sv2::config::PoolConfig;
     let listening_address = get_available_address();
@@ -148,7 +149,6 @@ pub async fn start_pool(
     let pool_signature = "Stratum V2 SRI Pool".to_string();
     let connection_config =
         pool_sv2::config::ConnectionConfig::new(listening_address, pool_signature);
-    let share_batch_size = 1;
     let monitoring_address = if enable_monitoring {
         Some(get_available_address())
     } else {
