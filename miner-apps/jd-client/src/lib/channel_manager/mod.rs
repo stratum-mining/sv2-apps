@@ -10,7 +10,10 @@ use std::{
 };
 use stratum_apps::stratum_core::{
     job_declaration_sv2::{AllocateMiningJobTokenOwned, AllocateMiningJobTokenSuccessOwned},
-    mining_sv2::{OpenExtendedMiningChannelOwned, SetTargetOwned, UpdateChannelOwned},
+    mining_sv2::{
+        OpenExtendedMiningChannelOwned, SetTargetOwned, SubmitSharesSuccessOwned,
+        UpdateChannelOwned,
+    },
     template_distribution_sv2::{
         CoinbaseOutputConstraintsOwned, RequestTransactionDataOwned,
         RequestTransactionDataSuccessOwned,
@@ -30,7 +33,10 @@ use stratum_apps::{
             Vardiff, VardiffState,
             client::{error::ExtendedChannelError, extended::ExtendedChannel},
             extranonce_manager::{ExtranonceAllocator, bytes_needed},
-            server::{group::GroupChannel, jobs::factory::JobFactory, standard::StandardChannel},
+            server::{
+                group::GroupChannel, jobs::factory::JobFactory, share_accounting::ShareAccounting,
+                standard::StandardChannel,
+            },
             target::hash_rate_to_target,
         },
         handlers_sv2::{
@@ -51,7 +57,8 @@ use stratum_apps::{
         protocol_message_type::{MessageType, protocol_message_type},
         types::{
             ChannelId, DownstreamId, Hashrate, InboundFrame, OutboundFrame, RequestId,
-            SharesBatchSize, SharesPerMinute, TemplateId, UpstreamJobId, VardiffKey,
+            SHARE_ACKNOWLEDGMENT_PERIOD, SharesBatchSize, SharesPerMinute, TemplateId,
+            UpstreamJobId, VardiffKey,
         },
     },
 };
@@ -1294,6 +1301,8 @@ impl ChannelManager {
             let vd = self.clone();
             let vardiff_future = vd.run_vardiff_loop();
             tokio::pin!(vardiff_future);
+            let mut share_acknowledgment_ticker =
+                tokio::time::interval(SHARE_ACKNOWLEDGMENT_PERIOD);
             loop {
                 let mut cm_jds = cm.clone();
                 let mut cm_pool = cm.clone();
@@ -1316,6 +1325,9 @@ impl ChannelManager {
                     }
                     res = &mut vardiff_future => {
                         info!("Vardiff loop completed with: {res:?}");
+                    }
+                    _ = share_acknowledgment_ticker.tick() => {
+                        cm.acknowledge_partial_share_batches().await;
                     }
                     received = cm.channel_manager_io.jd_receiver.recv(),
                         if !cm.mode.is_solo_mining()
@@ -2119,6 +2131,45 @@ impl ChannelManager {
 
             if let Err(e) = self.run_vardiff().await {
                 error!(error = ?e, "Vardiff iteration failed");
+            }
+        }
+    }
+
+    // Sends a `SubmitShares.Success` on every channel (both standard and extended) that holds
+    // accepted shares not acknowledged yet, covering exactly those shares.
+    async fn acknowledge_partial_share_batches(&self) {
+        let mut messages: Vec<RouteMessageTo> = vec![];
+        self.downstream.for_each(|downstream_id, downstream| {
+            let mut acknowledge = |channel_id, share_accounting: &ShareAccounting| {
+                let success = SubmitSharesSuccessOwned {
+                    channel_id,
+                    last_sequence_number: share_accounting.get_last_share_sequence_number(),
+                    new_submits_accepted_count: share_accounting.get_last_batch_accepted(),
+                    new_shares_sum: share_accounting.get_last_batch_work_sum(),
+                };
+                info!("Acknowledging a partial share batch (downstream_id: {downstream_id}): {success} ✅");
+                messages.push((downstream_id, MiningOwned::SubmitSharesSuccess(success)).into());
+            };
+            downstream
+                .standard_channels
+                .for_each_mut(|channel_id, channel| {
+                    if channel.close_partial_share_batch() {
+                        acknowledge(channel_id, channel.get_share_accounting());
+                    }
+                });
+            downstream
+                .extended_channels
+                .for_each_mut(|channel_id, channel| {
+                    if channel.close_partial_share_batch() {
+                        acknowledge(channel_id, channel.get_share_accounting());
+                    }
+                });
+        });
+
+        for message in messages {
+            // A send can only fail if the receiver side of the channel is closed.
+            if let Err(e) = message.forward(&self.channel_manager_io).await {
+                error!("Failed to forward message {e:?}");
             }
         }
     }
