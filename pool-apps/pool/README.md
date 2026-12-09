@@ -57,8 +57,7 @@ The configuration file contains the following information:
    - `[template_provider_type.Sv2Tp]` - Connects to an SV2 Template Provider, with the following parameters:
      - `address` - The Template Provider's network address
      - `public_key` - The TP's authority public key, which its certificate must verify against
-   - `[template_provider_type.BitcoinCoreIpc]` - Connects directly to Bitcoin Core via IPC, with the following parameters:
-     - `version` - Required Bitcoin Core IPC schema major version (`30` or `31`, any other value fails startup)
+   - `[template_provider_type.BitcoinCoreIpc]` - Connects directly to Bitcoin Core via IPC. The node's major version (30, 31 or 32) is worked out at every connection, and a newer version is refused. A `version` parameter left over from an earlier configuration is ignored. On Bitcoin Core 32, the version is read with the `getnetworkinfo` RPC over IPC, made with an empty user name: a node started with `-rpcwhitelist` has to allow it (`-rpcwhitelist=:getnetworkinfo`, or `-rpcwhitelist=:getnetworkinfo,getblockheader` when the Pool runs a JDS), or the connection is refused. It takes the following parameters:
      - `network` - Bitcoin network (mainnet, testnet4, signet, regtest) for determining socket path
      - `data_dir` - (Optional) Custom Bitcoin data directory. Uses OS default if not set. The directory holding `node.sock` must be owned by the Bitcoin Core user and not writable by others; run this app as that user (see [Socket Trust](../../bitcoin-core-sv2/README.md#socket-trust))
      - `fee_threshold` - Minimum fee threshold to trigger new templates
@@ -144,7 +143,6 @@ POOL__JDS__LISTEN_ADDRESS=0.0.0.0:3334
 # Tagged enums (template_provider_type) take the variant as a path segment,
 # matched case-insensitively. If the file selects a different variant, the
 # environment's variant replaces it; set only one variant in the environment:
-POOL__TEMPLATE_PROVIDER_TYPE__BITCOINCOREIPC__VERSION=32
 POOL__TEMPLATE_PROVIDER_TYPE__BITCOINCOREIPC__NETWORK=mainnet
 # List fields (supported_extensions, required_extensions) are comma-separated.
 # A lone value is read as a 1-element list:

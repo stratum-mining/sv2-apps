@@ -31,7 +31,7 @@ use stratum_apps::{
     bitcoin_core_sv2::{
         CancellationToken,
         runtime_api::{
-            BitcoinCoreVersion,
+            BitcoinCoreVersion, detect_version,
             job_declaration_protocol::{
                 self,
                 io::{JdRequest, JdResponse},
@@ -308,8 +308,15 @@ fn spawn_tdp_thread(
         let local_set = tokio::task::LocalSet::new();
 
         local_set.block_on(&runtime, async move {
+            // The runtime is built for whichever version it finds, so the node started for this
+            // scenario has to be found as what it is.
+            assert_eq!(
+                detect_version(&socket_path, &cancellation_token)
+                    .await
+                    .expect("failed to detect the Bitcoin Core version"),
+                version
+            );
             let mut tdp = template_distribution_protocol::new(
-                version,
                 socket_path,
                 0,
                 1,
@@ -340,8 +347,15 @@ async fn spawn_jdp_thread(
         let local_set = tokio::task::LocalSet::new();
 
         local_set.block_on(&runtime, async move {
+            // The runtime is built for whichever version it finds, so the node started for this
+            // scenario has to be found as what it is.
+            assert_eq!(
+                detect_version(&socket_path, &cancellation_token)
+                    .await
+                    .expect("failed to detect the Bitcoin Core version"),
+                version
+            );
             let jdp = job_declaration_protocol::new(
-                version,
                 socket_path,
                 incoming_receiver,
                 cancellation_token,
