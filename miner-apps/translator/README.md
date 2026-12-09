@@ -386,6 +386,8 @@ authority_pubkey = "backup_pool_pubkey"
   - More efficient for large farms
   - Reduced upstream connection overhead
   - Shared work distribution
+  - Opened as soon as the upstream accepts `SetupConnection`, before any miner connects, declaring
+    no hashrate when vardiff is enabled
 
 - **Non-Aggregated Mode**: Each miner gets individual upstream channel
   - Better isolation between miners
@@ -412,6 +414,8 @@ disconnects the SV1 miners like any other.
 
 A failed channel open triggers fallback in both channel modes, whether the upstream rejects it
 with `OpenMiningChannel.Error` or assigns a target easier than the requested `max_target`. In
+aggregated mode this applies even when no miner is connected yet, since the shared channel is opened
+on connection. A success answering a request tProxy never sent upstream is logged and dropped. In
 non-aggregated mode the channel belongs to a single miner, yet every miner is disconnected, since
 the next upstream may accept the same request. When the miner or the configuration causes the
 failure instead, the miner fails again after reconnecting and causes another fallback, as tProxy
