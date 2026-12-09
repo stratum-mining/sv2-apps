@@ -119,12 +119,14 @@ async fn assert_jdp_io_integration_for_version(version: BitcoinCoreVersion) {
     let socket_path = bitcoin_core.ipc_socket_path();
 
     // Build a minimally valid coinbase for the *next* height.
-    let next_height = bitcoin_core
+    let blockchain_info = bitcoin_core
         .get_blockchain_info()
-        .expect("failed to get blockchain info")
-        .blocks
-        + 1;
+        .expect("failed to get blockchain info");
+    let next_height = blockchain_info.blocks + 1;
     let next_height = u32::try_from(next_height).expect("next height should fit in u32");
+    // Only the v32.x backend can ask Bitcoin Core for the median-time-past.
+    let min_ntime = matches!(version, BitcoinCoreVersion::V32X)
+        .then(|| u32::try_from(blockchain_info.median_time + 1).unwrap());
 
     let coinbase_tx = build_valid_coinbase_tx(next_height);
 
@@ -152,7 +154,7 @@ async fn assert_jdp_io_integration_for_version(version: BitcoinCoreVersion) {
     let missing_wtxid = Wtxid::from_byte_array([0x42; 32]);
     assert_jdp_missing_transactions_scenario(&incoming_sender, coinbase_tx.clone(), missing_wtxid)
         .await;
-    assert_jdp_success_scenario(&incoming_sender, coinbase_tx.clone()).await;
+    assert_jdp_success_scenario(&incoming_sender, coinbase_tx.clone(), min_ntime).await;
     assert_jdp_stale_chain_tip_scenario(&incoming_sender, next_height).await;
     assert_jdp_rejected_declaration_does_not_retain_txs(&incoming_sender, coinbase_tx.clone())
         .await;
@@ -196,6 +198,7 @@ async fn assert_jdp_missing_transactions_scenario(
 async fn assert_jdp_success_scenario(
     incoming_sender: &Sender<JdRequest>,
     coinbase_tx: Transaction,
+    expected_min_ntime: Option<u32>,
 ) {
     let response = send_declare_mining_job_and_recv_response(
         incoming_sender,
@@ -207,10 +210,17 @@ async fn assert_jdp_success_scenario(
     .await;
 
     match response {
-        JdResponse::Success { txdata, .. } => {
+        JdResponse::Success {
+            txdata, min_ntime, ..
+        } => {
             assert!(
                 txdata.is_empty(),
                 "txdata should be empty when no non-coinbase txs were declared"
+            );
+            assert_eq!(
+                min_ntime, expected_min_ntime,
+                "min_ntime should be one second past the chain tip's median-time-past, on the \
+                 backends that can ask for it"
             );
         }
         response => panic!("expected Success, got: {response:?}"),
