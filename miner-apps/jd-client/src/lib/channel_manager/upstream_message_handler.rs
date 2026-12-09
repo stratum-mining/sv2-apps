@@ -168,11 +168,12 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
 
         // The Pool chose the extranonce layout, so one JDC can't allocate downstream extranonces
         // from makes JDC fall back from the Pool.
-        let extranonce_allocator = ExtranonceAllocator::from_upstream_prefix(
+        let mut extranonce_allocator = ExtranonceAllocator::from_upstream_prefix(
             msg.extranonce_prefix.to_owned_bytes(),
             Vec::new(),
             total_len as u8,
             JDC_MAX_CHANNELS,
+            stratum_apps::utils::extranonce_allocator_seed(),
         )
         .map_err(|e| {
             warn!("Pool granted an extranonce layout JDC can't allocate from, preparing fallback: {e:?}");
@@ -217,6 +218,8 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         }
 
         if let Some(prevhash) = self.last_new_prev_hash.get().map_err(JDCError::shutdown)? {
+            // downstream channels already work on this `prev_hash`
+            extranonce_allocator.set_prev_hash(prevhash.prev_hash.clone());
             _ = extended_channel.on_chain_tip_update(prevhash.clone().into());
             debug!("Applied last_new_prev_hash to new extended channel");
         }
@@ -417,11 +420,12 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                     // its own that the new upstream prefix leaves room for
                     // JDC's `local_index` (and therefore for downstream
                     // allocation). If it doesn't, we fall back.
-                    let extranonce_allocator = match ExtranonceAllocator::from_upstream_prefix(
+                    let mut extranonce_allocator = match ExtranonceAllocator::from_upstream_prefix(
                         msg.extranonce_prefix.to_owned_bytes(),
                         Vec::new(),
                         full_extranonce_size as u8,
                         JDC_MAX_CHANNELS,
+                        stratum_apps::utils::extranonce_allocator_seed(),
                     ) {
                         Ok(e) => e,
                         Err(e) => {
@@ -433,6 +437,12 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                             return Err(JDCError::fallback(e));
                         }
                     };
+                    // downstream channels already work on this `prev_hash`
+                    if let Some(prev_hash) =
+                        self.last_new_prev_hash.get().map_err(JDCError::shutdown)?
+                    {
+                        extranonce_allocator.set_prev_hash(prev_hash.prev_hash);
+                    }
 
                     self.extranonce_allocator
                         .set(extranonce_allocator)

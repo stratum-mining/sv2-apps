@@ -1445,6 +1445,11 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
             return Ok(());
         }
 
+        // The allocator is told every `prev_hash` a channel is put on, before the channel is.
+        self.extranonce_allocator
+            .with(|allocator| allocator.set_prev_hash(msg_static.prev_hash.clone()))
+            .map_err(PoolError::shutdown)?;
+
         // Step 2: JDS validated successfully — commit the job to the extended channel.
         let message: RouteMessageTo =
             self.with_registered_downstream(downstream_id, |downstream| {
@@ -1499,7 +1504,7 @@ mod tests {
 
     #[test]
     fn capacity_exhaustion_has_specific_error_code() {
-        let mut allocator = ExtranonceAllocator::new(vec![], 4, 1).unwrap();
+        let mut allocator = ExtranonceAllocator::new(vec![], 4, 1, [0; 16]).unwrap();
         let _occupied_prefix = allocator.allocate_standard().unwrap();
 
         let error = allocator.allocate_standard().unwrap_err();
@@ -1512,7 +1517,7 @@ mod tests {
 
     #[test]
     fn invalid_rollable_size_keeps_specific_error_code() {
-        let mut allocator = ExtranonceAllocator::new(vec![], 4, 1).unwrap();
+        let mut allocator = ExtranonceAllocator::new(vec![], 4, 1, [0; 16]).unwrap();
         let invalid_size = allocator.rollable_extranonce_size() as usize + 1;
 
         let error = allocator.allocate_extended(invalid_size).unwrap_err();

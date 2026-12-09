@@ -1554,9 +1554,9 @@ impl Sv1Server {
                 // state in non-aggregated mode, and never touches the shared aggregated channel.
                 self.channels.remove(&channel_id);
                 // Send `CloseChannel` to the channel manager in both modes so
-                // it can free the per-downstream `ExtendedChannel` (and, in
+                // it can drop the per-downstream `ExtendedChannel` (and, in
                 // aggregated mode, the allocator-minted `ExtranoncePrefix`
-                // bitmap slot owned by that channel). The ChannelManager
+                // owned by that channel). The ChannelManager
                 // only forwards the `CloseChannel` upstream in non-aggregated mode;
                 // in aggregated mode the upstream channel is shared across
                 // all downstreams and must stay open.
