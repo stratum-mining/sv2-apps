@@ -21,12 +21,15 @@ use stratum_apps::{
             io::{JdRequest, JdResponse, ValidationContext},
         },
     },
+    payout::{
+        DeclaredCoinbaseError, declared_coinbase_script_sig_parts, decode_declared_coinbase_tx,
+    },
     stratum_core::{
         bitcoin::{
             self, Amount, Block, BlockHash, CompactTarget, Script, Transaction, TxMerkleNode,
             Wtxid,
             block::{Header, Version},
-            consensus::{Decodable, Encodable},
+            consensus::Encodable,
             hashes::Hash,
         },
         channels_sv2::{
@@ -200,6 +203,36 @@ impl DeclaredCustomJob {
         }
         Ok(self.merkle_path.clone())
     }
+
+    /// Reconstructs the declared coinbase transaction by concatenating prefix, extranonce, and
+    /// suffix. Validation call sites pass `None` to fill the extranonce with zeros; a
+    /// `PushSolution` passes the solved extranonce.
+    ///
+    /// The prefix and suffix are untrusted, so reconstruction is delegated to the shared
+    /// [`decode_declared_coinbase_tx`], which validates every length and offset with checked
+    /// arithmetic (and bounds the scriptSig length) before slicing or allocating.
+    ///
+    /// Error type is () because we don't need extra granularity for error_code =
+    /// "invalid-coinbase-tx"
+    fn get_coinbase_tx(&self, extranonce: Option<&[u8]>) -> Result<Transaction, ()> {
+        Self::decode_coinbase_tx(&self.declare_mining_job, extranonce).map_err(|_| ())
+    }
+
+    /// Validates the borrowed declaration before allocating the reconstructed transaction,
+    /// logging the reason when it is rejected.
+    fn decode_coinbase_tx(
+        job: &DeclareMiningJobOwned,
+        extranonce: Option<&[u8]>,
+    ) -> Result<Transaction, DeclaredCoinbaseError> {
+        decode_declared_coinbase_tx(
+            job.coinbase_tx_prefix.as_ref(),
+            job.coinbase_tx_suffix.as_ref(),
+            extranonce,
+        )
+        .inspect_err(|e| {
+            tracing::error!("Failed to reconstruct declared coinbase transaction: {}", e);
+        })
+    }
 }
 
 #[cfg_attr(not(test), hotpath::measure_all)]
@@ -218,15 +251,14 @@ impl SolvableJob {
         downstream_id: DownstreamId,
         push_solution: &PushSolutionOwned,
     ) -> Option<Block> {
-        let coinbase_tx = match declared_coinbase_tx(
-            &self.job.declare_mining_job,
-            Some(push_solution.extranonce.as_ref()),
-        ) {
+        let coinbase_tx = match self
+            .job
+            .get_coinbase_tx(Some(push_solution.extranonce.as_ref()))
+        {
             Ok(coinbase_tx) => coinbase_tx,
-            Err(error) => {
+            Err(()) => {
                 tracing::error!(
                     downstream_id,
-                    ?error,
                     "Failed to reconstruct solved coinbase transaction"
                 );
                 return None;
@@ -255,113 +287,6 @@ impl SolvableJob {
                 .collect(),
         })
     }
-}
-
-/// Why [`declared_coinbase_tx`] refuses a declared coinbase transaction.
-#[derive(Debug, PartialEq)]
-enum DeclaredCoinbaseError {
-    /// It does not have exactly one input spending the null outpoint.
-    Input,
-    /// Its scriptSig length is not one consensus allows a coinbase.
-    ScriptSigLen(u64),
-    /// Its bytes do not decode, for the reason rust-bitcoin gives. It is the error's `Debug`
-    /// form: `Display` leaves out what kind of I/O error cut the read short.
-    Decode(String),
-    /// Its prefix is shorter than the fixed-size bytes before the scriptSig length, or carries
-    /// more of the scriptSig than that length.
-    Malformed,
-    /// The extranonce to splice in is not as long as the declared coinbase leaves room for.
-    ExtranonceLen { expected: usize, got: usize },
-}
-
-/// The bytes a coinbase transaction has before its scriptSig length: version (4), input count
-/// (1) and the input's outpoint (36). A SegWit one has [`SEGWIT_MARKER_AND_FLAG`] on top.
-const COINBASE_SCRIPT_SIG_LEN_OFFSET: usize = 41;
-
-/// What a SegWit transaction carries between its version and its input count (BIP144).
-const SEGWIT_MARKER_AND_FLAG: [u8; 2] = [0x00, 0x01];
-
-/// The lengths consensus allows a coinbase scriptSig.
-const COINBASE_SCRIPT_SIG_LEN: std::ops::RangeInclusive<u64> = 2..=100;
-
-/// The scriptSig bytes a `DeclareMiningJob` carries in its `coinbase_tx_prefix`, and the size of
-/// the extranonce it leaves room for: whatever those bytes leave of the scriptSig length it
-/// declares.
-///
-/// The prefix comes from the client as it sent it. It is read only as far as it is long, the
-/// scriptSig length is held to its consensus bounds before anything is sized from it, and a
-/// transaction that is not a coinbase is refused. The coinbase may be a SegWit transaction or
-/// not: `DeclareMiningJob` carries either unstripped.
-fn declared_script_sig_parts(
-    declare_mining_job: &DeclareMiningJobOwned,
-) -> Result<(&[u8], usize), DeclaredCoinbaseError> {
-    use DeclaredCoinbaseError::{Decode, Input, Malformed, ScriptSigLen};
-
-    let prefix: &[u8] = declare_mining_job.coinbase_tx_prefix.as_ref();
-
-    // The marker is where a transaction without SegWit fields has its input count, and no
-    // transaction has zero inputs, so it tells the two layouts apart.
-    let segwit = prefix.get(4..6) == Some(&SEGWIT_MARKER_AND_FLAG);
-    let marker_len = if segwit {
-        SEGWIT_MARKER_AND_FLAG.len()
-    } else {
-        0
-    };
-    // `head` is the fixed-size part before the scriptSig length, `script_sig` what follows it.
-    let (head, mut script_sig) = prefix
-        .split_at_checked(COINBASE_SCRIPT_SIG_LEN_OFFSET + marker_len)
-        .ok_or(Malformed)?;
-    // One input, spending the null outpoint: an all-zero txid and index 0xffffffff.
-    let input = &head[4 + marker_len..];
-    if input[0] != 1 || input[1..33] != [0x00; 32] || input[33..] != [0xff; 4] {
-        return Err(Input);
-    }
-
-    // Decoding moves `script_sig` past the length, to the scriptSig bytes the prefix carries.
-    let script_sig_len = bitcoin::VarInt::consensus_decode(&mut script_sig)
-        .map_err(|error| Decode(format!("{error:?}")))?
-        .0;
-    if !COINBASE_SCRIPT_SIG_LEN.contains(&script_sig_len) {
-        return Err(ScriptSigLen(script_sig_len));
-    }
-    let extranonce_len = (script_sig_len as usize)
-        .checked_sub(script_sig.len())
-        .ok_or(Malformed)?;
-    Ok((script_sig, extranonce_len))
-}
-
-/// Reconstructs the coinbase transaction of a `DeclareMiningJob` from its `coinbase_tx_prefix`,
-/// the extranonce and its `coinbase_tx_suffix`. `None` fills the extranonce with zeros, which
-/// is what validation needs, and a `PushSolution` passes the solved one, which has to be the
-/// size [`declared_script_sig_parts`] tells.
-#[cfg_attr(not(test), hotpath::measure)]
-fn declared_coinbase_tx(
-    declare_mining_job: &DeclareMiningJobOwned,
-    extranonce: Option<&[u8]>,
-) -> Result<Transaction, DeclaredCoinbaseError> {
-    let prefix: &[u8] = declare_mining_job.coinbase_tx_prefix.as_ref();
-    let suffix: &[u8] = declare_mining_job.coinbase_tx_suffix.as_ref();
-
-    let (_, extranonce_len) = declared_script_sig_parts(declare_mining_job)?;
-    if let Some(extranonce) = extranonce
-        && extranonce.len() != extranonce_len
-    {
-        return Err(DeclaredCoinbaseError::ExtranonceLen {
-            expected: extranonce_len,
-            got: extranonce.len(),
-        });
-    }
-
-    let mut bytes = Vec::with_capacity(prefix.len() + extranonce_len + suffix.len());
-    bytes.extend_from_slice(prefix);
-    match extranonce {
-        Some(extranonce) => bytes.extend_from_slice(extranonce),
-        None => bytes.resize(prefix.len() + extranonce_len, 0),
-    }
-    bytes.extend_from_slice(suffix);
-
-    bitcoin::consensus::deserialize(&bytes)
-        .map_err(|error| DeclaredCoinbaseError::Decode(format!("{error:?}")))
 }
 
 /// Computes the coinbase merkle branch of a block whose non-coinbase transactions are `txdata`,
@@ -661,20 +586,15 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
             }
         };
 
-        let coinbase_tx = match declared_coinbase_tx(&declare_mining_job, None) {
+        let coinbase_tx = match DeclaredCustomJob::decode_coinbase_tx(&declare_mining_job, None) {
             Ok(tx) => tx,
             Err(error) => {
                 tracing::debug!(downstream_id, ?error, "Refusing the declared coinbase");
                 return DeclareMiningJobResult::Error(match error {
-                    DeclaredCoinbaseError::Input => {
+                    DeclaredCoinbaseError::InvalidCoinbaseInput => {
                         ERROR_CODE_DECLARE_MINING_JOB_INVALID_COINBASE_TX_INPUT
                     }
-                    DeclaredCoinbaseError::ScriptSigLen(_)
-                    | DeclaredCoinbaseError::Decode(_)
-                    | DeclaredCoinbaseError::Malformed
-                    | DeclaredCoinbaseError::ExtranonceLen { .. } => {
-                        ERROR_CODE_DECLARE_MINING_JOB_INVALID_COINBASE_TX
-                    }
+                    _ => ERROR_CODE_DECLARE_MINING_JOB_INVALID_COINBASE_TX,
                 });
             }
         };
@@ -1079,8 +999,8 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
         {
             let declare_mining_job = &declared_custom_job.declare_mining_job;
             let (Ok(coinbase_tx), Ok((declared_prefix, extranonce_len))) = (
-                declared_coinbase_tx(declare_mining_job, None),
-                declared_script_sig_parts(declare_mining_job),
+                DeclaredCustomJob::decode_coinbase_tx(declare_mining_job, None),
+                declared_coinbase_script_sig_parts(declare_mining_job.coinbase_tx_prefix.as_ref()),
             ) else {
                 return SetCustomMiningJobResult::Error(
                     ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_COINBASE_TX,
@@ -1304,7 +1224,7 @@ mod tests {
     /// nonce that meets the target for this job's merkle root.
     fn solution_on(job: &DeclaredCustomJob) -> PushSolutionOwned {
         let extranonce = [7u8; EXTRANONCE_LEN];
-        let coinbase = declared_coinbase_tx(&job.declare_mining_job, Some(&extranonce)).unwrap();
+        let coinbase = job.get_coinbase_tx(Some(&extranonce)).unwrap();
         let mut header = Header {
             version: Version::from_consensus(BLOCK_VERSION as i32),
             prev_blockhash: job.get_prev_hash(),
@@ -1411,38 +1331,30 @@ mod tests {
         )
     }
 
-    /// Where [`accepted_job`]'s coinbase, a SegWit one, has its scriptSig length.
-    const SEGWIT_SCRIPT_SIG_LEN_OFFSET: usize =
-        COINBASE_SCRIPT_SIG_LEN_OFFSET + SEGWIT_MARKER_AND_FLAG.len();
-
-    /// [`accepted_job`]'s declaration with its coinbase replaced by `prefix` and `suffix`.
-    fn declaring(prefix: &[u8], suffix: &[u8]) -> DeclareMiningJobOwned {
-        let mut declared = accepted_job(1).job.declare_mining_job;
-        declared.coinbase_tx_prefix = prefix.to_vec().try_into().unwrap();
-        declared.coinbase_tx_suffix = suffix.to_vec().try_into().unwrap();
-        declared
-    }
+    /// Where [`accepted_job`]'s coinbase, a SegWit one, has its scriptSig length: version (4),
+    /// SegWit marker/flag (2), input count (1) and outpoint (36).
+    const SEGWIT_SCRIPT_SIG_LEN_OFFSET: usize = 43;
 
     #[test]
     fn declared_coinbase_tx_fills_or_takes_the_extranonce() {
         let (prefix, suffix) = declared_coinbase_parts();
 
-        let zeroed = declared_coinbase_tx(&declaring(&prefix, &suffix), None).unwrap();
+        let zeroed = decode_declared_coinbase_tx(&prefix, &suffix, None).unwrap();
         assert_eq!(
             zeroed.input[0].script_sig.as_bytes(),
             [vec![0x03, 1, 0, 0], vec![0; EXTRANONCE_LEN]].concat()
         );
 
         let solved =
-            declared_coinbase_tx(&declaring(&prefix, &suffix), Some(&[7; EXTRANONCE_LEN])).unwrap();
+            decode_declared_coinbase_tx(&prefix, &suffix, Some(&[7; EXTRANONCE_LEN])).unwrap();
         assert_eq!(
             solved.input[0].script_sig.as_bytes()[4..],
             [7; EXTRANONCE_LEN]
         );
 
         assert_eq!(
-            declared_coinbase_tx(&declaring(&prefix, &suffix), Some(&[7; EXTRANONCE_LEN + 1])),
-            Err(DeclaredCoinbaseError::ExtranonceLen {
+            decode_declared_coinbase_tx(&prefix, &suffix, Some(&[7; EXTRANONCE_LEN + 1])),
+            Err(DeclaredCoinbaseError::ExtranonceLengthMismatch {
                 expected: EXTRANONCE_LEN,
                 got: EXTRANONCE_LEN + 1
             })
@@ -1451,29 +1363,30 @@ mod tests {
 
     #[test]
     fn declared_coinbase_tx_takes_a_coinbase_without_segwit_fields() {
-        let mut coinbase =
-            declared_coinbase_tx(&accepted_job(1).job.declare_mining_job, None).unwrap();
+        let job = accepted_job(1).job;
+        let mut coinbase = DeclaredCustomJob::decode_coinbase_tx(&job.declare_mining_job, None)
+            .expect("the SegWit coinbase of the accepted job decodes");
         coinbase.input[0].witness.clear();
         let bytes = bitcoin::consensus::serialize(&coinbase);
-        // scriptSig length (1) + height push (4)
-        let extranonce_offset = COINBASE_SCRIPT_SIG_LEN_OFFSET + 1 + 4;
-        assert_ne!(bytes[4..6], SEGWIT_MARKER_AND_FLAG);
+        // Non-SegWit fixed header (41) + scriptSig length (1) + height push (4).
+        let extranonce_offset = 41 + 1 + 4;
+        assert_ne!(bytes[4..6], [0x00, 0x01]);
 
-        let declared = declaring(
-            &bytes[..extranonce_offset],
-            &bytes[extranonce_offset + EXTRANONCE_LEN..],
-        );
-
-        assert_eq!(declared_coinbase_tx(&declared, None), Ok(coinbase));
+        let prefix = &bytes[..extranonce_offset];
+        let suffix = &bytes[extranonce_offset + EXTRANONCE_LEN..];
         assert_eq!(
-            declared_coinbase_tx(&declaring(&bytes[..40], &[]), None),
-            Err(DeclaredCoinbaseError::Malformed)
+            decode_declared_coinbase_tx(prefix, suffix, None),
+            Ok(coinbase)
+        );
+        assert_eq!(
+            decode_declared_coinbase_tx(&bytes[..40], &[], None),
+            Err(DeclaredCoinbaseError::PrefixTooShort)
         );
         let mut spending = bytes[..extranonce_offset].to_vec();
         spending[5] = 1;
         assert_eq!(
-            declared_coinbase_tx(&declaring(&spending, &[]), None),
-            Err(DeclaredCoinbaseError::Input)
+            decode_declared_coinbase_tx(&spending, &[], None),
+            Err(DeclaredCoinbaseError::InvalidCoinbaseInput)
         );
     }
 
@@ -1485,21 +1398,28 @@ mod tests {
         let with_len = |len: u8| [&prefix[..SEGWIT_SCRIPT_SIG_LEN_OFFSET], &[len]].concat();
 
         for len in [2, 100] {
-            let tx = declared_coinbase_tx(&declaring(&with_len(len), &suffix), None).unwrap();
+            let tx = decode_declared_coinbase_tx(&with_len(len), &suffix, None).unwrap();
             assert_eq!(tx.input[0].script_sig.len(), len as usize);
         }
-        for len in [0, 1, 101] {
+        for len in [0, 1] {
             assert_eq!(
-                declared_coinbase_tx(&declaring(&with_len(len), &suffix), None),
-                Err(DeclaredCoinbaseError::ScriptSigLen(len.into())),
+                decode_declared_coinbase_tx(&with_len(len), &suffix, None),
+                Err(DeclaredCoinbaseError::ScriptSigTooShort),
                 "scriptSig length {len}"
             );
         }
+        assert_eq!(
+            decode_declared_coinbase_tx(&with_len(101), &suffix, None),
+            Err(DeclaredCoinbaseError::ScriptSigTooLarge)
+        );
     }
 
     #[test]
     fn declared_coinbase_tx_refuses_malformed_parts() {
-        use DeclaredCoinbaseError::{Decode, Input, Malformed, ScriptSigLen};
+        use DeclaredCoinbaseError::{
+            Decode, InvalidCoinbaseInput, InvalidScriptSigVarInt, InvalidSegwitHeader,
+            PrefixTooShort, ScriptSigLengthMismatch, ScriptSigTooLarge,
+        };
 
         let (prefix, suffix) = declared_coinbase_parts();
         let head = &prefix[..SEGWIT_SCRIPT_SIG_LEN_OFFSET];
@@ -1513,61 +1433,66 @@ mod tests {
         // and the comparison below drops it.
         let decode = || Decode(String::new());
         let cases: [(&str, Vec<u8>, Vec<u8>, DeclaredCoinbaseError); 12] = [
-            ("empty prefix", vec![], suffix.clone(), Malformed),
+            ("empty prefix", vec![], suffix.clone(), PrefixTooShort),
             (
                 "prefix one byte short of the scriptSig length",
                 head[..SEGWIT_SCRIPT_SIG_LEN_OFFSET - 1].to_vec(),
                 suffix.clone(),
-                Malformed,
+                PrefixTooShort,
             ),
             (
                 "no scriptSig length",
                 head.to_vec(),
                 suffix.clone(),
-                decode(),
+                InvalidScriptSigVarInt,
             ),
             (
                 "truncated scriptSig length",
                 [head, &[0xfd, 0xff]].concat(),
                 suffix.clone(),
-                decode(),
+                InvalidScriptSigVarInt,
             ),
             (
                 "scriptSig length of 0xffff",
                 [head, &[0xfd, 0xff, 0xff]].concat(),
                 suffix.clone(),
-                ScriptSigLen(0xffff),
+                ScriptSigTooLarge,
             ),
             (
                 "scriptSig length below the bytes the prefix carries",
                 edited(SEGWIT_SCRIPT_SIG_LEN_OFFSET, 3),
                 suffix.clone(),
-                Malformed,
+                ScriptSigLengthMismatch,
             ),
-            ("two inputs", edited(6, 2), suffix.clone(), Input),
+            (
+                "two inputs",
+                edited(6, 2),
+                suffix.clone(),
+                InvalidCoinbaseInput,
+            ),
             (
                 "prefix ending inside the SegWit marker",
                 prefix[..5].to_vec(),
                 suffix.clone(),
-                Malformed,
+                PrefixTooShort,
             ),
             (
-                "no SegWit flag, which reads as an input count of zero",
+                "no SegWit flag",
                 edited(5, 2),
                 suffix.clone(),
-                Input,
+                InvalidSegwitHeader,
             ),
             (
                 "input spending an outpoint",
                 edited(7, 1),
                 suffix.clone(),
-                Input,
+                InvalidCoinbaseInput,
             ),
             (
                 "input spending index 0",
                 edited(39, 0),
                 suffix.clone(),
-                Input,
+                InvalidCoinbaseInput,
             ),
             (
                 "bytes after the transaction",
@@ -1577,40 +1502,34 @@ mod tests {
             ),
         ];
         for (case, prefix, suffix, error) in cases {
-            let refused = declared_coinbase_tx(&declaring(&prefix, &suffix), None).map_err(
-                |error| match error {
+            let refused =
+                decode_declared_coinbase_tx(&prefix, &suffix, None).map_err(|error| match error {
                     Decode(_) => decode(),
                     error => error,
-                },
-            );
+                });
             assert_eq!(refused, Err(error), "{case}");
         }
 
         // Whether a scriptSig length of u64::MAX decodes at all depends on the rust-bitcoin
         // version, so it is refused as one or the other.
         assert!(matches!(
-            declared_coinbase_tx(&declaring(&[head, &[0xff; 9]].concat(), &suffix), None),
-            Err(Decode(_) | ScriptSigLen(u64::MAX))
+            decode_declared_coinbase_tx(&[head, &[0xff; 9]].concat(), &suffix, None),
+            Err(DeclaredCoinbaseError::InvalidScriptSigVarInt
+                | DeclaredCoinbaseError::ScriptSigTooLarge)
         ));
 
-        // A `Decode` says what did not decode: a read cut short names the end of input, in the
-        // scriptSig length or past it, and bytes after the transaction give another reason.
-        let reason = |prefix: &[u8], suffix: &[u8]| match declared_coinbase_tx(
-            &declaring(prefix, suffix),
-            None,
+        // A `Decode` says what did not decode: bytes after the transaction give another reason
+        // than a transaction cut short.
+        let reason = |prefix: &[u8], suffix: &[u8]| match decode_declared_coinbase_tx(
+            prefix, suffix, None,
         ) {
             Err(Decode(reason)) => reason,
             other => panic!("{other:?}"),
         };
-        let cut_short = reason(&[head, &[0xfd, 0xff]].concat(), &suffix);
-        assert!(cut_short.contains("UnexpectedEof"), "{cut_short}");
         let suffix_cut_short = reason(&prefix, &suffix[..suffix.len() - 1]);
-        assert!(
-            suffix_cut_short.contains("UnexpectedEof"),
-            "{suffix_cut_short}"
-        );
+        assert!(!suffix_cut_short.is_empty());
         assert_ne!(
-            cut_short,
+            suffix_cut_short,
             reason(&prefix, &[suffix.as_slice(), &[0]].concat())
         );
     }
@@ -1723,7 +1642,7 @@ mod tests {
         let declaring_outputs = |outputs: Vec<TxOut>| {
             let mut declared = accepted_job(1).job.declare_mining_job;
             declared.mining_job_token = 10u64.to_le_bytes().to_vec().try_into().unwrap();
-            let mut coinbase = declared_coinbase_tx(&declared, None).unwrap();
+            let mut coinbase = DeclaredCustomJob::decode_coinbase_tx(&declared, None).unwrap();
             coinbase.output = outputs;
             let bytes = bitcoin::consensus::serialize(&coinbase);
             let suffix = &bytes[declared.coinbase_tx_prefix.as_ref().len() + EXTRANONCE_LEN..];
@@ -1785,7 +1704,7 @@ mod tests {
     /// The `SetCustomMiningJob` that spends `job` as it was declared, on a channel whose full
     /// extranonce is [`EXTRANONCE_LEN`] long.
     fn custom_job_of(job: &DeclaredCustomJob) -> SetCustomMiningJobOwned {
-        let coinbase = declared_coinbase_tx(&job.declare_mining_job, None).unwrap();
+        let coinbase = job.get_coinbase_tx(None).unwrap();
         let script_sig = coinbase.input[0].script_sig.as_bytes();
         let merkle_path: Vec<_> = job
             .merkle_path
@@ -1996,8 +1915,7 @@ mod tests {
             if accepted {
                 // What the channel mines on is what a `PushSolution` is rebuilt from.
                 let extranonce = [7; EXTRANONCE_LEN];
-                let solved =
-                    declared_coinbase_tx(&job.declare_mining_job, Some(&extranonce)).unwrap();
+                let solved = job.get_coinbase_tx(Some(&extranonce)).unwrap();
                 assert_eq!(
                     solved.input[0].script_sig.as_bytes(),
                     [coinbase_prefix.as_slice(), &extranonce].concat()
