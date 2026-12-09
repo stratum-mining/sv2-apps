@@ -26,7 +26,7 @@ use crate::{
     error::{TproxyError, TproxyErrorKind},
     sv1::Sv1Server,
     sv2::{ChannelManager, ProtocolReconnect, Upstream},
-    utils::{ReconnectRequest, TproxyMode, UpstreamEntry},
+    utils::{AGGREGATED_CHANNEL_REQUEST_ID, ReconnectRequest, TproxyMode, UpstreamEntry},
 };
 
 struct Io {
@@ -501,7 +501,40 @@ impl TranslatorRuntime<Sv1ServerReady> {
 impl TranslatorRuntime<UpstreamReady> {
     /// Activates the background execution loops of the SV1 server, [`ChannelManager`], and
     /// monitoring server, transitioning the runtime to [`Running`].
+    ///
+    /// In aggregated mode it first requests the shared upstream channel, before the SV1 server
+    /// accepts miners.
     pub(super) async fn start_services(self) -> Result<TranslatorRuntime<Running>, BootstrapError> {
+        // The Mining Protocol says a client SHOULD open channels right after
+        // `SetupConnection.Success`, and that a server SHOULD close a connection that opens none
+        // within a reasonable period. Requesting the shared channel before the SV1 server accepts
+        // miners keeps tProxy connected to such an upstream while no miner is connected, and
+        // queues it ahead of anything a miner sends, so it is the request that opens the shared
+        // channel. Miners that connect before it opens are served once it does.
+        if self.tproxy_mode.is_aggregated() {
+            info!("Opening the aggregated upstream channel...");
+            let config = &self.translator.config.downstream_difficulty_config;
+            // No miner is connected yet, and the spec requires a proxy with no device connected
+            // to declare 0.0. Without vardiff tProxy never sends `UpdateChannel`, so a 0.0 would
+            // never be corrected and the upstream would set the shared channel's target for no
+            // hashrate: it declares the configured minimum.
+            let hashrate = if config.enable_vardiff {
+                0.0
+            } else {
+                config.min_individual_miner_hashrate
+            };
+            let user_identity = self.state.sv1_server.user_identity().clone();
+            if let Err(e) = self
+                .state
+                .sv1_server
+                .send_open_channel_request(AGGREGATED_CHANNEL_REQUEST_ID, user_identity, hashrate)
+                .await
+            {
+                error!("Failed to request the aggregated upstream channel: {e:?}");
+                return Err(BootstrapError::from((e.kind, self)));
+            }
+        }
+
         info!("Launching SV1 server...");
         if let Err(e) = self
             .state

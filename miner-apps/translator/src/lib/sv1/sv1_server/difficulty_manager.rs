@@ -491,6 +491,22 @@ impl Sv1Server {
             })
     }
 
+    /// Returns the `max_target` tProxy opens a channel with: with vardiff, the target of
+    /// `min_individual_miner_hashrate` at `shares_per_minute`; without, the maximum target, as the
+    /// upstream then sets the difficulty.
+    pub(super) fn channel_max_target(&self) -> Target {
+        let config = &self.config.downstream_difficulty_config;
+        if config.enable_vardiff {
+            hash_rate_to_target(
+                config.min_individual_miner_hashrate as f64,
+                self.shares_per_minute as f64,
+            )
+            .unwrap()
+        } else {
+            Target::from_le_bytes([0xff; 32])
+        }
+    }
+
     /// Returns the hashrate an upstream target implies at the configured share rate.
     pub(super) fn hashrate_from_upstream_target(&self, target: Target) -> Option<Hashrate> {
         match hash_rate_from_target(target.to_le_bytes().into(), self.shares_per_minute as f64) {
@@ -521,11 +537,13 @@ impl Sv1Server {
                 max_target: min_target.to_le_bytes().into(),
             },
 
-            // Connected-but-unopened miners deliberately count as zero hashrate upstream.
+            // Connected-but-unopened miners deliberately count as zero hashrate upstream. With no
+            // miner on it, the channel goes back to the `max_target` it was opened with, the
+            // target a new miner starts from.
             AggregatedSnapshot::NoOpenChannels => UpdateChannelOwned {
                 channel_id: 0,
                 nominal_hash_rate: 0.0,
-                max_target: [0xFF; 32].into(),
+                max_target: self.channel_max_target().to_le_bytes().into(),
             },
             AggregatedSnapshot::NoValidTargets => {
                 warn!(

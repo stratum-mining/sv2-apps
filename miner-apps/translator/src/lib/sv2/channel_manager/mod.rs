@@ -45,7 +45,7 @@ use stratum_apps::{
     task_manager::TaskManager,
     utils::{
         protocol_message_type::{MessageType, protocol_message_type},
-        types::{ChannelId, DownstreamId, Hashrate, InboundFrame, OutboundFrame, RequestId},
+        types::{ChannelId, Hashrate, InboundFrame, OutboundFrame, RequestId},
     },
 };
 
@@ -156,14 +156,15 @@ pub struct ChannelManager {
     pub required_extensions: Vec<u16>,
     /// Past jobs retained per channel; `None` uses the `channels_sv2` default.
     pub max_past_jobs: Option<usize>,
-    /// Downstream channel requests waiting for their upstream channel to open, by request ID.
+    /// Channel requests waiting for their upstream channel to open, by request ID.
     ///
     /// Semantics differ depending on the operating mode:
     ///
     /// 1. Aggregated mode:
-    ///    - Stores the initial downstream request that triggers the single upstream channel open.
-    ///    - Buffers additional downstream open-channel requests received while awaiting the
-    ///      upstream `OpenExtendedMiningChannelSuccess`.
+    ///    - Stores tProxy's own request for the shared upstream channel under
+    ///      `AGGREGATED_CHANNEL_REQUEST_ID`. It belongs to no downstream, and only the upstream
+    ///      `OpenExtendedMiningChannelSuccess` that answers it removes it.
+    ///    - Buffers downstream open-channel requests received while awaiting that success.
     ///
     /// 2. Non-aggregated mode:
     ///    - Stores all downstreams that are currently waiting for their corresponding upstream
@@ -171,7 +172,7 @@ pub struct ChannelManager {
     ///
     /// Entries are removed when their upstream channel opens. In aggregated mode, buffering ends
     /// when the shared upstream channel becomes connected; later requests are opened immediately.
-    pub pending_downstream_channels: SharedMap<DownstreamId, PendingChannelRequest>,
+    pub pending_downstream_channels: SharedMap<RequestId, PendingChannelRequest>,
     /// Map of active extended channels by channel ID.
     /// In aggregated mode, the shared upstream channel is stored under AGGREGATED_CHANNEL_ID.
     /// In non-aggregated mode, each downstream has its own channel with its assigned ID.
@@ -673,7 +674,7 @@ impl ChannelManager {
                         }
                         AggregatedState::Pending => {
                             self.pending_downstream_channels.insert(
-                                m.request_id as DownstreamId,
+                                m.request_id,
                                 PendingChannelRequest {
                                     user_identity,
                                     nominal_hashrate: hashrate,
@@ -686,7 +687,7 @@ impl ChannelManager {
                         AggregatedState::NoChannel => {
                             self.aggregated_channel_state.set(AggregatedState::Pending);
                             self.pending_downstream_channels.insert(
-                                m.request_id as DownstreamId,
+                                m.request_id,
                                 PendingChannelRequest {
                                     user_identity: user_identity.clone(),
                                     nominal_hashrate: hashrate,
@@ -729,7 +730,7 @@ impl ChannelManager {
                 // match arm above.
                 if !self.mode.is_aggregated() {
                     self.pending_downstream_channels.insert(
-                        open_channel_msg.request_id as DownstreamId,
+                        open_channel_msg.request_id,
                         PendingChannelRequest {
                             user_identity,
                             nominal_hashrate: hashrate,
@@ -1324,7 +1325,7 @@ impl ChannelManager {
         self.pending_downstream_channels
             .for_each(|request_id, request| {
                 pending_requests.push((
-                    request_id as RequestId,
+                    request_id,
                     request.user_identity.clone(),
                     request.nominal_hashrate,
                     request.min_extranonce_size,
@@ -2214,10 +2215,9 @@ mod tests {
         group_channel_id: ChannelId,
         max_target: Target,
     ) {
-        manager.pending_downstream_channels.insert(
-            request_id as DownstreamId,
-            pending_request("miner", 1.0, 4, max_target),
-        );
+        manager
+            .pending_downstream_channels
+            .insert(request_id, pending_request("miner", 1.0, 4, max_target));
         manager
             .handle_open_extended_mining_channel_success(
                 None,

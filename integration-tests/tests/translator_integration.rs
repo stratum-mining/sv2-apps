@@ -467,17 +467,27 @@ async fn test_translator_fallback_on_setup_connection_error() {
 // causing TProxy to fall back to the secondary pool.
 #[tokio::test]
 async fn test_translator_fallback_on_open_mining_message_error() {
-    assert_fallback_on_open_mining_channel_error(false).await;
+    assert_fallback_on_open_mining_channel_error(false, true).await;
 }
 
 // The same rejection also falls back in aggregated mode, where it rejects the channel all miners
 // share.
 #[tokio::test]
 async fn aggregated_translator_fallback_on_open_mining_message_error() {
-    assert_fallback_on_open_mining_channel_error(true).await;
+    assert_fallback_on_open_mining_channel_error(true, true).await;
 }
 
-async fn assert_fallback_on_open_mining_channel_error(aggregate_channels: bool) {
+// In aggregated mode the shared channel is opened before any miner connects, so the rejection
+// falls back with no miner connected, and tProxy opens the channel on the next upstream on its own.
+#[tokio::test]
+async fn aggregated_translator_fallback_on_open_mining_message_error_without_miners() {
+    assert_fallback_on_open_mining_channel_error(true, false).await;
+}
+
+async fn assert_fallback_on_open_mining_channel_error(
+    aggregate_channels: bool,
+    connect_miner: bool,
+) {
     start_tracing();
     let (_tp, tp_addr) = start_template_provider(None, DifficultyLevel::Low);
     let (pool_1, pool_addr_1, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false).await;
@@ -520,7 +530,11 @@ async fn assert_fallback_on_open_mining_channel_error(aggregate_channels: bool) 
     )
     .await;
 
-    let (_minerd_process, _minerd_addr) = start_minerd(tproxy_addr, None, None, false).await;
+    let _minerd = if connect_miner {
+        Some(start_minerd(tproxy_addr, None, None, false).await)
+    } else {
+        None
+    };
 
     pool_translator_sniffer_1
         .wait_for_message_type(MessageDirection::ToUpstream, MESSAGE_TYPE_SETUP_CONNECTION)
@@ -2256,6 +2270,93 @@ async fn tproxy_sends_single_open_extended_mining_channel_in_aggregated_mode() {
                 MessageDirection::ToUpstream,
                 MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL,
                 Duration::from_secs(10)
+            )
+            .await
+    );
+
+    shutdown_all!(pool, tproxy);
+}
+
+// In aggregated mode tProxy opens the shared upstream channel right after `SetupConnection`, as
+// the Mining Protocol expects of a client, before any SV1 miner connects. A miner that connects
+// later mines on that channel without another one being opened.
+#[tokio::test]
+async fn aggregated_translator_opens_channel_before_any_miner_connects() {
+    start_tracing();
+    let (_tp, tp_addr) = start_template_provider(None, DifficultyLevel::Low);
+    let (pool, pool_addr, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false).await;
+    let (pool_translator_sniffer, pool_translator_sniffer_addr) =
+        start_sniffer("0", pool_addr, false, vec![], None);
+    let (tproxy, tproxy_addr, _) = start_sv2_translator(
+        &[pool_translator_sniffer_addr],
+        true,
+        vec![],
+        vec![],
+        None,
+        false,
+    )
+    .await;
+
+    pool_translator_sniffer
+        .wait_for_message_type(
+            MessageDirection::ToDownstream,
+            MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS,
+        )
+        .await;
+    pool_translator_sniffer
+        .wait_for_message_type(
+            MessageDirection::ToUpstream,
+            MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL,
+        )
+        .await;
+    let open = loop {
+        match pool_translator_sniffer.next_message_from_downstream() {
+            Some((
+                _,
+                AnyMessageOwned::Mining(parsers_sv2::MiningOwned::OpenExtendedMiningChannel(msg)),
+            )) => break msg,
+            Some(_) => continue,
+            None => panic!("Expected OpenExtendedMiningChannel message"),
+        }
+    };
+    // No miner is connected yet, so the shared channel declares no hashrate.
+    assert_eq!(open.nominal_hash_rate, 0.0);
+
+    pool_translator_sniffer
+        .wait_for_message_type(
+            MessageDirection::ToDownstream,
+            MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS,
+        )
+        .await;
+    let success = loop {
+        match pool_translator_sniffer.next_message_from_upstream() {
+            Some((
+                _,
+                AnyMessageOwned::Mining(
+                    parsers_sv2::MiningOwned::OpenExtendedMiningChannelSuccess(msg),
+                ),
+            )) => break msg,
+            Some(_) => continue,
+            None => panic!("Expected OpenExtendedMiningChannelSuccess message"),
+        }
+    };
+    // here we're actually asserting pool behavior, not tProxy: with no hashrate declared, the
+    // channel starts at the `max_target` tProxy asked for
+    assert_eq!(success.target, open.max_target);
+
+    let (_minerd_process, _minerd_addr) = start_minerd(tproxy_addr, None, None, false).await;
+    pool_translator_sniffer
+        .wait_for_message_type(
+            MessageDirection::ToUpstream,
+            MESSAGE_TYPE_SUBMIT_SHARES_EXTENDED,
+        )
+        .await;
+    assert!(
+        pool_translator_sniffer
+            .assert_message_not_present(
+                MessageDirection::ToUpstream,
+                MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL,
+                Duration::from_secs(1)
             )
             .await
     );
