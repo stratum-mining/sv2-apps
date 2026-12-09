@@ -478,6 +478,173 @@ async fn jds_reject_declare_mining_job_with_invalid_mining_job_token() {
     shutdown_all!(pool);
 }
 
+// Allocated tokens let malformed declarations reach coinbase validation. Each receives a
+// controlled `invalid-coinbase-tx` or `invalid-coinbase-tx-input` response, and the connection
+// remains usable.
+#[tokio::test]
+async fn jds_rejects_malformed_declared_coinbase_without_panicking() {
+    start_tracing();
+    let (tp, _tp_addr) = start_template_provider(None, DifficultyLevel::Low);
+    let (pool, _pool_addr, jds_addr, _) =
+        start_pool_with_jds(tp.bitcoin_core(), vec![], vec![], false).await;
+    let mock_jdc = connect_mock_jdc(jds_addr).await;
+
+    // Allocates a real mining-job token and returns it. Each declaration consumes its token on
+    // error, so every malformed case allocates a fresh one.
+    async fn allocate_token(mock_jdc: &MockClient, request_id: u32) -> Vec<u8> {
+        mock_jdc
+            .send(AnyMessageOwned::JobDeclaration(
+                JobDeclarationOwned::AllocateMiningJobToken(AllocateMiningJobTokenOwned {
+                    request_id,
+                    user_identifier: "malformed_coinbase".try_into().unwrap(),
+                }),
+            ))
+            .await;
+        match next_jds_answer(mock_jdc).await {
+            JobDeclarationOwned::AllocateMiningJobTokenSuccess(msg)
+                if msg.request_id == request_id =>
+            {
+                msg.mining_job_token.as_ref().to_vec()
+            }
+            msg => panic!("Expected AllocateMiningJobTokenSuccess, found: {msg:?}"),
+        }
+    }
+
+    // Sends a `DeclareMiningJob` with the given coinbase parts and asserts the JDS answers with
+    // `expected_error_code` for `request_id`.
+    async fn assert_invalid_coinbase(
+        mock_jdc: &MockClient,
+        request_id: u32,
+        expected_error_code: &str,
+        coinbase_tx_prefix: Vec<u8>,
+        coinbase_tx_suffix: Vec<u8>,
+    ) {
+        let token = allocate_token(mock_jdc, request_id).await;
+
+        mock_jdc
+            .send(AnyMessageOwned::JobDeclaration(
+                JobDeclarationOwned::DeclareMiningJob(DeclareMiningJobOwned {
+                    request_id,
+                    mining_job_token: token.try_into().unwrap(),
+                    version: 0x2000_0000,
+                    coinbase_tx_prefix: coinbase_tx_prefix.try_into().unwrap(),
+                    coinbase_tx_suffix: coinbase_tx_suffix.try_into().unwrap(),
+                    wtxid_list: Seq064KOwned::new(Vec::new()).unwrap(),
+                    excess_data: Vec::<u8>::new().try_into().unwrap(),
+                }),
+            ))
+            .await;
+
+        match next_jds_answer(mock_jdc).await {
+            JobDeclarationOwned::DeclareMiningJobError(msg) => {
+                assert_eq!(msg.request_id, request_id);
+                assert_eq!(
+                    msg.error_code.as_str(),
+                    expected_error_code,
+                    "unexpected DeclareMiningJobError code for request {request_id}"
+                );
+            }
+            msg => panic!("Expected DeclareMiningJobError, found: {msg:?}"),
+        }
+    }
+
+    // A prefix too short to hold the fixed SegWit header.
+    assert_invalid_coinbase(
+        &mock_jdc,
+        1,
+        ERROR_CODE_DECLARE_MINING_JOB_INVALID_COINBASE_TX,
+        vec![0u8; 10],
+        vec![],
+    )
+    .await;
+
+    // A structurally valid header followed by a scriptSig length of 0xffff, above the
+    // consensus bound.
+    let mut header = Vec::new();
+    header.extend([0x02, 0x00, 0x00, 0x00]); // version
+    header.extend([0x00, 0x01]); // segwit marker + flag
+    header.push(0x01); // input count
+    header.extend([0u8; 32]); // prev txid
+    header.extend([0xff, 0xff, 0xff, 0xff]); // prev vout index
+
+    let mut oversized = header.clone();
+    oversized.extend([0xfd, 0xff, 0xff]); // VarInt(0xffff) = 65535
+    assert_invalid_coinbase(
+        &mock_jdc,
+        2,
+        ERROR_CODE_DECLARE_MINING_JOB_INVALID_COINBASE_TX,
+        oversized,
+        vec![],
+    )
+    .await;
+
+    let mut huge = header.clone();
+    huge.extend([0xff; 9]); // VarInt(u64::MAX)
+    assert_invalid_coinbase(
+        &mock_jdc,
+        3,
+        ERROR_CODE_DECLARE_MINING_JOB_INVALID_COINBASE_TX,
+        huge,
+        vec![],
+    )
+    .await;
+
+    let mut truncated = header.clone();
+    truncated.extend([0xfd, 0x10]);
+    assert_invalid_coinbase(
+        &mock_jdc,
+        4,
+        ERROR_CODE_DECLARE_MINING_JOB_INVALID_COINBASE_TX,
+        truncated,
+        vec![],
+    )
+    .await;
+
+    // The declared scriptSig length (2) is below the scriptSig bytes already in the prefix (3).
+    let mut inconsistent = header.clone();
+    inconsistent.extend([2, 1, 2, 3]);
+    assert_invalid_coinbase(
+        &mock_jdc,
+        5,
+        ERROR_CODE_DECLARE_MINING_JOB_INVALID_COINBASE_TX,
+        inconsistent,
+        vec![],
+    )
+    .await;
+
+    // A transaction with two inputs: the input count alone must select
+    // `invalid-coinbase-tx-input`.
+    let mut multiple_inputs = header;
+    multiple_inputs[6] = 2;
+    multiple_inputs.extend([2, 1, 2]); // first scriptSig
+    let mut suffix = vec![0xff; 4]; // first sequence
+    suffix.extend([0; 32]); // second outpoint txid
+    suffix.extend([0xff; 4]); // second outpoint index
+    suffix.extend([2, 1, 2]); // second scriptSig
+    suffix.extend([0xff; 4]); // second sequence
+    suffix.extend([1, 0, 0, 0, 0, 0, 0, 0, 0, 0]); // one empty output
+    suffix.extend([1, 1, 0, 1, 1, 0]); // witness for each input
+    suffix.extend([0; 4]); // locktime
+    let bytes = [multiple_inputs.as_slice(), suffix.as_slice()].concat();
+    let tx: stratum_apps::stratum_core::bitcoin::Transaction =
+        stratum_apps::stratum_core::bitcoin::consensus::deserialize(&bytes).unwrap();
+    assert_eq!(tx.input.len(), 2);
+    assert_invalid_coinbase(
+        &mock_jdc,
+        6,
+        ERROR_CODE_DECLARE_MINING_JOB_INVALID_COINBASE_TX_INPUT,
+        multiple_inputs,
+        suffix,
+    )
+    .await;
+
+    // The JDS must still be alive and able to serve a fresh token allocation after all malformed
+    // declarations.
+    let _ = allocate_token(&mock_jdc, 7).await;
+
+    shutdown_all!(pool);
+}
+
 // This test verifies that a single JDP connection can allocate tokens under different
 // identities without being disconnected.
 #[tokio::test]
