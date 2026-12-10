@@ -491,17 +491,23 @@ impl Sv1Server {
             })
     }
 
-    /// Returns the `max_target` tProxy opens a channel with: with vardiff, the target of
-    /// `min_individual_miner_hashrate` at `shares_per_minute`; without, the maximum target, as the
-    /// upstream then sets the difficulty.
-    pub(super) fn channel_max_target(&self) -> Target {
-        let config = &self.config.downstream_difficulty_config;
-        if config.enable_vardiff {
-            hash_rate_to_target(
-                config.min_individual_miner_hashrate as f64,
-                self.shares_per_minute as f64,
-            )
-            .unwrap()
+    /// Returns the target of `min_individual_miner_hashrate` at `shares_per_minute`.
+    pub(crate) fn minimum_hashrate_target(&self) -> Target {
+        hash_rate_to_target(
+            self.config
+                .downstream_difficulty_config
+                .min_individual_miner_hashrate as f64,
+            self.shares_per_minute as f64,
+        )
+        .unwrap()
+    }
+
+    /// Returns the `max_target` tProxy opens a miner's channel with: with vardiff, the target of
+    /// the configured minimum hashrate; without, the maximum target, as the upstream then sets the
+    /// difficulty.
+    pub(crate) fn channel_max_target(&self) -> Target {
+        if self.config.downstream_difficulty_config.enable_vardiff {
+            self.minimum_hashrate_target()
         } else {
             Target::from_le_bytes([0xff; 32])
         }

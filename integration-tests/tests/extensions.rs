@@ -120,6 +120,27 @@ async fn test_extension_negotiation_with_tlv_in_submit_shares() {
         _ => panic!("Expected RequestExtensionsSuccess message"),
     }
 
+    // A non-aggregated tProxy first requests a channel of its own, named like the shared channel
+    // of aggregated mode, and closes it before requesting the miner's.
+    pool_translator_sniffer
+        .wait_for_message_type(
+            MessageDirection::ToUpstream,
+            MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL,
+        )
+        .await;
+    match pool_translator_sniffer.next_message_from_downstream() {
+        Some((_, AnyMessageOwned::Mining(MiningOwned::OpenExtendedMiningChannel(msg)))) => {
+            assert_eq!(msg.user_identity.as_str(), "user_identity.translator-proxy");
+        }
+        msg => panic!("received unexpected message: {msg:?}"),
+    }
+    pool_translator_sniffer
+        .wait_for_message_type_and_clean_queue(
+            MessageDirection::ToUpstream,
+            MESSAGE_TYPE_CLOSE_CHANNEL,
+        )
+        .await;
+
     pool_translator_sniffer
         .wait_for_message_type(
             MessageDirection::ToUpstream,

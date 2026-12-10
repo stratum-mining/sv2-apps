@@ -249,6 +249,8 @@ pub struct Sv1Server {
     /// configured keepalive interval.
     aggregated_job_mutation_time: SharedLock<Option<Instant>>,
     pub(crate) downstream_id_factory: Arc<AtomicUsize>,
+    /// Request IDs for the miners' channel requests. The runtime shares it with the channel
+    /// manager, which sends requests of its own on the same connection.
     pub(crate) request_id_factory: Arc<AtomicU32>,
     pub(crate) downstreams: SharedMap<DownstreamId, Downstream>,
     #[cfg(feature = "monitoring")]
@@ -1475,17 +1477,19 @@ impl Sv1Server {
             self.config
                 .downstream_difficulty_config
                 .min_individual_miner_hashrate,
+            self.channel_max_target(),
         )
         .await
     }
 
-    /// Sends an `OpenExtendedMiningChannel` for `user_identity` and `hashrate` to the channel
-    /// manager, with the `max_target` and extranonce size that the configuration gives every miner.
+    /// Sends an `OpenExtendedMiningChannel` for `user_identity`, `hashrate` and `max_target` to
+    /// the channel manager, with the extranonce size that the configuration gives every miner.
     pub(crate) async fn send_open_channel_request(
         &self,
         request_id: RequestId,
         user_identity: String,
         hashrate: Hashrate,
+        max_target: Target,
     ) -> TproxyResult<(), error::Sv1Server> {
         let min_extranonce_size = self.config.downstream_extranonce2_size;
 
@@ -1493,7 +1497,7 @@ impl Sv1Server {
             request_id,
             user_identity,
             hashrate,
-            self.channel_max_target(),
+            max_target,
             min_extranonce_size,
         )
         .map_err(TproxyError::shutdown)?;
@@ -4548,6 +4552,7 @@ mod tests {
                 AGGREGATED_CHANNEL_REQUEST_ID,
                 server.user_identity().clone(),
                 100.0,
+                server.channel_max_target(),
             )
             .await
             .unwrap();
@@ -4581,6 +4586,7 @@ mod tests {
                 AGGREGATED_CHANNEL_REQUEST_ID,
                 server.user_identity().clone(),
                 0.0,
+                server.channel_max_target(),
             )
             .await
             .unwrap();
@@ -4592,6 +4598,21 @@ mod tests {
         assert_eq!(open.nominal_hash_rate, 0.0);
         assert_eq!(
             Target::from_le_bytes(open.max_target.to_array()),
+            hash_rate_to_target(100.0, 5.0).unwrap()
+        );
+    }
+
+    // Without vardiff a miner's channel is not bound by a `max_target`, while the target of the
+    // configured minimum stays available to bound tProxy's own channel.
+    #[tokio::test]
+    async fn minimum_hashrate_target_does_not_depend_on_vardiff() {
+        let (server, _to_server, _from_server) = server_with_channels(false);
+        assert_eq!(
+            server.channel_max_target(),
+            Target::from_le_bytes([0xff; 32])
+        );
+        assert_eq!(
+            server.minimum_hashrate_target(),
             hash_rate_to_target(100.0, 5.0).unwrap()
         );
     }

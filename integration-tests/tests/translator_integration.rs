@@ -195,6 +195,7 @@ async fn translator_mines_when_payout_matches_address_or_donation_identity() {
         )
         .await;
         let (_minerd_process, _minerd_addr) = start_minerd(tproxy_addr, None, None, false).await;
+        answer_own_channel_request(&mock_upstream).await;
 
         mock_upstream
             .wait_for_message_type(0, MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL)
@@ -317,6 +318,7 @@ async fn translator_falls_back_when_payout_does_not_match_user_identity() {
     )
     .await;
     let (minerd_process, _minerd_addr) = start_minerd(tproxy_addr, None, None, false).await;
+    answer_own_channel_request(&primary_upstream).await;
 
     primary_upstream
         .wait_for_message_type(0, MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL)
@@ -1045,6 +1047,8 @@ async fn non_aggregated_translator_correctly_deals_with_group_channels() {
         )
         .await;
 
+    wait_for_own_channel_to_open(&sniffer).await;
+
     const N_EXTENDED_CHANNELS: u32 = 5;
     const EXPECTED_GROUP_CHANNEL_ID: u32 = 1;
     let mut minerd_vec = Vec::new();
@@ -1400,6 +1404,7 @@ async fn non_aggregated_translator_handles_set_group_channel_message() {
         }),
     );
     mock_upstream.send(0, setup_connection_success).await;
+    answer_own_channel_request(&mock_upstream).await;
 
     const N_EXTENDED_CHANNELS: u32 = 6;
     const GROUP_CHANNEL_ID_A: u32 = 100;
@@ -1587,6 +1592,7 @@ async fn non_aggregated_translator_correctly_deals_with_close_channel_message() 
         }),
     );
     mock_upstream.send(0, setup_connection_success).await;
+    answer_own_channel_request(&mock_upstream).await;
 
     const N_EXTENDED_CHANNELS: u32 = 3;
     const GROUP_CHANNEL_ID: u32 = 100;
@@ -2743,6 +2749,14 @@ async fn tproxy_sends_per_upstream_user_identity() {
 
     let (_minerd, _) = start_minerd(tproxy_addr, None, None, false).await;
 
+    // tProxy's own channel is named like the shared channel of aggregated mode, after the same
+    // per-upstream identity.
+    let own_channel_request = answer_own_channel_request(&mock_upstream).await;
+    assert_eq!(
+        own_channel_request.user_identity.as_str(),
+        "bc1qtest.translator-proxy"
+    );
+
     mock_upstream
         .wait_for_message_type(0, MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL)
         .await;
@@ -2823,6 +2837,11 @@ async fn tproxy_per_upstream_user_identity_switches_on_fallback() {
     mock_fallback
         .wait_for_message_type(0, MESSAGE_TYPE_SETUP_CONNECTION)
         .await;
+    let own_channel_request = answer_own_channel_request(&mock_fallback).await;
+    assert_eq!(
+        own_channel_request.user_identity.as_str(),
+        "bc1qfallback.translator-proxy"
+    );
     mock_fallback
         .wait_for_message_type(0, MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL)
         .await;
@@ -2861,6 +2880,289 @@ async fn upstream_answering_setup(address: std::net::SocketAddr) -> MockServer {
         Some(ServerSetupConnection::new([(Protocol::MiningProtocol, 0)])),
     )
     .await
+}
+
+// The channel ID the tests' mock upstreams give tProxy's own channel, apart from the IDs they give
+// miners' channels.
+const OWN_CHANNEL_ID: u32 = 1_000;
+
+// A non-aggregated tProxy requests a channel of its own right after `SetupConnection.Success`, and
+// holds its miners' requests until the upstream answers it. Answers it on `mock_upstream`'s first
+// connection and returns the request.
+async fn answer_own_channel_request(mock_upstream: &MockServer) -> OpenExtendedMiningChannelOwned {
+    mock_upstream
+        .wait_for_message_type(0, MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL)
+        .await;
+    let request = loop {
+        match mock_upstream.next_message(0) {
+            Some((
+                _,
+                AnyMessageOwned::Mining(parsers_sv2::MiningOwned::OpenExtendedMiningChannel(msg)),
+            )) => break msg,
+            _ => continue,
+        }
+    };
+    assert_eq!(
+        request.request_id, 0,
+        "expected tProxy's own channel request"
+    );
+    mock_upstream
+        .send(
+            0,
+            AnyMessageOwned::Mining(parsers_sv2::MiningOwned::OpenExtendedMiningChannelSuccess(
+                OpenExtendedMiningChannelSuccessOwned {
+                    request_id: request.request_id,
+                    channel_id: OWN_CHANNEL_ID,
+                    target: request.max_target.clone(),
+                    extranonce_size: request.min_extranonce_size,
+                    extranonce_prefix: vec![0xff; 4].try_into().unwrap(),
+                    group_channel_id: OWN_CHANNEL_ID + 1,
+                },
+            )),
+        )
+        .await;
+    request
+}
+
+// Like `answer_own_channel_request`, with the pool behind `pool_sniffer` answering: waits until
+// the pool opened tProxy's own channel and sent it its first job, and removes all of it from the
+// sniffer's queues.
+async fn wait_for_own_channel_to_open(pool_sniffer: &sniffer::Sniffer<'_>) {
+    pool_sniffer
+        .wait_for_message_type_and_clean_queue(
+            MessageDirection::ToUpstream,
+            MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL,
+        )
+        .await;
+    pool_sniffer
+        .wait_for_message_type_and_clean_queue(
+            MessageDirection::ToDownstream,
+            MESSAGE_TYPE_MINING_SET_NEW_PREV_HASH,
+        )
+        .await;
+}
+
+// Returns the next channel request or channel close tProxy sent on `mock_upstream`'s first
+// connection, skipping its other messages.
+async fn next_channel_request_or_close(mock_upstream: &MockServer) -> parsers_sv2::MiningOwned {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match mock_upstream.next_message(0) {
+                Some((
+                    _,
+                    AnyMessageOwned::Mining(
+                        message @ (parsers_sv2::MiningOwned::OpenExtendedMiningChannel(_)
+                        | parsers_sv2::MiningOwned::CloseChannel(_)),
+                    ),
+                )) => return message,
+                Some(_) => continue,
+                None => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+    })
+    .await
+    .expect("tProxy sent no channel request or close")
+}
+
+// Answers `message` like an upstream that allows a single channel per connection, as Braiins Pool
+// does: a request gets a success on `channel_id` while no channel is open and `too-many-channels`
+// otherwise, and a close frees the channel. Returns the request it accepted, if any.
+async fn answer_as_single_channel_upstream(
+    mock_upstream: &MockServer,
+    open_channel: &mut Option<u32>,
+    message: parsers_sv2::MiningOwned,
+    channel_id: u32,
+) -> Option<OpenExtendedMiningChannelOwned> {
+    match message {
+        parsers_sv2::MiningOwned::CloseChannel(close) => {
+            assert_eq!(Some(close.channel_id), *open_channel);
+            *open_channel = None;
+            None
+        }
+        parsers_sv2::MiningOwned::OpenExtendedMiningChannel(request) => {
+            let answer = if open_channel.is_some() {
+                parsers_sv2::MiningOwned::OpenMiningChannelError(OpenMiningChannelErrorOwned {
+                    request_id: request.request_id,
+                    error_code: "too-many-channels".to_string().try_into().unwrap(),
+                })
+            } else {
+                *open_channel = Some(channel_id);
+                parsers_sv2::MiningOwned::OpenExtendedMiningChannelSuccess(
+                    OpenExtendedMiningChannelSuccessOwned {
+                        request_id: request.request_id,
+                        channel_id,
+                        target: request.max_target.clone(),
+                        // full extranonce has a total of 8 bytes
+                        extranonce_size: request.min_extranonce_size,
+                        extranonce_prefix: vec![0x00, 0x01, 0x00, channel_id as u8]
+                            .try_into()
+                            .unwrap(),
+                        group_channel_id: 100,
+                    },
+                )
+            };
+            let accepted = matches!(
+                answer,
+                parsers_sv2::MiningOwned::OpenExtendedMiningChannelSuccess(_)
+            );
+            mock_upstream.send(0, AnyMessageOwned::Mining(answer)).await;
+            accepted.then_some(request)
+        }
+        _ => unreachable!("only channel requests and closes are answered"),
+    }
+}
+
+// Against an upstream that allows a single channel per connection, a non-aggregated tProxy holds a
+// channel of its own while no miner has one: it requests it right after setup, closes it before a
+// miner's request goes upstream, and requests it again, under a fresh request ID, once the last
+// miner leaves.
+#[tokio::test]
+async fn non_aggregated_translator_holds_its_own_channel_while_no_miner_has_one() {
+    start_tracing();
+    let mock_upstream_addr = get_available_address();
+    let mock_upstream = MockServer::new(
+        mock_upstream_addr,
+        Some(ServerSetupConnection::new([(Protocol::MiningProtocol, 0)])),
+    )
+    .await;
+    let (translator, tproxy_addr, _) =
+        start_sv2_translator(&[mock_upstream_addr], false, vec![], vec![], None, false).await;
+    let mut open_channel = None;
+
+    let message = next_channel_request_or_close(&mock_upstream).await;
+    let own_channel_request =
+        answer_as_single_channel_upstream(&mock_upstream, &mut open_channel, message, 1)
+            .await
+            .expect("tProxy's own channel request was refused");
+    assert_eq!(own_channel_request.request_id, 0);
+    // No miner is connected, so it declares no hashrate.
+    assert_eq!(own_channel_request.nominal_hash_rate, 0.0);
+
+    let (minerd_process, _minerd_addr) = start_minerd(tproxy_addr, None, None, false).await;
+    let message = next_channel_request_or_close(&mock_upstream).await;
+    assert!(
+        matches!(&message, parsers_sv2::MiningOwned::CloseChannel(close) if close.channel_id == 1),
+        "expected tProxy to close its own channel first, got {message:?}"
+    );
+    answer_as_single_channel_upstream(&mock_upstream, &mut open_channel, message, 0).await;
+    let message = next_channel_request_or_close(&mock_upstream).await;
+    let miner_request =
+        answer_as_single_channel_upstream(&mock_upstream, &mut open_channel, message, 2)
+            .await
+            .expect("the miner's channel request was refused");
+    assert_ne!(miner_request.request_id, own_channel_request.request_id);
+
+    mock_upstream.send(0, AnyMessageOwned::Mining(parsers_sv2::MiningOwned::NewExtendedMiningJob(NewExtendedMiningJobOwned {
+        channel_id: 2,
+        job_id: 1,
+        ntime_start: Sv2OptionOwned::new(None),
+        version: 0x20000000,
+        version_rolling_allowed: true,
+        merkle_path: Seq0255Owned::new(vec![]).unwrap(),
+        // scriptSig for a total of 8 bytes of extranonce
+        coinbase_tx_prefix: hex::decode("02000000010000000000000000000000000000000000000000000000000000000000000000ffffffff225200162f5374726174756d2056322053524920506f6f6c2f2f08").unwrap().try_into().unwrap(),
+        coinbase_tx_suffix: hex::decode("feffffff0200f2052a01000000160014ebe1b7dcc293ccaa0ee743a86f89df8258c208fc0000000000000000266a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf901000000").unwrap().try_into().unwrap(),
+    }))).await;
+    mock_upstream
+        .send(
+            0,
+            AnyMessageOwned::Mining(parsers_sv2::MiningOwned::SetNewPrevHash(
+                SetNewPrevHashOwned {
+                    channel_id: 2,
+                    job_id: 1,
+                    prev_hash: hex::decode(
+                        "3ab7089cd2cd30f133552cfde82c4cb239cd3c2310306f9d825e088a1772cc39",
+                    )
+                    .unwrap()
+                    .try_into()
+                    .unwrap(),
+                    ntime_start: 1766782170,
+                    nbits: 0x207fffff,
+                },
+            )),
+        )
+        .await;
+    mock_upstream
+        .wait_for_message_type(0, MESSAGE_TYPE_SUBMIT_SHARES_EXTENDED)
+        .await;
+
+    drop(minerd_process);
+    let message = next_channel_request_or_close(&mock_upstream).await;
+    assert!(
+        matches!(&message, parsers_sv2::MiningOwned::CloseChannel(close) if close.channel_id == 2),
+        "expected the miner's channel to close, got {message:?}"
+    );
+    answer_as_single_channel_upstream(&mock_upstream, &mut open_channel, message, 0).await;
+    let message = next_channel_request_or_close(&mock_upstream).await;
+    let reopen_request =
+        answer_as_single_channel_upstream(&mock_upstream, &mut open_channel, message, 3)
+            .await
+            .expect("tProxy's own channel request was refused");
+    assert!(
+        ![own_channel_request.request_id, miner_request.request_id]
+            .contains(&reopen_request.request_id)
+    );
+    assert_eq!(
+        reopen_request.user_identity,
+        own_channel_request.user_identity
+    );
+    assert_eq!(reopen_request.nominal_hash_rate, 0.0);
+
+    shutdown_all!(translator);
+}
+
+// Without vardiff a miner's channel requests the maximum target, but tProxy's own channel in
+// non-aggregated mode is still bounded by the target of the configured minimum, as a JDC copies it
+// into its own upstream channel.
+#[tokio::test]
+async fn non_aggregated_translator_bounds_its_own_channel_without_vardiff() {
+    start_tracing();
+    let mock_upstream_addr = get_available_address();
+    let mock_upstream = MockServer::new(
+        mock_upstream_addr,
+        Some(ServerSetupConnection::new([(Protocol::MiningProtocol, 0)])),
+    )
+    .await;
+    let listening_addr = get_available_address();
+    let config = translator_sv2::config::TranslatorConfig::new(
+        vec![translator_sv2::config::Upstream::new(
+            mock_upstream_addr.ip().to_string(),
+            mock_upstream_addr.port(),
+            TEST_AUTHORITY_PUBLIC_KEY
+                .parse()
+                .expect("the test authority key is valid"),
+            "user_identity".to_string(),
+        )],
+        listening_addr.ip().to_string(),
+        listening_addr.port(),
+        translator_sv2::config::DownstreamDifficultyConfig::new(1_000.0, 120.0, false, 60),
+        2,
+        2,
+        4,
+        false,
+        false,
+        vec![],
+        vec![],
+        None,
+        None,
+    );
+    let translator = translator_sv2::TranslatorSv2::new(config);
+    tokio::spawn({
+        let translator = translator.clone();
+        async move { translator.start().await }
+    });
+
+    let own_channel_request = answer_own_channel_request(&mock_upstream).await;
+    assert_eq!(own_channel_request.nominal_hash_rate, 0.0);
+    let minimum_target =
+        stratum_apps::stratum_core::channels_sv2::target::hash_rate_to_target(1_000.0, 120.0)
+            .expect("the configured minimum has a target");
+    assert_eq!(
+        own_channel_request.max_target.to_array(),
+        minimum_target.to_le_bytes()
+    );
+
+    translator.shutdown().await;
 }
 
 // Waits until tProxy's SV1 port accepts connections when `open` holds, or refuses them when not.
