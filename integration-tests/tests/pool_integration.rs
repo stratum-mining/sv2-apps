@@ -27,7 +27,7 @@ async fn success_pool_template_provider_connection() {
     start_tracing();
     let (_tp, tp_addr) = start_template_provider(None, DifficultyLevel::Low);
     let (sniffer, sniffer_addr) = start_sniffer("", tp_addr, true, vec![], None);
-    let (pool, _, _) = start_pool(sv2_tp_config(sniffer_addr), vec![], vec![], false).await;
+    let (pool, _, _) = start_pool(sv2_tp_config(sniffer_addr), vec![], vec![], false, 1).await;
     // here we assert that the downstream(pool in this case) have sent `SetupConnection` message
     // with the correct parameters, protocol, flags, min_version and max_version.  Note that the
     // macro can take any number of arguments after the message argument, but the order is
@@ -105,8 +105,14 @@ async fn ntime_start_value_assertion_in_new_extended_mining_job() {
         "ntime_start_value_assertion_in_new_extended_mining_job tp_pool sniffer";
     let (tp_pool_sniffer, tp_pool_sniffer_addr) =
         start_sniffer(tp_pool_sniffer_identifier, tp_addr, false, vec![], None);
-    let (pool, pool_addr, _) =
-        start_pool(sv2_tp_config(tp_pool_sniffer_addr), vec![], vec![], false).await;
+    let (pool, pool_addr, _) = start_pool(
+        sv2_tp_config(tp_pool_sniffer_addr),
+        vec![],
+        vec![],
+        false,
+        1,
+    )
+    .await;
     let pool_translator_sniffer_identifier =
         "ntime_start_value_assertion_in_new_extended_mining_job pool_translator sniffer";
     let (pool_translator_sniffer, pool_translator_sniffer_addr) = start_sniffer(
@@ -197,7 +203,7 @@ async fn ntime_start_value_assertion_in_new_extended_mining_job() {
 async fn pool_standard_channel_receives_share() {
     start_tracing();
     let (_tp, tp_addr) = start_template_provider(None, DifficultyLevel::Low);
-    let (pool, pool_addr, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false).await;
+    let (pool, pool_addr, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false, 1).await;
     let (sniffer, sniffer_addr) = start_sniffer("A", pool_addr, false, vec![], None);
     start_mining_device_sv2(sniffer_addr, None, None, 1, None, true);
     sniffer
@@ -243,6 +249,49 @@ async fn pool_standard_channel_receives_share() {
             MESSAGE_TYPE_SUBMIT_SHARES_SUCCESS,
         )
         .await;
+    pool.shutdown().await;
+}
+
+// This test verifies that the Pool acknowledges an accepted share that never gets the rest of its
+// batch: the Sv2 Mining Device submits a single share, to a Pool that acknowledges in batches of
+// 10. The network difficulty is high, so the share is not acknowledged for finding a block.
+#[tokio::test]
+async fn pool_acknowledges_a_partial_share_batch() {
+    start_tracing();
+    let (_tp, tp_addr) = start_template_provider(None, DifficultyLevel::High);
+    let (pool, pool_addr, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false, 10).await;
+    let (sniffer, sniffer_addr) = start_sniffer("A", pool_addr, false, vec![], None);
+    start_mining_device_sv2(sniffer_addr, None, None, 1, None, true);
+
+    sniffer
+        .wait_for_message_type(
+            MessageDirection::ToUpstream,
+            MESSAGE_TYPE_SUBMIT_SHARES_STANDARD,
+        )
+        .await;
+    sniffer
+        .wait_for_message_type(
+            MessageDirection::ToDownstream,
+            MESSAGE_TYPE_SUBMIT_SHARES_SUCCESS,
+        )
+        .await;
+    let share = loop {
+        match sniffer.next_message_from_downstream() {
+            Some((_, AnyMessageOwned::Mining(MiningOwned::SubmitSharesStandard(msg)))) => {
+                break msg;
+            }
+            _ => continue,
+        }
+    };
+    let success = loop {
+        match sniffer.next_message_from_upstream() {
+            Some((_, AnyMessageOwned::Mining(MiningOwned::SubmitSharesSuccess(msg)))) => break msg,
+            _ => continue,
+        }
+    };
+    assert_eq!(success.channel_id, share.channel_id);
+    assert_eq!(success.last_sequence_number, share.sequence_number);
+    assert_eq!(success.new_submits_accepted_count, 1);
     pool.shutdown().await;
 }
 
@@ -388,7 +437,7 @@ async fn pool_does_not_send_jobs_to_jdc() {
 async fn pool_reject_setup_connection_with_non_mining_protocol() {
     start_tracing();
     let (_tp, tp_addr) = start_template_provider(None, DifficultyLevel::Low);
-    let (pool, pool_addr, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false).await;
+    let (pool, pool_addr, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false, 1).await;
     let endpoint_host = "127.0.0.1".try_into().unwrap();
     let vendor = "".try_into().unwrap();
     let hardware_version = "".try_into().unwrap();
@@ -461,7 +510,7 @@ async fn pool_reject_setup_connection_with_non_mining_protocol() {
 async fn pool_reject_setup_connection_with_unsupported_version() {
     start_tracing();
     let (_tp, tp_addr) = start_template_provider(None, DifficultyLevel::Low);
-    let (pool, pool_addr, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false).await;
+    let (pool, pool_addr, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false, 1).await;
     let mock_downstream = MockClient::new(
         pool_addr,
         Some(ClientSetupConnection {
@@ -497,7 +546,7 @@ async fn pool_without_jds_rejects_set_custom_mining_job() {
     let (_tp, tp_addr) = start_template_provider(None, DifficultyLevel::Low);
 
     // no JDS
-    let (pool, pool_addr, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false).await;
+    let (pool, pool_addr, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false, 1).await;
 
     let mock_downstream = MockClient::new(
         pool_addr,
@@ -561,7 +610,7 @@ async fn pool_group_extended_channels() {
     let sv2_interval = Some(5);
     let (tp, tp_addr) = start_template_provider(sv2_interval, DifficultyLevel::Low);
     tp.fund_wallet().unwrap();
-    let (pool, pool_addr, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false).await;
+    let (pool, pool_addr, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false, 1).await;
 
     let mock_downstream = MockClient::new(
         pool_addr,
@@ -704,7 +753,7 @@ async fn pool_group_standard_channels() {
     let sv2_interval = Some(5);
     let (tp, tp_addr) = start_template_provider(sv2_interval, DifficultyLevel::Low);
     tp.fund_wallet().unwrap();
-    let (pool, pool_addr, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false).await;
+    let (pool, pool_addr, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false, 1).await;
 
     let mock_downstream = MockClient::new(
         pool_addr,
@@ -862,7 +911,7 @@ async fn pool_require_standard_jobs_set_does_not_group_standard_channels() {
     let sv2_interval = Some(5);
     let (tp, tp_addr) = start_template_provider(sv2_interval, DifficultyLevel::Low);
     tp.fund_wallet().unwrap();
-    let (pool, pool_addr, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false).await;
+    let (pool, pool_addr, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false, 1).await;
 
     // Use REQUIRES_STANDARD_JOBS flag (0b0001) to prevent channel grouping
     let mock_downstream = MockClient::new(
@@ -1016,6 +1065,7 @@ async fn pool_require_standard_jobs_set_rejects_open_extended_mining_channel() {
         vec![],
         vec![],
         false,
+        1,
     )
     .await;
 

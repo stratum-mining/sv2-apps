@@ -140,6 +140,7 @@ pub async fn start_pool(
     supported_extensions: Vec<u16>,
     required_extensions: Vec<u16>,
     enable_monitoring: bool,
+    share_batch_size: usize,
 ) -> (PoolSv2, SocketAddr, Option<SocketAddr>) {
     use pool_sv2::config::PoolConfig;
     let listening_address = get_available_address();
@@ -148,7 +149,6 @@ pub async fn start_pool(
     let pool_signature = "Stratum V2 SRI Pool".to_string();
     let connection_config =
         pool_sv2::config::ConnectionConfig::new(listening_address, pool_signature);
-    let share_batch_size = 1;
     let monitoring_address = if enable_monitoring {
         Some(get_available_address())
     } else {
@@ -257,6 +257,62 @@ pub fn start_jdc_with_user_identities(
     jdc_signature: &str,
     initial_upstream_backoff: Option<Duration>,
 ) -> (JobDeclaratorClient, SocketAddr, Option<SocketAddr>) {
+    start_jdc_inner(
+        pool,
+        template_provider_config,
+        supported_extensions,
+        required_extensions,
+        supported_downstream_extensions,
+        required_downstream_extensions,
+        enable_monitoring,
+        jdc_mode,
+        jdc_signature,
+        initial_upstream_backoff,
+        1,
+    )
+}
+
+/// Like [`start_jdc`], with a JDC that acknowledges accepted shares in batches of
+/// `share_batch_size` instead of one by one.
+pub fn start_jdc_with_share_batch_size(
+    pool: &[(SocketAddr, SocketAddr)], // (pool_address, jds_address)
+    template_provider_config: TemplateProviderType,
+    share_batch_size: usize,
+) -> (JobDeclaratorClient, SocketAddr, Option<SocketAddr>) {
+    let pool_with_ids: Vec<_> = pool
+        .iter()
+        .map(|&(p, j)| (p, j, "IT_TEST".to_string()))
+        .collect();
+    start_jdc_inner(
+        &pool_with_ids,
+        template_provider_config,
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        false,
+        None,
+        "JDC",
+        None,
+        share_batch_size,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_jdc_inner(
+    pool: &[(SocketAddr, SocketAddr, String)], /* (pool_address, jds_address,
+                                                * per_upstream_user_identity) */
+    template_provider_config: TemplateProviderType,
+    supported_extensions: Vec<u16>,
+    required_extensions: Vec<u16>,
+    supported_downstream_extensions: Vec<u16>,
+    required_downstream_extensions: Vec<u16>,
+    enable_monitoring: bool,
+    jdc_mode: Option<ConfigJDCMode>,
+    jdc_signature: &str,
+    initial_upstream_backoff: Option<Duration>,
+    share_batch_size: usize,
+) -> (JobDeclaratorClient, SocketAddr, Option<SocketAddr>) {
     use jd_client_sv2::config::{JobDeclaratorClientConfig, ProtocolConfig, Upstream};
     let jdc_address = get_available_address();
     let coinbase_reward_script =
@@ -287,7 +343,7 @@ pub fn start_jdc_with_user_identities(
         jdc_address,
         protocol_config,
         10.0,
-        1,
+        share_batch_size,
         test_responder_credentials(),
         template_provider_config,
         upstreams,
