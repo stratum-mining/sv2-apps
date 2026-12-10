@@ -106,12 +106,15 @@ impl SetCustomMiningJobResponse {
 /// - `downstream_client_senders`: per-downstream senders for JDP responses.
 /// - `job_declarator_sender/receiver`: fan-in channel carrying JDP requests from all downstreams to
 ///   the central message loop.
-/// - `disconnect_sender/receiver`: channel through which downstreams signal disconnection.
+/// - `disconnect_sender/receiver`: channel through which a client that exits asks the central
+///   message loop to tear it down.
 #[derive(Clone)]
 pub struct JobDeclaratorIo {
     downstream_client_senders: SharedMap<DownstreamId, Sender<JobDeclarationMessage>>,
     job_declarator_sender: Sender<DownstreamJobDeclarationMessage>,
     job_declarator_receiver: Receiver<DownstreamJobDeclarationMessage>,
+    disconnect_sender: Sender<DownstreamId>,
+    disconnect_receiver: Receiver<DownstreamId>,
 }
 
 /// Central engine for the Job Declaration Protocol.
@@ -143,9 +146,12 @@ impl JobDeclarator {
     ) -> Result<Self, JDSErrorKind> {
         let (job_declarator_sender, job_declarator_receiver) =
             unbounded::<DownstreamJobDeclarationMessage>();
+        let (disconnect_sender, disconnect_receiver) = unbounded::<DownstreamId>();
         let job_declarator_io = Arc::new(JobDeclaratorIo {
             job_declarator_sender,
             job_declarator_receiver,
+            disconnect_sender,
+            disconnect_receiver,
             downstream_client_senders: SharedMap::new(),
         });
 
@@ -293,7 +299,7 @@ impl JobDeclarator {
 
                                     let jd = this.clone();
                                     downstream
-                                        .start(task_manager_inner, move |downstream_id| jd.cleanup_downstream(downstream_id))
+                                        .start(task_manager_inner, move |downstream_id| jd.request_teardown(downstream_id))
                                         .await;
 
                                 });
@@ -318,9 +324,16 @@ impl JobDeclarator {
     /// Spawns the central JDP message loop.
     ///
     /// The loop multiplexes over:
-    /// - Incoming JDP messages from all downstreams.
-    /// - Disconnect notifications from individual downstreams.
     /// - The global cancellation token.
+    /// - Disconnect notifications from individual clients.
+    /// - Incoming JDP messages from all clients.
+    ///
+    /// Until [`JobDeclarator::shutdown`], this loop is the only place a client is torn down,
+    /// and the only place its JDP messages are handled. A client is therefore never torn down
+    /// while one of its messages is being handled, validation included: a handler finds it
+    /// registered from start to end, and nothing a handler does for it is left behind once it
+    /// is gone. A disconnect is taken ahead of the messages waiting, and the ones the
+    /// client still has among them are dropped when their turn comes.
     ///
     /// An error that asks for shutdown cancels `cancellation_token`, so the loop takes with it
     /// whatever else runs on that token.
@@ -334,9 +347,13 @@ impl JobDeclarator {
                 // The message arm only receives. The handler runs in the arm's body, where shutdown
                 // cannot stop it, and shutdown is looked at again once it returns.
                 tokio::select! {
+                    biased;
                     _ = cancellation_token.cancelled() => {
                         info!("Job Declarator: cancellation token triggered");
                         break;
+                    }
+                    Ok(downstream_id) = self.job_declarator_io.disconnect_receiver.recv() => {
+                        self.cleanup_downstream(downstream_id);
                     }
                     received = self.job_declarator_io.job_declarator_receiver.recv() => {
                         if let Err(e) = self.handle_message_from_downstream(received).await {
@@ -378,17 +395,26 @@ impl JobDeclarator {
         info!("JobDeclarator: shutdown complete");
     }
 
-    /// Removes a downstream from all internal maps and cleans up its tokens.
-    fn cleanup_downstream(&self, downstream_id: DownstreamId) {
-        info!(downstream_id, "Cleaning up disconnected downstream");
+    /// Asks the message loop to tear `downstream_id` down, which is what a client does when
+    /// it exits. The channel never makes the caller wait.
+    fn request_teardown(&self, downstream_id: DownstreamId) {
+        let _ = self
+            .job_declarator_io
+            .disconnect_sender
+            .try_send(downstream_id);
+    }
 
-        let removed_downstream =
-            if let Some((_, mut downstream)) = self.downstream_clients.remove(&downstream_id) {
-                downstream.shutdown();
-                true
-            } else {
-                false
-            };
+    /// Removes a client from all internal maps and cleans up its tokens. Only the message
+    /// loop calls this. A client that is already gone costs one lookup: its tokens and its
+    /// validator state went with it, and nothing is kept for a client that is not
+    /// registered.
+    fn cleanup_downstream(&self, downstream_id: DownstreamId) {
+        let Some((_, mut downstream)) = self.downstream_clients.remove(&downstream_id) else {
+            debug!(downstream_id, "Client already cleaned up");
+            return;
+        };
+        info!(downstream_id, "Cleaning up disconnected downstream");
+        downstream.shutdown();
 
         let removed_sender = self
             .job_declarator_io
@@ -399,10 +425,7 @@ impl JobDeclarator {
         self.job_validator.cleanup_downstream(downstream_id);
         self.token_manager.remove_downstream(downstream_id);
 
-        debug!(
-            downstream_id,
-            removed_downstream, removed_sender, "Downstream cleanup complete"
-        );
+        debug!(downstream_id, removed_sender, "Downstream cleanup complete");
     }
 
     /// Dispatches what the fan-in channel delivered: a single JDP message, or a shutdown error
@@ -418,6 +441,15 @@ impl JobDeclarator {
                 return Err(error::JDSError::shutdown(e));
             }
         };
+        // A message its client left behind when it was torn down. No handler runs for it,
+        // so it brings nothing back for a client that is gone.
+        if !self.downstream_clients.contains_key(&downstream_id) {
+            debug!(
+                downstream_id,
+                "Dropping a message from a client that is gone"
+            );
+            return Ok(());
+        }
         self.message_received_at = received_at;
 
         self.handle_job_declaration_message_from_client(
@@ -552,10 +584,14 @@ mod tests {
     /// node. With `missing_transactions`, every declaration is answered as missing some.
     /// `prev_hash` is the chain tip it tells the job declarator it validated at, and
     /// `forgotten_jobs` the allocated tokens of the accepted jobs it was told to drop.
+    /// `cleanups` are the clients it was told to clean up, each with whether a declaration
+    /// was with the validator at that moment.
     #[derive(Default)]
     struct CountingEngine {
         handle_set_custom_mining_job_calls: AtomicUsize,
         handle_declare_mining_job_calls: AtomicUsize,
+        declarations_in_flight: AtomicUsize,
+        cleanups: std::sync::Mutex<Vec<(DownstreamId, bool)>>,
         declaration_gate: Option<tokio::sync::Semaphore>,
         missing_transactions: bool,
         prev_hash: std::sync::Mutex<Option<BlockHash>>,
@@ -573,9 +609,11 @@ mod tests {
         ) -> DeclareMiningJobResult {
             self.handle_declare_mining_job_calls
                 .fetch_add(1, Ordering::SeqCst);
+            self.declarations_in_flight.fetch_add(1, Ordering::SeqCst);
             if let Some(gate) = &self.declaration_gate {
                 gate.acquire().await.expect("gate stays open").forget();
             }
+            self.declarations_in_flight.fetch_sub(1, Ordering::SeqCst);
             if self.missing_transactions {
                 DeclareMiningJobResult::MissingTransactions(Vec::new())
             } else {
@@ -602,7 +640,13 @@ mod tests {
             SetCustomMiningJobResult::Success
         }
 
-        fn cleanup_downstream(&self, _downstream_id: DownstreamId) {}
+        fn cleanup_downstream(&self, downstream_id: DownstreamId) {
+            let in_flight = self.declarations_in_flight.load(Ordering::SeqCst) > 0;
+            self.cleanups
+                .lock()
+                .unwrap()
+                .push((downstream_id, in_flight));
+        }
 
         fn latest_prev_hash(&self) -> Option<BlockHash> {
             *self.prev_hash.lock().unwrap()
@@ -1099,6 +1143,7 @@ mod tests {
         jd.job_declarator_io
             .downstream_client_senders
             .insert(0, client_sender);
+        jd.downstream_clients.insert(0, Downstream::disconnected(0));
 
         let cancellation_token = CancellationToken::new();
         let task_manager = Arc::new(TaskManager::new());
@@ -1169,5 +1214,89 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), cancellation_token.cancelled())
             .await
             .expect("the server was not told to shut down");
+    }
+
+    // A client that disconnects while the validator is at work on its declaration is torn
+    // down once the declaration has been handled to the end, so the teardown takes everything
+    // the declaration brought: no token, no waiting declaration and no validator state is left
+    // for a client that is gone. What the client still had queued is dropped without
+    // being handled, and asking for the teardown again does nothing.
+    #[tokio::test]
+    async fn a_client_is_torn_down_after_its_declaration_in_flight() {
+        let engine = Arc::new(CountingEngine {
+            declaration_gate: Some(tokio::sync::Semaphore::new(0)),
+            ..Default::default()
+        });
+        let jd = new_test_job_declarator(engine.clone()).await;
+        let (client_sender, client_inbox) = unbounded();
+        jd.job_declarator_io
+            .downstream_client_senders
+            .insert(0, client_sender);
+        jd.downstream_clients.insert(0, Downstream::disconnected(0));
+        let token = jd.token_manager.allocate(0, "farm_01".to_string());
+        jd.clone()
+            .start(CancellationToken::new(), Arc::new(TaskManager::new()))
+            .await
+            .unwrap();
+
+        let wait = Duration::from_secs(5);
+        let to_job_declarator = &jd.job_declarator_io.job_declarator_sender;
+        let send = |message| to_job_declarator.try_send((0, message, None, Instant::now()));
+        send(JobDeclarationOwned::DeclareMiningJob(declaration(1, token))).unwrap();
+        tokio::time::timeout(wait, async {
+            while engine.declarations_in_flight.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the declaration never reached the validator");
+
+        // The client exits, leaving a request queued behind its declaration.
+        send(JobDeclarationOwned::AllocateMiningJobToken(
+            AllocateMiningJobTokenOwned {
+                user_identifier: "farm_01".to_string().try_into().unwrap(),
+                request_id: 2,
+            },
+        ))
+        .unwrap();
+        let disconnect = &jd.job_declarator_io.disconnect_sender;
+        jd.request_teardown(0);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(jd.downstream_clients.contains_key(&0));
+        assert!(engine.cleanups.lock().unwrap().is_empty());
+
+        engine.declaration_gate.as_ref().unwrap().add_permits(1);
+        jd.request_teardown(0);
+        tokio::time::timeout(wait, async {
+            while !(to_job_declarator.is_empty() && disconnect.is_empty()) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the loop never got through its queues");
+        // The loop took the last message off its queue, and is told once more: by the time that
+        // request is gone too, the message has been handled.
+        jd.request_teardown(0);
+        tokio::time::timeout(wait, async {
+            while !disconnect.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the loop never got through its queues");
+
+        assert!(!jd.downstream_clients.contains_key(&0));
+        assert_eq!(*engine.cleanups.lock().unwrap(), [(0, false)]);
+        // The declaration was accepted and answered, and its active token went with the
+        // client. The queued request was never answered, and no token was allocated for it.
+        let (answer, _) = client_inbox.try_recv().unwrap();
+        let JobDeclarationOwned::DeclareMiningJobSuccess(success) = answer else {
+            panic!("expected DeclareMiningJobSuccess, got {answer:?}");
+        };
+        let active_token =
+            JdToken::from_le_bytes(success.new_mining_job_token.try_as_array().unwrap());
+        assert!(jd.token_manager.spend(active_token, "farm_01").is_none());
+        assert!(client_inbox.is_empty());
+        assert_eq!(jd.token_manager.token_count(), 0);
     }
 }

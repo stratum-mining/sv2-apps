@@ -641,9 +641,9 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
                 Vec::new()
             };
 
-        // Ensure downstream state exists before awaiting IPC response.
-        // Later writes must use `with_mut` only, so a disconnect cleanup that removes this
-        // state cannot be undone by recreating it after the response arrives.
+        // Ensure downstream state exists before awaiting IPC response. This is the only place
+        // it is created: later writes use `with_mut`, which leaves a state that was removed
+        // meanwhile removed.
         self.downstream_states
             .with_mut_or_default(downstream_id, |_| {});
 

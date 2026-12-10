@@ -40,7 +40,8 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
         // indicates a bug.
         let client_id =
             client_id.ok_or_else(|| JDSError::shutdown(error::JDSErrorKind::ClientNotFound(0)))?;
-        // Disconnect: downstream may have been cleaned up between message dispatch and handling.
+        // Disconnect: the client is gone, which only shutdown does while its message is
+        // handled.
         let Some(negotiated_extensions) = self.downstream_clients.with(&client_id, |downstream| {
             downstream
                 .negotiated_extensions
@@ -272,7 +273,8 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
                     self.message_received_at,
                 );
 
-                // Disconnect: downstream may have disconnected between dispatch and handling.
+                // Disconnect: the client is gone, which only shutdown does while its
+                // message is handled.
                 self.downstream_clients
                     .with(&client_id, |downstream| {
                         downstream
@@ -345,7 +347,8 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
                 )
             })?;
 
-        // Disconnect: downstream may have disconnected between dispatch and handling.
+        // Disconnect: the client is gone, which only shutdown does while its message is
+        // handled.
         let maybe_pending_declare_mining_job = self
             .downstream_clients
             .with(&client_id, |downstream| {
@@ -493,8 +496,8 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
                             transactions = unknown_tx_position_list.len(),
                             "Asking again for declared transactions the node no longer holds"
                         );
-                        // Disconnect: downstream may have disconnected between dispatch and
-                        // handling.
+                        // Disconnect: the client is gone, which only shutdown does while
+                        // its message is handled.
                         self.downstream_clients
                             .with(&client_id, |downstream| {
                                 downstream

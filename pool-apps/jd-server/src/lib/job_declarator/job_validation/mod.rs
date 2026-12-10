@@ -84,7 +84,9 @@ pub trait JobValidationEngine: Send + Sync {
 
     /// Removes validation state associated with a downstream connection.
     ///
-    /// Called by [`crate::job_declarator::JobDeclarator`] when a downstream disconnects.
+    /// Called by [`crate::job_declarator::JobDeclarator`] when a client disconnects, from
+    /// the loop that makes the `handle_declare_mining_job` and `handle_push_solution` calls: none
+    /// of them is pending for that client, and none is made for it afterwards.
     fn cleanup_downstream(&self, downstream_id: DownstreamId);
 
     /// Drops the declaration accepted with `allocated_token`, which is left without an active

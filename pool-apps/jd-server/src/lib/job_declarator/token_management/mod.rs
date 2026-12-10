@@ -301,6 +301,12 @@ impl TokenManager {
         spent
     }
 
+    /// How many tokens there are, allocated and active, over all clients.
+    #[cfg(test)]
+    pub fn token_count(&self) -> usize {
+        self.allocated_tokens.len() + self.active_tokens.len()
+    }
+
     /// Clears all allocated and active tokens.
     pub fn clear(&self) {
         self.allocated_tokens.clear();
