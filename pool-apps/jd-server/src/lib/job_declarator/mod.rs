@@ -176,10 +176,14 @@ impl JobDeclarator {
 
 /// Generic implementation for all [`JobValidationEngine`] types.
 impl JobDeclarator {
+    // Acts on an error of the message loop. An error that asks for shutdown cancels
+    // `cancellation_token`, the one the loop was started with, so the whole server stops with
+    // the loop.
     fn handle_error_action(
         &self,
         context: &str,
         e: &JDSError<error::JobDeclarator>,
+        cancellation_token: &CancellationToken,
     ) -> LoopControl {
         match e.action {
             error::Action::Log => {
@@ -197,6 +201,7 @@ impl JobDeclarator {
             }
             error::Action::Shutdown => {
                 warn!(error_kind = ?e.kind, "{context} requested shutdown");
+                cancellation_token.cancel();
                 LoopControl::Break
             }
         }
@@ -326,6 +331,9 @@ impl JobDeclarator {
     /// - Incoming JDP messages from all downstreams.
     /// - Disconnect notifications from individual downstreams.
     /// - The global cancellation token.
+    ///
+    /// An error that asks for shutdown cancels `cancellation_token`, so the loop takes with it
+    /// whatever else runs on that token.
     pub async fn start(
         mut self,
         cancellation_token: CancellationToken,
@@ -346,6 +354,7 @@ impl JobDeclarator {
                             if let LoopControl::Break = self.handle_error_action(
                                 "JobDeclarator::handle_message_from_downstream",
                                 &e,
+                                &cancellation_token,
                             ) {
                                 break;
                             }
@@ -361,8 +370,10 @@ impl JobDeclarator {
     /// Graceful shutdown helper.
     ///
     /// Closes internal fan-in/fan-out channels and clears downstream maps so spawned
-    /// JDS tasks can drain quickly. The token manager is intentionally left untouched here,
-    /// because clearing it can contend with concurrent downstream cleanup during shutdown.
+    /// JDS tasks can drain quickly. A message loop that is still running takes its closed
+    /// channel for an error that asks for shutdown, and cancels its token. The token manager is
+    /// intentionally left untouched here, because clearing it can contend with concurrent
+    /// downstream cleanup during shutdown.
     pub fn shutdown(&self) {
         info!("JobDeclarator: shutting down");
 
@@ -845,7 +856,7 @@ mod tests {
             error.kind,
             error::JDSErrorKind::TooManyPendingDeclarations(0)
         ));
-        jd.handle_error_action("test", &error);
+        jd.handle_error_action("test", &error, &CancellationToken::new());
         assert!(!jd.downstream_clients.contains_key(&0));
         for (request_id, token) in tokens.into_iter().enumerate() {
             assert!(
@@ -1150,5 +1161,23 @@ mod tests {
             .await
             .expect("the loop did not exit after shutdown");
         assert!(client_inbox.is_empty());
+    }
+
+    // An error that asks for shutdown stops the whole server, not just the message loop: here
+    // the loop's own channel is closed under it.
+    #[tokio::test]
+    async fn an_error_that_asks_for_shutdown_cancels_the_server() {
+        let jd = new_test_job_declarator(Arc::new(CountingEngine::default())).await;
+        let cancellation_token = CancellationToken::new();
+        jd.clone()
+            .start(cancellation_token.clone(), Arc::new(TaskManager::new()))
+            .await
+            .unwrap();
+
+        jd.job_declarator_io.job_declarator_sender.close();
+
+        tokio::time::timeout(Duration::from_secs(5), cancellation_token.cancelled())
+            .await
+            .expect("the server was not told to shut down");
     }
 }
