@@ -4,6 +4,8 @@ This is the main orchestrator of the Job Declaration process.
 
 It leverages a `impl JobValidationEngine` and a `TokenManager` to make sure that declared Custom Jobs are managed correctly.
 
+Once a client's connection is set up, it only carries Job Declaration messages. A client that sends a message of another protocol, a Job Declaration message only a server sends, or a message of no known type, is disconnected. A message with an extension type the JDS does not know is discarded instead. Extension negotiation messages are ignored.
+
 ## Job Validation Engine
 
 The goal of the `JobValidationEngine` trait is to allow for Custom Job validation and solution propagation to be done over a modular interface that is agnostic to:
