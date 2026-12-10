@@ -33,8 +33,9 @@ use crate::error::TproxyErrorKind;
 pub const AGGREGATED_CHANNEL_ID: ChannelId = u32::MAX;
 
 /// Request ID of the channel tProxy requests as soon as the upstream accepts `SetupConnection`,
-/// rather than on behalf of a miner: the shared channel in aggregated mode. The SV1 server numbers
-/// the requests of its miners from 1, so this ID never belongs to a miner.
+/// rather than on behalf of a miner: the shared channel in aggregated mode, and in non-aggregated
+/// mode its own channel, which only keeps the connection. The other requests on a connection are
+/// numbered from the next ID, so this ID never belongs to a miner.
 pub const OWN_CHANNEL_REQUEST_ID: RequestId = 0;
 
 /// Whether the reconstructed share meets the target advertised for its job.

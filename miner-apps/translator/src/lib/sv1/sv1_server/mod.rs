@@ -26,8 +26,7 @@ use crate::{
         job_store::Sv1JobStore,
     },
     utils::{
-        AGGREGATED_CHANNEL_ID, KEEPALIVE_JOB_ID_DELIMITER, OWN_CHANNEL_REQUEST_ID,
-        SubmitShareWithChannelId, TproxyMode,
+        AGGREGATED_CHANNEL_ID, KEEPALIVE_JOB_ID_DELIMITER, SubmitShareWithChannelId, TproxyMode,
     },
 };
 use async_channel::{Receiver, RecvError, Sender, unbounded};
@@ -249,6 +248,8 @@ pub struct Sv1Server {
     /// configured keepalive interval.
     aggregated_job_mutation_time: SharedLock<Option<Instant>>,
     pub(crate) downstream_id_factory: Arc<AtomicUsize>,
+    /// Request IDs for the miners' channel requests, shared with the channel manager, which sends
+    /// requests of its own on the same connection.
     pub(crate) request_id_factory: Arc<AtomicU32>,
     pub(crate) downstreams: SharedMap<DownstreamId, Downstream>,
     #[cfg(feature = "monitoring")]
@@ -424,6 +425,9 @@ impl Sv1Server {
     /// * `channel_manager_receiver` - Channel to receive messages from the channel manager
     /// * `channel_manager_sender` - Channel to send messages to the channel manager
     /// * `config` - Configuration settings for the translator
+    /// * `mode` - Whether miners share one upstream channel or get one each
+    /// * `request_id_factory` - Request IDs of the upstream connection, shared with the channel
+    ///   manager: it also sends requests of its own, and an ID must not be reused on a connection
     ///
     /// # Returns
     /// A new Sv1Server instance ready to accept connections
@@ -433,6 +437,7 @@ impl Sv1Server {
         channel_manager_sender: Sender<(MiningOwned, Option<String>)>,
         config: TranslatorConfig,
         mode: TproxyMode,
+        request_id_factory: Arc<AtomicU32>,
     ) -> Self {
         let shares_per_minute = config.downstream_difficulty_config.shares_per_minute;
         let sv1_server_io = Sv1ServerIo::new(channel_manager_receiver, channel_manager_sender);
@@ -446,7 +451,7 @@ impl Sv1Server {
             keepalive_job_id_counter: Arc::new(AtomicU32::new(0)),
             aggregated_job_mutation_time: SharedLock::new(None),
             downstream_id_factory: Arc::new(AtomicUsize::new(1)),
-            request_id_factory: Arc::new(AtomicU32::new(OWN_CHANNEL_REQUEST_ID + 1)),
+            request_id_factory,
             downstreams: SharedMap::new(),
             #[cfg(feature = "monitoring")]
             miner_telemetry: MinerTelemetryState::new(),
@@ -1475,17 +1480,19 @@ impl Sv1Server {
             self.config
                 .downstream_difficulty_config
                 .min_individual_miner_hashrate,
+            self.channel_max_target(),
         )
         .await
     }
 
-    /// Sends an `OpenExtendedMiningChannel` for `user_identity` and `hashrate` to the channel
-    /// manager, with the `max_target` and extranonce size that the configuration gives every miner.
+    /// Sends an `OpenExtendedMiningChannel` for `user_identity`, `hashrate` and `max_target` to
+    /// the channel manager, with the extranonce size that the configuration gives every miner.
     pub(crate) async fn send_open_channel_request(
         &self,
         request_id: RequestId,
         user_identity: String,
         hashrate: Hashrate,
+        max_target: Target,
     ) -> TproxyResult<(), error::Sv1Server> {
         let min_extranonce_size = self.config.downstream_extranonce2_size;
 
@@ -1493,7 +1500,7 @@ impl Sv1Server {
             request_id,
             user_identity,
             hashrate,
-            self.channel_max_target(),
+            max_target,
             min_extranonce_size,
         )
         .map_err(TproxyError::shutdown)?;
@@ -1890,6 +1897,7 @@ impl Sv1Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::OWN_CHANNEL_REQUEST_ID;
 
     fn set_test_channel_owner(
         server: &Sv1Server,
@@ -1999,13 +2007,25 @@ mod tests {
         )
     }
 
+    /// The request IDs a channel manager shares with a new SV1 server.
+    fn test_request_id_factory() -> Arc<AtomicU32> {
+        Arc::new(AtomicU32::new(OWN_CHANNEL_REQUEST_ID + 1))
+    }
+
     fn create_test_sv1_server() -> Sv1Server {
         let (cm_sender, _cm_receiver) = unbounded();
         let (_downstream_sender, cm_receiver) = unbounded();
         let config = create_test_config();
         let addr = "127.0.0.1:3333".parse().unwrap();
         let tproxy_mode = TproxyMode::from(config.aggregate_channels);
-        Sv1Server::new(addr, cm_receiver, cm_sender, config, tproxy_mode)
+        Sv1Server::new(
+            addr,
+            cm_receiver,
+            cm_sender,
+            config,
+            tproxy_mode,
+            test_request_id_factory(),
+        )
     }
 
     fn register_test_downstream(
@@ -2294,6 +2314,7 @@ mod tests {
             channel_manager_sender,
             config,
             mode,
+            test_request_id_factory(),
         );
         let (_events, sv1_receiver) =
             register_test_downstream_with_sv1_receiver(&server, 7, Some(9), 100.0, false);
@@ -2917,7 +2938,14 @@ mod tests {
         let (_downstream_sender, cm_receiver) = unbounded();
         let addr = "127.0.0.1:3333".parse().unwrap();
         let tproxy_mode = TproxyMode::from(config.aggregate_channels);
-        let server = Sv1Server::new(addr, cm_receiver, cm_sender, config, tproxy_mode);
+        let server = Sv1Server::new(
+            addr,
+            cm_receiver,
+            cm_sender,
+            config,
+            tproxy_mode,
+            test_request_id_factory(),
+        );
 
         assert!(server.config.downstream_difficulty_config.enable_vardiff);
     }
@@ -2944,6 +2972,7 @@ mod tests {
             server_to_channel_manager_sender,
             config,
             mode,
+            test_request_id_factory(),
         );
         server.set_user_identity("test_user".to_string());
         let downstream_id = 7;
@@ -3040,6 +3069,7 @@ mod tests {
             server_to_channel_manager_sender,
             config,
             mode,
+            test_request_id_factory(),
         );
         register_test_downstream(&server, 7, None, 100.0, false);
         server.request_id_to_downstream_id.insert(42, 7);
@@ -3095,6 +3125,7 @@ mod tests {
             server_to_channel_manager_sender,
             config,
             mode,
+            test_request_id_factory(),
         );
         register_test_downstream(&server, 7, Some(42), 100.0, false);
         let downstream = server.downstreams.get_cloned(&7).unwrap();
@@ -3136,6 +3167,7 @@ mod tests {
             server_to_channel_manager_sender,
             config,
             mode,
+            test_request_id_factory(),
         );
         register_test_downstream(&server, 7, Some(42), 100.0, false);
         let downstream = server.downstreams.get_cloned(&7).unwrap();
@@ -3218,6 +3250,7 @@ mod tests {
             server_to_channel_manager_sender,
             config,
             mode,
+            test_request_id_factory(),
         );
         let downstream_receiver = register_test_downstream(&server, 7, Some(42), 100.0, false);
         let downstream = server.downstreams.get_cloned(&7).unwrap();
@@ -3271,6 +3304,7 @@ mod tests {
             server_to_channel_manager_sender,
             config,
             mode,
+            test_request_id_factory(),
         );
         let target = hash_rate_to_target(200.0, 5.0).unwrap();
         server.request_id_to_downstream_id.insert(42, 7);
@@ -3313,6 +3347,7 @@ mod tests {
             channel_manager_sender,
             config,
             mode,
+            test_request_id_factory(),
         );
         register_test_downstream(&server, 1, Some(1), 100.0, false);
         register_test_downstream(&server, 2, None, 100.0, false);
@@ -3344,6 +3379,7 @@ mod tests {
             channel_manager_sender,
             config,
             mode,
+            test_request_id_factory(),
         );
         // Its hashrate differs from the configured minimum, so the bound cannot come from it.
         register_test_downstream(&server, 1, None, 200.0, false);
@@ -3377,6 +3413,7 @@ mod tests {
             channel_manager_sender,
             config,
             mode,
+            test_request_id_factory(),
         );
         register_test_downstream(&server, 1, Some(1), 100.0, false);
         register_test_downstream(&server, 2, None, 100.0, false);
@@ -3407,6 +3444,7 @@ mod tests {
             channel_manager_sender,
             config,
             mode,
+            test_request_id_factory(),
         );
         register_test_downstream(&server, 1, Some(1), Hashrate::MAX, false);
         register_test_downstream(&server, 2, Some(2), Hashrate::MAX, false);
@@ -3436,6 +3474,7 @@ mod tests {
             channel_manager_sender,
             config,
             mode,
+            test_request_id_factory(),
         );
         register_test_downstream(&server, 1, Some(1), 100.0, false);
         register_test_downstream(&server, 2, None, 100.0, false);
@@ -3494,6 +3533,7 @@ mod tests {
             server_to_channel_manager_sender,
             config,
             mode,
+            test_request_id_factory(),
         );
         let (first_downstream_sender, first_downstream_receiver) = unbounded();
         let (second_downstream_sender, second_downstream_receiver) = unbounded();
@@ -3637,7 +3677,14 @@ mod tests {
         let (_downstream_sender, cm_receiver) = unbounded();
         let addr = "127.0.0.1:3333".parse().unwrap();
         let tproxy_mode = TproxyMode::from(config.aggregate_channels);
-        let server = Sv1Server::new(addr, cm_receiver, cm_sender, config, tproxy_mode);
+        let server = Sv1Server::new(
+            addr,
+            cm_receiver,
+            cm_sender,
+            config,
+            tproxy_mode,
+            test_request_id_factory(),
+        );
         let receivers = [
             (
                 7,
@@ -3693,7 +3740,14 @@ mod tests {
         let (_downstream_sender, cm_receiver) = unbounded();
         let addr = "127.0.0.1:3333".parse().unwrap();
         let tproxy_mode = TproxyMode::from(config.aggregate_channels);
-        let server = Sv1Server::new(addr, cm_receiver, cm_sender, config, tproxy_mode);
+        let server = Sv1Server::new(
+            addr,
+            cm_receiver,
+            cm_sender,
+            config,
+            tproxy_mode,
+            test_request_id_factory(),
+        );
         register_test_downstream(&server, 7, Some(9), 100.0, true);
 
         let target = hash_rate_to_target(200.0, 5.0).unwrap();
@@ -3719,6 +3773,7 @@ mod tests {
             to_manager,
             config,
             TproxyMode::from(aggregated),
+            test_request_id_factory(),
         );
         server.set_user_identity("test_user".to_string());
         (server, to_server, from_server)
@@ -4096,6 +4151,7 @@ mod tests {
             server_to_channel_manager_sender,
             config,
             mode,
+            test_request_id_factory(),
         );
         let first_receiver = register_test_downstream(&server, 1, Some(7), 100.0, false);
         let second_receiver = register_test_downstream(&server, 2, Some(8), 100.0, false);
@@ -4527,13 +4583,14 @@ mod tests {
             to_manager,
             config,
             TproxyMode::from(aggregated),
+            test_request_id_factory(),
         );
         server.set_user_identity("test_user".to_string());
         (server, to_server, from_server)
     }
 
-    // The shared channel of aggregated mode is requested under its reserved request ID, which no
-    // miner request can take. Without vardiff it is not bound by a `max_target`.
+    // The shared channel of aggregated mode is requested under its reserved request ID. Without
+    // vardiff it is not bound by a `max_target`.
     #[tokio::test]
     async fn aggregated_channel_request_uses_the_reserved_request_id() {
         let (server, _to_server, from_server) = server_with_channels(true);
@@ -4542,6 +4599,7 @@ mod tests {
                 OWN_CHANNEL_REQUEST_ID,
                 server.user_identity().clone(),
                 100.0,
+                server.channel_max_target(),
             )
             .await
             .unwrap();
@@ -4555,10 +4613,6 @@ mod tests {
         assert_eq!(open.user_identity.as_str(), "test_user");
         assert_eq!(open.min_extranonce_size, 4);
         assert!(worker_name.is_none());
-        assert_ne!(
-            server.request_id_factory.load(Ordering::Relaxed),
-            OWN_CHANNEL_REQUEST_ID
-        );
         assert_eq!(
             Target::from_le_bytes(open.max_target.to_array()),
             Target::from_le_bytes([0xff; 32])
@@ -4571,7 +4625,12 @@ mod tests {
     async fn channel_request_without_hashrate_is_bound_by_the_configured_minimum_with_vardiff() {
         let (server, _to_server, from_server) = vardiff_server(true);
         server
-            .send_open_channel_request(OWN_CHANNEL_REQUEST_ID, server.user_identity().clone(), 0.0)
+            .send_open_channel_request(
+                OWN_CHANNEL_REQUEST_ID,
+                server.user_identity().clone(),
+                0.0,
+                server.channel_max_target(),
+            )
             .await
             .unwrap();
 
@@ -4582,6 +4641,21 @@ mod tests {
         assert_eq!(open.nominal_hash_rate, 0.0);
         assert_eq!(
             Target::from_le_bytes(open.max_target.to_array()),
+            hash_rate_to_target(100.0, 5.0).unwrap()
+        );
+    }
+
+    // Without vardiff a miner's channel is not bound by a `max_target`, while the target of the
+    // configured minimum stays available to bound tProxy's own channel.
+    #[tokio::test]
+    async fn minimum_hashrate_target_does_not_depend_on_vardiff() {
+        let (server, _to_server, _from_server) = server_with_channels(false);
+        assert_eq!(
+            server.channel_max_target(),
+            Target::from_le_bytes([0xff; 32])
+        );
+        assert_eq!(
+            server.minimum_hashrate_target(),
             hash_rate_to_target(100.0, 5.0).unwrap()
         );
     }
@@ -5592,6 +5666,7 @@ mod tests {
             server_to_channel_manager_sender,
             config,
             mode,
+            test_request_id_factory(),
         ));
         server.set_user_identity("test_user".to_string());
         let _downstream_receiver = register_test_downstream(&server, 7, None, 100.0, false);
