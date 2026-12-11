@@ -1,5 +1,6 @@
 use stratum_core::{
     codec_sv2::{EncodableFrame, MessageFrame, SerializedFrame},
+    framing_sv2::header::Header,
     parsers_sv2::{AnyMessageOwned, ParserError},
 };
 
@@ -49,6 +50,15 @@ impl OutboundFrame {
     /// Frames `message` for the encoder to serialize as it writes it out.
     pub fn from_message(message: Message) -> Result<Self, ParserError> {
         Ok(Self::Message(message.try_into()?))
+    }
+
+    /// Returns the SV2 frame header whether the frame is an unserialized message or already
+    /// serialized.
+    pub fn header(&self) -> Header {
+        match self {
+            OutboundFrame::Message(frame) => frame.header(),
+            OutboundFrame::Raw(frame) => frame.header(),
+        }
     }
 }
 
