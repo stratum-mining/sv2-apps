@@ -1,5 +1,6 @@
 use std::future::Future;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tracing::debug;
 
 /// Coordinates fallback across the components of a runtime generation.
 ///
@@ -76,7 +77,7 @@ impl FallbackCoordinator {
 
     /// Trigger fallback and wait until every tracked future has been dropped.
     pub async fn trigger_fallback_and_wait(&self) {
-        tracing::debug!(
+        debug!(
             pending = self.tasks.len(),
             "FallbackCoordinator: triggering fallback"
         );
@@ -91,12 +92,12 @@ impl FallbackCoordinator {
             if self.tasks.is_empty() {
                 break;
             }
-            tracing::debug!(
+            debug!(
                 pending = self.tasks.len(),
                 "FallbackCoordinator: work tracked after the tracker emptied, waiting again"
             );
         }
-        tracing::debug!("FallbackCoordinator: all components finished fallback cleanup");
+        debug!("FallbackCoordinator: all components finished fallback cleanup");
     }
 }
 

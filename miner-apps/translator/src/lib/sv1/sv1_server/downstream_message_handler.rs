@@ -6,7 +6,7 @@ use stratum_apps::{
     },
     utils::types::DownstreamId,
 };
-use tracing::{debug, error, info};
+use tracing::{debug, info};
 
 use crate::{
     error::{self, TproxyError, TproxyResult},
@@ -295,17 +295,17 @@ impl Sv1Server {
                     let channel_id = match data.channel_id {
                         Some(id) => id,
                         None => {
-                            error!(
-                                "Cannot submit share: channel_id is None \
-                         (waiting for OpenExtendedMiningChannelSuccess)"
+                            debug!(
+                                downstream_id,
+                                "Cannot submit share: channel is not open yet (waiting for OpenExtendedMiningChannelSuccess)"
                             );
                             return Ok(Err(SubmitError::Other));
                         }
                     };
 
-                    info!(
-                        "Received mining.submit from SV1 downstream for channel id: {}",
-                        channel_id
+                    debug!(
+                        downstream_id,
+                        channel_id, "Received mining.submit from SV1 downstream"
                     );
 
                     let Some(job_context) = data.job_validation_context(&request.job_id) else {

@@ -127,7 +127,7 @@ impl Downstream {
                 LoopControl::Continue
             }
             Action::Disconnect(_) => {
-                warn!(
+                debug!(
                     downstream_id = self.downstream_id,
                     error_kind = ?e.kind,
                     "{context} requested disconnect; cancelling downstream token"
@@ -258,7 +258,11 @@ impl Downstream {
         let fallback_token = fallback_coordinator.token();
         // Setup initial connection
         if let Err(e) = self.setup_connection_with_downstream().await {
-            error!(?e, "Failed to set up downstream connection");
+            debug!(
+                downstream_id = self.downstream_id,
+                error = ?e,
+                "Failed to set up downstream connection (disconnecting downstream; server unaffected)"
+            );
 
             // sleep to make sure SetupConnectionError is sent
             // before we break the TCP connection
@@ -342,7 +346,10 @@ impl Downstream {
             }
             self.downstream_cancellation_token.cancel();
             self.downstream_io.close();
-            warn!("Downstream: unified message loop exited.");
+            debug!(
+                downstream_id = self.downstream_id,
+                "Downstream message loop exited"
+            );
         }));
     }
 
@@ -375,9 +382,10 @@ impl Downstream {
         let (message, _tlv_fields) = match received {
             Ok(msg) => msg,
             Err(e) => {
-                warn!(
-                    ?e,
-                    "Channel manager receiver closed - disconnecting downstream"
+                debug!(
+                    downstream_id = self.downstream_id,
+                    error = ?e,
+                    "Channel manager receiver closed (disconnecting downstream)"
                 );
                 return Err(JDCError::disconnect(
                     JDCErrorKind::ChannelErrorReceiver(e),
@@ -394,7 +402,11 @@ impl Downstream {
             .send(sv2_frame)
             .await
             .map_err(|e| {
-                error!(?e, "Downstream send failed");
+                debug!(
+                    downstream_id = self.downstream_id,
+                    error = ?e,
+                    "Failed to forward message (channel closed)"
+                );
                 JDCError::disconnect(JDCErrorKind::ChannelErrorSender, self.downstream_id)
             })?;
 
@@ -425,7 +437,11 @@ impl Downstream {
                     .send((self.downstream_id, message, tlv_fields))
                     .await
                     .map_err(|e| {
-                        error!(?e, "Failed to send mining message to channel manager.");
+                        debug!(
+                            downstream_id = self.downstream_id,
+                            error = ?e,
+                            "Failed to forward message (channel closed)"
+                        );
                         JDCError::shutdown(JDCErrorKind::ChannelErrorSender)
                     })?;
             }
@@ -434,9 +450,11 @@ impl Downstream {
                     .await?;
             }
             _ => {
-                warn!(
-                    "Received unsupported message type from downstream: {}",
-                    header.msg_type()
+                debug!(
+                    downstream_id = self.downstream_id,
+                    msg_type = header.msg_type(),
+                    ext_type = header.ext_type(),
+                    "Received unsupported message type from downstream"
                 );
                 return Ok(());
             }
