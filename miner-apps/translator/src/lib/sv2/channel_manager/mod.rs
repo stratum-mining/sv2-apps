@@ -6,14 +6,18 @@ use crate::{
     TproxyMode,
     error::{self, Action, LoopControl, TproxyError, TproxyErrorKind, TproxyResult},
     utils::{
-        AGGREGATED_CHANNEL_ID, AggregatedState, AtomicAggregatedState,
-        aggregated_upstream_user_identity, tlv_user_identity_from_sv1_worker_name,
+        AGGREGATED_CHANNEL_ID, AGGREGATED_CHANNEL_REQUEST_ID, AggregatedState,
+        AtomicAggregatedState, aggregated_upstream_user_identity,
+        tlv_user_identity_from_sv1_worker_name,
     },
 };
 use async_channel::{Receiver, RecvError, Sender};
 use max_target::{MAX_TARGET_GRACE_PERIOD, UpstreamMaxTarget};
 use std::{
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU32, Ordering},
+    },
     time::{Duration, Instant},
 };
 use stratum_apps::{
@@ -34,10 +38,11 @@ use stratum_apps::{
             HandleExtensionsFromServerOwnedAsync, HandleMiningMessagesFromServerOwnedAsync,
         },
         mining_sv2::{
-            ERROR_CODE_OPEN_MINING_CHANNEL_CHANNEL_CAPACITY_EXHAUSTED,
+            CloseChannelOwned, ERROR_CODE_OPEN_MINING_CHANNEL_CHANNEL_CAPACITY_EXHAUSTED,
             ERROR_CODE_OPEN_MINING_CHANNEL_UNSUPPORTED_MIN_EXTRANONCE_SIZE,
-            NewExtendedMiningJobOwned, OpenExtendedMiningChannelSuccessOwned,
-            OpenMiningChannelErrorOwned, SetExtranoncePrefixOwned,
+            NewExtendedMiningJobOwned, OpenExtendedMiningChannelOwned,
+            OpenExtendedMiningChannelSuccessOwned, OpenMiningChannelErrorOwned,
+            SetExtranoncePrefixOwned,
         },
         parsers_sv2::{AnyMessageOwned, MiningOwned, TlvField, TlvList},
     },
@@ -45,7 +50,7 @@ use stratum_apps::{
     task_manager::TaskManager,
     utils::{
         protocol_message_type::{MessageType, protocol_message_type},
-        types::{ChannelId, DownstreamId, Hashrate, InboundFrame, OutboundFrame, RequestId},
+        types::{ChannelId, Hashrate, InboundFrame, OutboundFrame, RequestId},
     },
 };
 
@@ -115,6 +120,40 @@ impl ChannelManagerIo {
     }
 }
 
+/// tProxy's own upstream channel in non-aggregated mode.
+///
+/// An upstream may close a connection that has no channel, and in non-aggregated mode every
+/// channel otherwise belongs to a miner. tProxy holds this channel while no miner has a channel
+/// open or opening, so the connection stays up from setup until the first miner and after the
+/// last one leaves. It only keeps the connection: it serves no miner, its jobs and targets reach
+/// none, and nothing about it triggers fallback.
+#[derive(Debug, Default)]
+pub(crate) struct IdleChannel {
+    /// The request that opened it last, sent again under a fresh request ID to reopen it.
+    request: Option<OpenExtendedMiningChannelOwned>,
+    state: IdleChannelState,
+    /// The channel ID it had when tProxy last closed it. Messages the upstream sent for it before
+    /// receiving the close may still arrive, and they reach no miner either.
+    closed_channel_id: Option<ChannelId>,
+    /// Miner requests that arrived while it was opening. Closing it needs the channel ID that
+    /// the upstream's answer carries, so they go upstream once it is answered.
+    waiting_miner_requests: Vec<OpenExtendedMiningChannelOwned>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum IdleChannelState {
+    /// Not requested yet, refused, or closed by tProxy or by the upstream.
+    #[default]
+    Closed,
+    /// Requested under this request ID, not answered yet.
+    Opening(RequestId),
+    /// Open, with these channel and group channel IDs.
+    Open {
+        channel_id: ChannelId,
+        group_channel_id: ChannelId,
+    },
+}
+
 /// A downstream channel request waiting for its upstream `OpenExtendedMiningChannelSuccess`.
 #[derive(Debug, Clone)]
 pub struct PendingChannelRequest {
@@ -156,22 +195,24 @@ pub struct ChannelManager {
     pub required_extensions: Vec<u16>,
     /// Past jobs retained per channel; `None` uses the `channels_sv2` default.
     pub max_past_jobs: Option<usize>,
-    /// Downstream channel requests waiting for their upstream channel to open, by request ID.
+    /// Channel requests waiting for their upstream channel to open, by request ID.
     ///
     /// Semantics differ depending on the operating mode:
     ///
     /// 1. Aggregated mode:
-    ///    - Stores the initial downstream request that triggers the single upstream channel open.
-    ///    - Buffers additional downstream open-channel requests received while awaiting the
-    ///      upstream `OpenExtendedMiningChannelSuccess`.
+    ///    - Stores tProxy's own request for the shared upstream channel under
+    ///      `AGGREGATED_CHANNEL_REQUEST_ID`. It belongs to no downstream, and only the upstream
+    ///      `OpenExtendedMiningChannelSuccess` that answers it removes it.
+    ///    - Buffers downstream open-channel requests received while awaiting that success.
     ///
     /// 2. Non-aggregated mode:
     ///    - Stores all downstreams that are currently waiting for their corresponding upstream
-    ///      `OpenExtendedMiningChannelSuccess`.
+    ///      `OpenExtendedMiningChannelSuccess`, those held while tProxy's own channel opens
+    ///      included. tProxy's own channel is tracked apart, in `idle_channel`.
     ///
     /// Entries are removed when their upstream channel opens. In aggregated mode, buffering ends
     /// when the shared upstream channel becomes connected; later requests are opened immediately.
-    pub pending_downstream_channels: SharedMap<DownstreamId, PendingChannelRequest>,
+    pub pending_downstream_channels: SharedMap<RequestId, PendingChannelRequest>,
     /// Map of active extended channels by channel ID.
     /// In aggregated mode, the shared upstream channel is stored under AGGREGATED_CHANNEL_ID.
     /// In non-aggregated mode, each downstream has its own channel with its assigned ID.
@@ -206,6 +247,11 @@ pub struct ChannelManager {
     /// Tracks whether the single upstream channel in aggregated mode is absent,
     /// being established, or connected.
     pub aggregated_channel_state: AtomicAggregatedState,
+    /// Non-aggregated mode only: tProxy's own channel, held while no miner has one.
+    idle_channel: SharedLock<IdleChannel>,
+    /// Request IDs for the requests sent upstream on this connection, the SV1 server's included,
+    /// as a request ID must not be reused on a connection.
+    pub(crate) request_id_factory: Arc<AtomicU32>,
     /// Expected coinbase payout distribution derived from `user_identity`.
     expected_payout_distribution: Arc<OnceLock<Option<PayoutMode>>>,
     /// Current mode Tproxy is operating in.
@@ -488,6 +534,8 @@ impl ChannelManager {
             negotiated_extensions: SharedLock::new(Vec::new()),
             aggregated_extranonce_allocator: SharedLock::new(None),
             aggregated_channel_state: AtomicAggregatedState::new(AggregatedState::NoChannel),
+            idle_channel: SharedLock::new(IdleChannel::default()),
+            request_id_factory: Arc::new(AtomicU32::new(AGGREGATED_CHANNEL_REQUEST_ID + 1)),
             expected_payout_distribution: Arc::new(OnceLock::new()),
             mode: tproxy_mode,
             #[cfg(feature = "monitoring")]
@@ -673,7 +721,7 @@ impl ChannelManager {
                         }
                         AggregatedState::Pending => {
                             self.pending_downstream_channels.insert(
-                                m.request_id as DownstreamId,
+                                m.request_id,
                                 PendingChannelRequest {
                                     user_identity,
                                     nominal_hashrate: hashrate,
@@ -686,7 +734,7 @@ impl ChannelManager {
                         AggregatedState::NoChannel => {
                             self.aggregated_channel_state.set(AggregatedState::Pending);
                             self.pending_downstream_channels.insert(
-                                m.request_id as DownstreamId,
+                                m.request_id,
                                 PendingChannelRequest {
                                     user_identity: user_identity.clone(),
                                     nominal_hashrate: hashrate,
@@ -728,8 +776,19 @@ impl ChannelManager {
                 // In aggregated mode it was already inserted in the `AggregatedState::NoChannel`
                 // match arm above.
                 if !self.mode.is_aggregated() {
+                    // The reserved request ID is tProxy's own channel, requested before the SV1
+                    // server accepts miners and named like the shared channel of aggregated mode.
+                    // It serves no miner, so it is not stored with the miners' requests.
+                    if open_channel_msg.request_id == AGGREGATED_CHANNEL_REQUEST_ID {
+                        open_channel_msg.user_identity =
+                            aggregated_upstream_user_identity(&user_identity)
+                                .as_str()
+                                .try_into()
+                                .map_err(TproxyError::shutdown)?;
+                        return self.open_idle_channel(open_channel_msg).await;
+                    }
                     self.pending_downstream_channels.insert(
-                        open_channel_msg.request_id as DownstreamId,
+                        open_channel_msg.request_id,
                         PendingChannelRequest {
                             user_identity,
                             nominal_hashrate: hashrate,
@@ -737,24 +796,26 @@ impl ChannelManager {
                             max_target,
                         },
                     );
+                    // Closing tProxy's own channel needs the channel ID that the upstream's
+                    // answer carries, so a request that arrives while it opens waits for that
+                    // answer.
+                    let held = self
+                        .idle_channel
+                        .with(|idle| {
+                            let opening = matches!(idle.state, IdleChannelState::Opening(_));
+                            if opening {
+                                idle.waiting_miner_requests.push(open_channel_msg.clone());
+                            }
+                            opening
+                        })
+                        .map_err(TproxyError::shutdown)?;
+                    if held {
+                        return Ok(());
+                    }
+                    self.close_idle_channel_for_a_miner().await?;
                 }
 
-                info!(
-                    "Sending OpenExtendedMiningChannel message to upstream: {:?}",
-                    open_channel_msg
-                );
-
-                let message = MiningOwned::OpenExtendedMiningChannel(open_channel_msg);
-                let sv2_frame = OutboundFrame::from_message(AnyMessageOwned::Mining(message))
-                    .map_err(TproxyError::shutdown)?;
-                self.channel_manager_io
-                    .upstream_sender
-                    .send(sv2_frame)
-                    .await
-                    .map_err(|e| {
-                        error!("Failed to send open channel message to upstream: {:?}", e);
-                        TproxyError::fallback(TproxyErrorKind::ChannelErrorSender)
-                    })?;
+                self.send_open_upstream(open_channel_msg).await?;
             }
             MiningOwned::SubmitSharesExtended(mut m) => {
                 if self.mode.is_aggregated()
@@ -1083,6 +1144,7 @@ impl ChannelManager {
                             error!("Failed to send CloseChannel message to upstream: {:?}", e);
                             TproxyError::fallback(TproxyErrorKind::ChannelErrorSender)
                         })?;
+                    self.reopen_idle_channel_without_miners().await?;
                 }
             }
             _ => {
@@ -1091,6 +1153,190 @@ impl ChannelManager {
         }
 
         Ok(())
+    }
+
+    /// Sends a channel request upstream.
+    async fn send_open_upstream(
+        &self,
+        request: OpenExtendedMiningChannelOwned,
+    ) -> TproxyResult<(), error::ChannelManager> {
+        info!(
+            "Sending OpenExtendedMiningChannel message to upstream: {:?}",
+            request
+        );
+
+        let message = MiningOwned::OpenExtendedMiningChannel(request);
+        let sv2_frame = OutboundFrame::from_message(AnyMessageOwned::Mining(message))
+            .map_err(TproxyError::shutdown)?;
+        self.channel_manager_io
+            .upstream_sender
+            .send(sv2_frame)
+            .await
+            .map_err(|e| {
+                error!("Failed to send open channel message to upstream: {:?}", e);
+                TproxyError::fallback(TproxyErrorKind::ChannelErrorSender)
+            })
+    }
+
+    /// Whether a miner has a channel open or opening. Only meaningful in non-aggregated mode,
+    /// where the channel maps hold nothing but the miners' channels and requests.
+    fn has_miner_channels(&self) -> bool {
+        !self.extended_channels.is_empty() || !self.pending_downstream_channels.is_empty()
+    }
+
+    /// Requests tProxy's own channel in non-aggregated mode.
+    async fn open_idle_channel(
+        &self,
+        request: OpenExtendedMiningChannelOwned,
+    ) -> TproxyResult<(), error::ChannelManager> {
+        self.idle_channel
+            .with(|idle| {
+                idle.state = IdleChannelState::Opening(request.request_id);
+                idle.request = Some(request.clone());
+            })
+            .map_err(TproxyError::shutdown)?;
+        info!(
+            request_id = request.request_id,
+            "Requesting tProxy's own channel, held while no miner has one"
+        );
+        self.send_open_upstream(request).await
+    }
+
+    /// Opens tProxy's own channel again, under a fresh request ID, once no miner has a channel
+    /// open or opening and tProxy's own channel is closed.
+    async fn reopen_idle_channel_without_miners(&self) -> TproxyResult<(), error::ChannelManager> {
+        if self.mode.is_aggregated() || self.has_miner_channels() {
+            return Ok(());
+        }
+        let request = self
+            .idle_channel
+            .with(|idle| {
+                if idle.state != IdleChannelState::Closed {
+                    return None;
+                }
+                let mut request = idle.request.clone()?;
+                request.request_id = self.request_id_factory.fetch_add(1, Ordering::Relaxed);
+                Some(request)
+            })
+            .map_err(TproxyError::shutdown)?;
+        match request {
+            Some(request) => self.open_idle_channel(request).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Closes tProxy's own channel, if open, before a miner's request goes upstream: an upstream
+    /// may allow a single channel per connection.
+    async fn close_idle_channel_for_a_miner(&self) -> TproxyResult<(), error::ChannelManager> {
+        let channel_id = self
+            .idle_channel
+            .with(|idle| match idle.state {
+                IdleChannelState::Open { channel_id, .. } => {
+                    idle.state = IdleChannelState::Closed;
+                    idle.closed_channel_id = Some(channel_id);
+                    Some(channel_id)
+                }
+                _ => None,
+            })
+            .map_err(TproxyError::shutdown)?;
+        let Some(channel_id) = channel_id else {
+            return Ok(());
+        };
+        info!(
+            channel_id,
+            "Closing tProxy's own channel for a miner's channel"
+        );
+        let message = MiningOwned::CloseChannel(CloseChannelOwned {
+            channel_id,
+            reason_code: "downstream connected"
+                .to_string()
+                .try_into()
+                .map_err(TproxyError::shutdown)?,
+        });
+        let sv2_frame = OutboundFrame::from_message(AnyMessageOwned::Mining(message))
+            .map_err(TproxyError::shutdown)?;
+        self.channel_manager_io
+            .upstream_sender
+            .send(sv2_frame)
+            .await
+            .map_err(|e| {
+                error!("Failed to send CloseChannel message to upstream: {:?}", e);
+                TproxyError::fallback(TproxyErrorKind::ChannelErrorSender)
+            })
+    }
+
+    /// Records the upstream's answer to the open of tProxy's own channel, `opened` with its
+    /// channel and group channel IDs or refused, then sends the miner requests that waited for
+    /// it. A channel that opened while a miner has a channel open or opening is closed first.
+    async fn idle_channel_answered(
+        &self,
+        opened: Option<(ChannelId, ChannelId)>,
+    ) -> TproxyResult<(), error::ChannelManager> {
+        let waiting = self
+            .idle_channel
+            .with(|idle| {
+                idle.state = match opened {
+                    Some((channel_id, group_channel_id)) => IdleChannelState::Open {
+                        channel_id,
+                        group_channel_id,
+                    },
+                    None => IdleChannelState::Closed,
+                };
+                std::mem::take(&mut idle.waiting_miner_requests)
+            })
+            .map_err(TproxyError::shutdown)?;
+        if self.has_miner_channels() {
+            self.close_idle_channel_for_a_miner().await?;
+        }
+        for request in waiting {
+            self.send_open_upstream(request).await?;
+        }
+        Ok(())
+    }
+
+    /// Returns tProxy's own request that `request_id` answers, if any: the open of tProxy's own
+    /// channel in non-aggregated mode, still waiting for its answer.
+    #[allow(clippy::result_large_err)]
+    fn idle_channel_request(
+        &self,
+        request_id: RequestId,
+    ) -> TproxyResult<Option<OpenExtendedMiningChannelOwned>, error::ChannelManager> {
+        if self.mode.is_aggregated() {
+            return Ok(None);
+        }
+        self.idle_channel
+            .with(|idle| match idle.state {
+                IdleChannelState::Opening(opening) if opening == request_id => idle.request.clone(),
+                _ => None,
+            })
+            .map_err(TproxyError::shutdown)
+    }
+
+    /// Whether an upstream message addressed to `channel_id` is for tProxy's own channel in
+    /// non-aggregated mode: the open one, directly or through its group, or the one tProxy last
+    /// closed, unless a miner's channel now has its ID. While it is open no miner has a channel,
+    /// so its group is its own.
+    #[allow(clippy::result_large_err)]
+    fn addresses_idle_channel(
+        &self,
+        channel_id: ChannelId,
+    ) -> TproxyResult<bool, error::ChannelManager> {
+        if self.mode.is_aggregated() {
+            return Ok(false);
+        }
+        let miner_channel = self.extended_channels.contains_key(&channel_id);
+        self.idle_channel
+            .with(|idle| {
+                let open = matches!(
+                    idle.state,
+                    IdleChannelState::Open {
+                        channel_id: idle_channel_id,
+                        group_channel_id,
+                    } if channel_id == idle_channel_id || channel_id == group_channel_id
+                );
+                open || (idle.closed_channel_id == Some(channel_id) && !miner_channel)
+            })
+            .map_err(TproxyError::shutdown)
     }
 
     /// Handles a downstream extended channel request in aggregated mode.
@@ -1324,7 +1570,7 @@ impl ChannelManager {
         self.pending_downstream_channels
             .for_each(|request_id, request| {
                 pending_requests.push((
-                    request_id as RequestId,
+                    request_id,
                     request.user_identity.clone(),
                     request.nominal_hashrate,
                     request.min_extranonce_size,
@@ -1444,7 +1690,7 @@ mod tests {
         channels_sv2::extranonce_manager::ExtranoncePrefix,
         mining_sv2::{
             CloseChannelOwned, NewExtendedMiningJobOwned, OpenExtendedMiningChannelOwned,
-            SetExtranoncePrefixOwned, SetNewPrevHashOwned, SetTargetOwned,
+            SetExtranoncePrefixOwned, SetGroupChannelOwned, SetNewPrevHashOwned, SetTargetOwned,
             SubmitSharesExtendedOwned, UpdateChannelErrorOwned, UpdateChannelOwned,
         },
     };
@@ -2214,10 +2460,9 @@ mod tests {
         group_channel_id: ChannelId,
         max_target: Target,
     ) {
-        manager.pending_downstream_channels.insert(
-            request_id as DownstreamId,
-            pending_request("miner", 1.0, 4, max_target),
-        );
+        manager
+            .pending_downstream_channels
+            .insert(request_id, pending_request("miner", 1.0, 4, max_target));
         manager
             .handle_open_extended_mining_channel_success(
                 None,
@@ -3471,5 +3716,436 @@ mod tests {
             .expect("the upstream's message never reached the SV1 server")
             .unwrap();
         assert!(matches!(forwarded, MiningOwned::CloseChannel(m) if m.channel_id == 9));
+    }
+
+    /// What a test channel manager sent upstream: a channel request by its request ID, or a
+    /// channel close by its channel ID.
+    #[derive(Debug, PartialEq)]
+    enum SentUpstream {
+        Open(u32),
+        Close(ChannelId),
+    }
+
+    fn sent_upstream(upstream: &Receiver<OutboundFrame>) -> Vec<SentUpstream> {
+        use stratum_apps::stratum_core::{
+            codec_sv2::EncodableFrame as _,
+            parsers_sv2::{AnyMessage, Mining},
+        };
+
+        let mut sent = Vec::new();
+        while let Ok(frame) = upstream.try_recv() {
+            let mut encoded = vec![0; frame.encoded_length()];
+            frame.encode_into(&mut encoded).unwrap();
+            let mut frame = InboundFrame::from_bytes(encoded.into()).unwrap();
+            match AnyMessage::try_from((frame.header(), frame.payload())).unwrap() {
+                AnyMessage::Mining(Mining::OpenExtendedMiningChannel(m)) => {
+                    sent.push(SentUpstream::Open(m.request_id))
+                }
+                AnyMessage::Mining(Mining::CloseChannel(m)) => {
+                    sent.push(SentUpstream::Close(m.channel_id))
+                }
+                _ => panic!("unexpected message sent upstream"),
+            }
+        }
+        sent
+    }
+
+    const OWN_CHANNEL_ID: ChannelId = 500;
+    const OWN_GROUP_CHANNEL_ID: ChannelId = 600;
+    const MINER_CHANNEL_ID: ChannelId = 7;
+    const MINER_GROUP_CHANNEL_ID: ChannelId = 100;
+
+    async fn send_from_sv1_server(
+        handler: &Arc<ChannelManager>,
+        io: &TestIo,
+        message: MiningOwned,
+    ) {
+        io.downstream_sender.send((message, None)).await.unwrap();
+        handler
+            .clone()
+            .handle_next_message_from_sv1_server()
+            .await
+            .unwrap();
+    }
+
+    /// A non-aggregated channel manager that requested its own channel with `max_target`, with
+    /// the handler that takes what the SV1 server sends.
+    async fn manager_requesting_own_channel(
+        max_target: Target,
+    ) -> (ChannelManager, Arc<ChannelManager>, TestIo) {
+        let (manager, io) = channel_manager_with_test_io(TproxyMode::NonAggregated);
+        let handler = Arc::new(manager.clone());
+        let request = OpenExtendedMiningChannelOwned {
+            request_id: AGGREGATED_CHANNEL_REQUEST_ID,
+            user_identity: "miner".try_into().unwrap(),
+            nominal_hash_rate: 0.0,
+            max_target: max_target.to_le_bytes().into(),
+            min_extranonce_size: 4,
+        };
+        send_from_sv1_server(
+            &handler,
+            &io,
+            MiningOwned::OpenExtendedMiningChannel(request),
+        )
+        .await;
+        (manager, handler, io)
+    }
+
+    fn open_success(
+        request_id: u32,
+        channel_id: ChannelId,
+        group_channel_id: ChannelId,
+    ) -> OpenExtendedMiningChannelSuccessOwned {
+        OpenExtendedMiningChannelSuccessOwned {
+            request_id,
+            channel_id,
+            target: [0xff; 32].into(),
+            extranonce_size: 4,
+            extranonce_prefix: vec![0xaa; 4].try_into().unwrap(),
+            group_channel_id,
+        }
+    }
+
+    async fn open_own_channel(manager: &mut ChannelManager) {
+        manager
+            .handle_open_extended_mining_channel_success(
+                None,
+                open_success(
+                    AGGREGATED_CHANNEL_REQUEST_ID,
+                    OWN_CHANNEL_ID,
+                    OWN_GROUP_CHANNEL_ID,
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    /// Sends a miner's channel request the way the SV1 server does, with a request ID from the
+    /// shared factory, and returns that ID.
+    async fn request_miner_channel(
+        manager: &ChannelManager,
+        handler: &Arc<ChannelManager>,
+        io: &TestIo,
+    ) -> u32 {
+        let request_id = manager.request_id_factory.fetch_add(1, Ordering::Relaxed);
+        send_from_sv1_server(handler, io, open_channel_request(request_id, 4)).await;
+        request_id
+    }
+
+    // tProxy's own channel in non-aggregated mode goes upstream named like the shared channel of
+    // aggregated mode, and its success opens no channel for any miner.
+    #[tokio::test]
+    async fn own_channel_opens_for_no_miner() {
+        let (mut manager, _handler, io) =
+            manager_requesting_own_channel(Target::from_le_bytes([0xff; 32])).await;
+        assert_eq!(
+            sent_upstream(&io.upstream_receiver),
+            [SentUpstream::Open(AGGREGATED_CHANNEL_REQUEST_ID)]
+        );
+        let request = manager
+            .idle_channel
+            .with(|idle| idle.request.clone())
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.user_identity.as_str(), "miner.translator-proxy");
+        assert!(manager.pending_downstream_channels.is_empty());
+
+        open_own_channel(&mut manager).await;
+
+        assert!(manager.extended_channels.is_empty());
+        assert!(manager.group_channels.is_empty());
+        assert!(manager.upstream_max_targets.is_empty());
+        assert!(io.sv1_server_receiver.try_recv().is_err());
+        assert!(io.upstream_receiver.try_recv().is_err());
+    }
+
+    // tProxy's own channel serves no miner, so a target easier than it asked for is no reason to
+    // fall back.
+    #[tokio::test]
+    async fn own_channel_with_an_easier_target_does_not_fall_back() {
+        let (mut manager, _handler, _io) =
+            manager_requesting_own_channel(target_from_byte(1)).await;
+
+        open_own_channel(&mut manager).await;
+
+        assert!(
+            manager
+                .idle_channel
+                .with(|idle| matches!(idle.state, IdleChannelState::Open { .. }))
+                .unwrap()
+        );
+    }
+
+    // An upstream may allow a single channel per connection, so tProxy's own channel closes before
+    // a miner's request goes upstream.
+    #[tokio::test]
+    async fn own_channel_closes_before_a_miner_request() {
+        let (mut manager, handler, io) =
+            manager_requesting_own_channel(Target::from_le_bytes([0xff; 32])).await;
+        open_own_channel(&mut manager).await;
+        drain(&io.upstream_receiver);
+
+        let request_id = request_miner_channel(&manager, &handler, &io).await;
+
+        assert_eq!(
+            sent_upstream(&io.upstream_receiver),
+            [
+                SentUpstream::Close(OWN_CHANNEL_ID),
+                SentUpstream::Open(request_id)
+            ]
+        );
+    }
+
+    // Closing tProxy's own channel needs the channel ID that the upstream's answer carries, so a
+    // miner's request that arrives first waits for that answer.
+    #[tokio::test]
+    async fn miner_request_waits_for_the_own_channel_answer() {
+        let (mut manager, handler, io) =
+            manager_requesting_own_channel(Target::from_le_bytes([0xff; 32])).await;
+        drain(&io.upstream_receiver);
+
+        let request_id = request_miner_channel(&manager, &handler, &io).await;
+        assert!(sent_upstream(&io.upstream_receiver).is_empty());
+
+        open_own_channel(&mut manager).await;
+
+        assert_eq!(
+            sent_upstream(&io.upstream_receiver),
+            [
+                SentUpstream::Close(OWN_CHANNEL_ID),
+                SentUpstream::Open(request_id)
+            ]
+        );
+    }
+
+    // A refused request for tProxy's own channel triggers no fallback, and the miner requests that
+    // waited for its answer go upstream.
+    #[tokio::test]
+    async fn refused_own_channel_does_not_fall_back() {
+        let (mut manager, handler, io) =
+            manager_requesting_own_channel(Target::from_le_bytes([0xff; 32])).await;
+        drain(&io.upstream_receiver);
+        let request_id = request_miner_channel(&manager, &handler, &io).await;
+
+        manager
+            .handle_open_mining_channel_error(
+                None,
+                OpenMiningChannelErrorOwned {
+                    request_id: AGGREGATED_CHANNEL_REQUEST_ID,
+                    error_code: "refused".to_string().try_into().unwrap(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            sent_upstream(&io.upstream_receiver),
+            [SentUpstream::Open(request_id)]
+        );
+    }
+
+    // A miner's refused request still falls back while tProxy's own channel is opening.
+    #[tokio::test]
+    async fn refused_miner_channel_still_falls_back() {
+        let (mut manager, handler, io) =
+            manager_requesting_own_channel(Target::from_le_bytes([0xff; 32])).await;
+        let request_id = request_miner_channel(&manager, &handler, &io).await;
+
+        let error = manager
+            .handle_open_mining_channel_error(
+                None,
+                OpenMiningChannelErrorOwned {
+                    request_id,
+                    error_code: "refused".to_string().try_into().unwrap(),
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error.action, Action::Fallback));
+    }
+
+    // tProxy's own channel opens again, under a fresh request ID, once the last miner's channel
+    // closes, whichever side closes it.
+    #[tokio::test]
+    async fn own_channel_reopens_after_the_last_miner_channel_closes() {
+        for upstream_closes in [false, true] {
+            let (mut manager, handler, io) =
+                manager_requesting_own_channel(Target::from_le_bytes([0xff; 32])).await;
+            open_own_channel(&mut manager).await;
+            let request_id = request_miner_channel(&manager, &handler, &io).await;
+            manager
+                .handle_open_extended_mining_channel_success(
+                    None,
+                    open_success(request_id, MINER_CHANNEL_ID, MINER_GROUP_CHANNEL_ID),
+                    None,
+                )
+                .await
+                .unwrap();
+            drain(&io.upstream_receiver);
+            let reopen_request_id = request_id + 1;
+
+            if upstream_closes {
+                manager
+                    .handle_close_channel(None, close_channel(MINER_CHANNEL_ID), None)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    sent_upstream(&io.upstream_receiver),
+                    [SentUpstream::Open(reopen_request_id)]
+                );
+            } else {
+                send_from_sv1_server(
+                    &handler,
+                    &io,
+                    MiningOwned::CloseChannel(close_channel(MINER_CHANNEL_ID)),
+                )
+                .await;
+                assert_eq!(
+                    sent_upstream(&io.upstream_receiver),
+                    [
+                        SentUpstream::Close(MINER_CHANNEL_ID),
+                        SentUpstream::Open(reopen_request_id)
+                    ]
+                );
+            }
+        }
+    }
+
+    // While another miner's channel is open, a miner's channel closing does not reopen tProxy's
+    // own channel.
+    #[tokio::test]
+    async fn own_channel_stays_closed_while_a_miner_channel_is_open() {
+        let (mut manager, handler, io) =
+            manager_requesting_own_channel(Target::from_le_bytes([0xff; 32])).await;
+        open_own_channel(&mut manager).await;
+        for channel_id in [MINER_CHANNEL_ID, MINER_CHANNEL_ID + 1] {
+            let request_id = request_miner_channel(&manager, &handler, &io).await;
+            manager
+                .handle_open_extended_mining_channel_success(
+                    None,
+                    open_success(request_id, channel_id, MINER_GROUP_CHANNEL_ID),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        drain(&io.upstream_receiver);
+
+        send_from_sv1_server(
+            &handler,
+            &io,
+            MiningOwned::CloseChannel(close_channel(MINER_CHANNEL_ID)),
+        )
+        .await;
+
+        assert_eq!(
+            sent_upstream(&io.upstream_receiver),
+            [SentUpstream::Close(MINER_CHANNEL_ID)]
+        );
+    }
+
+    // What the upstream sends for tProxy's own channel, directly or through its group, reaches no
+    // miner and triggers no fallback; its close is not answered by opening it again.
+    #[tokio::test]
+    async fn own_channel_messages_reach_no_miner() {
+        for channel_id in [OWN_CHANNEL_ID, OWN_GROUP_CHANNEL_ID] {
+            let (mut manager, _handler, io) =
+                manager_requesting_own_channel(Target::from_le_bytes([0xff; 32])).await;
+            open_own_channel(&mut manager).await;
+            drain(&io.upstream_receiver);
+
+            manager
+                .handle_new_extended_mining_job(None, test_extended_job(channel_id, 1), None)
+                .await
+                .unwrap();
+            manager
+                .handle_set_new_prev_hash(
+                    None,
+                    SetNewPrevHashOwned {
+                        channel_id,
+                        job_id: 1,
+                        prev_hash: vec![0; 32].try_into().unwrap(),
+                        ntime_start: 0,
+                        nbits: 0x207fffff,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            manager
+                .handle_set_target(None, set_target(channel_id, target_from_byte(1)), None)
+                .await
+                .unwrap();
+            manager
+                .handle_set_extranonce_prefix(
+                    None,
+                    SetExtranoncePrefixOwned {
+                        channel_id,
+                        extranonce_prefix: vec![0xbb; 4].try_into().unwrap(),
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            manager
+                .handle_close_channel(None, close_channel(channel_id), None)
+                .await
+                .unwrap();
+
+            assert!(io.sv1_server_receiver.try_recv().is_err());
+            assert!(io.upstream_receiver.try_recv().is_err());
+            assert!(
+                manager
+                    .idle_channel
+                    .with(|idle| idle.state == IdleChannelState::Closed)
+                    .unwrap()
+            );
+        }
+    }
+
+    // What the upstream sent for tProxy's own channel before it received tProxy's close reaches
+    // no miner and triggers no fallback, until a miner's channel gets that channel ID.
+    #[tokio::test]
+    async fn messages_for_a_closed_own_channel_reach_no_miner() {
+        let (mut manager, handler, io) =
+            manager_requesting_own_channel(Target::from_le_bytes([0xff; 32])).await;
+        open_own_channel(&mut manager).await;
+        let request_id = request_miner_channel(&manager, &handler, &io).await;
+        drain(&io.upstream_receiver);
+
+        // A job that disables version rolling would fall back if it were for a miner's channel.
+        let mut job = test_extended_job(OWN_CHANNEL_ID, 1);
+        job.version_rolling_allowed = false;
+        manager
+            .handle_new_extended_mining_job(None, job, None)
+            .await
+            .unwrap();
+        manager
+            .handle_set_group_channel(
+                None,
+                SetGroupChannelOwned {
+                    group_channel_id: MINER_GROUP_CHANNEL_ID,
+                    channel_ids: vec![OWN_CHANNEL_ID].try_into().unwrap(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(io.sv1_server_receiver.try_recv().is_err());
+
+        // The upstream may give the freed channel ID to the miner's channel.
+        manager
+            .handle_open_extended_mining_channel_success(
+                None,
+                open_success(request_id, OWN_CHANNEL_ID, MINER_GROUP_CHANNEL_ID),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!manager.addresses_idle_channel(OWN_CHANNEL_ID).unwrap());
     }
 }

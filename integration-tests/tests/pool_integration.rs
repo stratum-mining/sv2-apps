@@ -157,12 +157,16 @@ async fn ntime_start_value_assertion_in_new_extended_mining_job() {
         )) => msg.ntime_start,
         _ => panic!("SetNewPrevHash not found!"),
     };
-    pool_translator_sniffer
-        .wait_for_message_type_and_clean_queue(
-            MessageDirection::ToDownstream,
-            MESSAGE_TYPE_MINING_SET_NEW_PREV_HASH,
-        )
-        .await;
+    // A non-aggregated tProxy holds a channel of its own until the miner's opens, and the pool
+    // sends a first job and `SetNewPrevHash` to each.
+    for _ in 0..2 {
+        pool_translator_sniffer
+            .wait_for_message_type_and_clean_queue(
+                MessageDirection::ToDownstream,
+                MESSAGE_TYPE_MINING_SET_NEW_PREV_HASH,
+            )
+            .await;
+    }
 
     // create a mempool transaction to force TP to send a non-future NewTemplate
     tp.create_mempool_transaction().unwrap();

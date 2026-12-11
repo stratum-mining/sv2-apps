@@ -21,7 +21,7 @@ use stratum_apps::{
             utils::{HexU32Be, VERSION_ROLLING_MASK},
         },
     },
-    utils::types::{ChannelId, DownstreamId},
+    utils::types::{ChannelId, DownstreamId, RequestId},
 };
 
 use tracing::{debug, warn};
@@ -31,6 +31,11 @@ use crate::error::TproxyErrorKind;
 /// Channel ID used to broadcast messages to all downstreams in aggregated mode.
 /// This sentinel value distinguishes broadcast from a legitimate channel 0.
 pub const AGGREGATED_CHANNEL_ID: ChannelId = u32::MAX;
+
+/// Request ID of the shared upstream channel in aggregated mode, which tProxy opens as soon as the
+/// upstream accepts `SetupConnection` rather than on behalf of a miner. The SV1 server numbers the
+/// requests of its miners from 1, so this ID never belongs to a miner.
+pub const AGGREGATED_CHANNEL_REQUEST_ID: RequestId = 0;
 
 /// Whether the reconstructed share meets the target advertised for its job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

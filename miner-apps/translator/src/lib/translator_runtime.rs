@@ -26,7 +26,7 @@ use crate::{
     error::{TproxyError, TproxyErrorKind},
     sv1::Sv1Server,
     sv2::{ChannelManager, ProtocolReconnect, Upstream},
-    utils::{ReconnectRequest, TproxyMode, UpstreamEntry},
+    utils::{AGGREGATED_CHANNEL_REQUEST_ID, ReconnectRequest, TproxyMode, UpstreamEntry},
 };
 
 struct Io {
@@ -293,13 +293,17 @@ impl TranslatorRuntime<IoReady> {
 
 impl TranslatorRuntime<ChannelManagerReady> {
     fn bootstrap_sv1_server(self) -> TranslatorRuntime<Sv1ServerReady> {
-        let sv1_server = Arc::new(Sv1Server::new(
+        let mut sv1_server = Sv1Server::new(
             self.listen_addr,
             self.state.io.channel_manager_to_sv1_server_receiver.clone(),
             self.state.io.sv1_server_to_channel_manager_sender.clone(),
             self.translator.config.clone(),
             self.tproxy_mode,
-        ));
+        );
+        // The channel manager also sends requests of its own on this connection, and a request ID
+        // must not be reused on it.
+        sv1_server.request_id_factory = self.state.channel_manager.request_id_factory.clone();
+        let sv1_server = Arc::new(sv1_server);
 
         TranslatorRuntime {
             tproxy_mode: self.tproxy_mode,
@@ -501,7 +505,56 @@ impl TranslatorRuntime<Sv1ServerReady> {
 impl TranslatorRuntime<UpstreamReady> {
     /// Activates the background execution loops of the SV1 server, [`ChannelManager`], and
     /// monitoring server, transitioning the runtime to [`Running`].
+    ///
+    /// It first requests tProxy's own upstream channel, before the SV1 server accepts miners: the
+    /// shared channel in aggregated mode, and in non-aggregated mode the channel held while no
+    /// miner has one.
     pub(super) async fn start_services(self) -> Result<TranslatorRuntime<Running>, BootstrapError> {
+        // The Mining Protocol says a client SHOULD open channels right after
+        // `SetupConnection.Success`, and that a server SHOULD close a connection that opens none
+        // within a reasonable period. Requesting a channel before the SV1 server accepts miners
+        // keeps tProxy connected to such an upstream while no miner is connected. The request is
+        // queued ahead of anything a miner sends: in aggregated mode it opens the shared channel,
+        // and miners that connect before it opens are served once it does.
+        let config = &self.translator.config.downstream_difficulty_config;
+        let sv1_server = &self.state.sv1_server;
+        // No miner is connected yet, and the spec requires a proxy with no device connected to
+        // declare 0.0, which the configured minimum bounds:
+        // - Aggregated mode with vardiff: miners start on the shared channel, so it gets the bound
+        //   of a miner's channel.
+        // - Aggregated mode without vardiff: tProxy never sends `UpdateChannel`, so a 0.0 would
+        //   never be corrected and the upstream would set the shared channel's target for no
+        //   hashrate. It declares the configured minimum instead, unbounded like a miner's channel.
+        // - Non-aggregated mode: the channel serves no miner and closes before one gets a channel.
+        //   It is bounded by the target of the configured minimum even without vardiff, as a JDC
+        //   copies the first request it receives into its own upstream channel.
+        let (hashrate, max_target) = if self.tproxy_mode.is_non_aggregated() {
+            info!("Opening tProxy's own upstream channel...");
+            (0.0, sv1_server.minimum_hashrate_target())
+        } else if config.enable_vardiff {
+            info!("Opening the aggregated upstream channel...");
+            (0.0, sv1_server.channel_max_target())
+        } else {
+            info!("Opening the aggregated upstream channel...");
+            (
+                config.min_individual_miner_hashrate,
+                sv1_server.channel_max_target(),
+            )
+        };
+        let user_identity = sv1_server.user_identity().clone();
+        if let Err(e) = sv1_server
+            .send_open_channel_request(
+                AGGREGATED_CHANNEL_REQUEST_ID,
+                user_identity,
+                hashrate,
+                max_target,
+            )
+            .await
+        {
+            error!("Failed to request tProxy's own upstream channel: {e:?}");
+            return Err(BootstrapError::from((e.kind, self)));
+        }
+
         info!("Launching SV1 server...");
         if let Err(e) = self
             .state
