@@ -470,7 +470,6 @@ impl JdcRuntime<IoReady> {
                 info!("Sv2 Template Provider setup done");
             }
             TemplateProviderType::BitcoinCoreIpc {
-                version,
                 network,
                 data_dir,
                 fee_threshold,
@@ -507,7 +506,6 @@ impl JdcRuntime<IoReady> {
                 };
 
                 let bitcoin_core_config = BitcoinCoreSv2TDPConfig {
-                    version,
                     unix_socket_path,
                     fee_threshold,
                     min_interval,

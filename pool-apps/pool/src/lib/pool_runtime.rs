@@ -258,13 +258,9 @@ impl PoolRuntime<IoReady> {
             let ipc_engine: Arc<dyn JobValidationEngine> =
                 match self.pool.config.template_provider_type() {
                     TemplateProviderType::BitcoinCoreIpc {
-                        version,
-                        network,
-                        data_dir,
-                        ..
+                        network, data_dir, ..
                     } => {
                         let ipc_engine_result = BitcoinCoreIPCEngine::new(
-                            *version,
                             network.clone(),
                             data_dir.clone(),
                             self.pool.cancellation_token.clone(),
@@ -403,7 +399,6 @@ impl PoolRuntime<JdsReady> {
                 info!("Sv2 Template Provider setup done");
             }
             TemplateProviderType::BitcoinCoreIpc {
-                version,
                 network,
                 data_dir,
                 fee_threshold,
@@ -444,7 +439,6 @@ impl PoolRuntime<JdsReady> {
                 };
 
                 let bitcoin_core_config = BitcoinCoreSv2TDPConfig {
-                    version,
                     unix_socket_path,
                     fee_threshold,
                     min_interval,

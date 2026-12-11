@@ -15,8 +15,8 @@
 //!
 //! ## Module layout
 //!
-//! - [`runtime_api`] exposes version-agnostic runtime handles and protocol-specific `new(version,
-//!   ...)` factories with enum dispatch across backend versions.
+//! - [`runtime_api`] exposes version-agnostic runtime handles and protocol-specific `new(...)`
+//!   factories, which work out the node's version and dispatch to the matching backend.
 //! - [`CancellationToken`] is re-exported at the crate root for runtime shutdown signaling across
 //!   protocols.
 //! - [`unix_capnp::v30x`] contains the Bitcoin Core v30.x IPC implementation.
@@ -29,8 +29,8 @@
 //! explicit to leave room for additional backend families in the future (for example, a
 //! `tcp_capnp` flavor or an `http_json_rpc` flavor).
 //!
-//! Downstream applications should integrate through [`runtime_api`] and choose a
-//! [`runtime_api::BitcoinCoreVersion`] at runtime.
+//! Downstream applications should integrate through [`runtime_api`], which works out the node's
+//! [`runtime_api::BitcoinCoreVersion`] every time a runtime is built.
 //!
 //! Backend-specific IPC/runtime constraints are documented under [`unix_capnp`].
 

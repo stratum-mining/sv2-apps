@@ -15,7 +15,9 @@
 //! `fee_threshold = MAX_MONEY` so Bitcoin Core only wakes the monitor for a chain tip change.
 
 use crate::{
-    runtime_api::{BitcoinCoreSv2Error, BitcoinCoreSv2Protocol, BitcoinCoreVersion},
+    runtime_api::{
+        BitcoinCoreSv2Error, BitcoinCoreSv2Protocol, BitcoinCoreVersion, detect_version,
+    },
     unix_capnp::{v30x, v31x, v32x},
 };
 use async_channel::{Receiver, Sender};
@@ -25,8 +27,8 @@ pub use tokio_util::sync::CancellationToken;
 
 /// Version-agnostic TDP runtime handle.
 ///
-/// Instances are created with [`new`], which selects the concrete backend for the requested
-/// [`BitcoinCoreVersion`].
+/// Instances are created with [`new`], which selects the concrete backend for the
+/// [`BitcoinCoreVersion`] of the node it connects to.
 pub enum BitcoinCoreSv2TDP {
     V30X(v30x::template_distribution_protocol::BitcoinCoreSv2TDP),
     V31X(v31x::template_distribution_protocol::BitcoinCoreSv2TDP),
@@ -45,13 +47,13 @@ impl BitcoinCoreSv2TDP {
 
 pub type BitcoinCoreSv2TDPError = BitcoinCoreSv2Error;
 
-/// Builds a version-agnostic TDP runtime from the selected Bitcoin Core major version.
+/// Builds a version-agnostic TDP runtime for the Bitcoin Core major version that
+/// [`detect_version`] finds behind the socket.
 ///
 /// `max_same_tip_templates` is how many templates to retain at one chain tip, which a caller sizes
 /// from whatever it may still name in a later request. `None` leaves the runtime on its default.
 #[allow(clippy::too_many_arguments)]
 pub async fn new<P>(
-    version: BitcoinCoreVersion,
     bitcoin_core_unix_socket_path: P,
     fee_threshold: u64,
     min_interval: u8,
@@ -63,6 +65,12 @@ pub async fn new<P>(
 where
     P: AsRef<Path>,
 {
+    let version = detect_version(
+        bitcoin_core_unix_socket_path.as_ref(),
+        &global_cancellation_token,
+    )
+    .await?;
+
     match version {
         BitcoinCoreVersion::V30X => v30x::template_distribution_protocol::BitcoinCoreSv2TDP::new(
             bitcoin_core_unix_socket_path,

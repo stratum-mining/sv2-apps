@@ -577,4 +577,55 @@ mod tests {
         remove_env("TPCONFLICT__TEMPLATE_PROVIDER_TYPE__SV2TP__ADDRESS");
         remove_env("TPCONFLICT__TEMPLATE_PROVIDER_TYPE__BITCOINCOREIPC__VERSION");
     }
+
+    /// Configurations written for releases that took the Bitcoin Core version from the operator
+    /// still carry it, in the file or in the environment, and have to keep loading.
+    #[cfg(feature = "bitcoin-core-sv2")]
+    #[test]
+    fn bitcoin_core_ipc_ignores_a_version_key() {
+        use crate::tp_type::TemplateProviderType;
+
+        #[derive(Debug, Deserialize)]
+        struct Config {
+            template_provider_type: TemplateProviderType,
+        }
+
+        for (name, version) in [
+            ("none", ""),
+            ("old", "version = 31"),
+            ("odd", "version = \"x\""),
+        ] {
+            let path = write_toml(
+                &format!("ipc-version-{name}"),
+                &format!(
+                    "[template_provider_type.BitcoinCoreIpc]\n{version}\nnetwork = \"regtest\"\n\
+                     fee_threshold = 0\nmin_interval = 5"
+                ),
+            );
+            let loaded: Result<Config, _> =
+                load_config(path.to_str().unwrap(), "TPVERSION", &[], ENUM_KEYS);
+            assert!(
+                matches!(
+                    loaded,
+                    Ok(Config {
+                        template_provider_type: TemplateProviderType::BitcoinCoreIpc { .. }
+                    })
+                ),
+                "{loaded:?}"
+            );
+        }
+
+        set_env(
+            "TPVERSION__TEMPLATE_PROVIDER_TYPE__BITCOINCOREIPC__VERSION",
+            "32",
+        );
+        let path = write_toml(
+            "ipc-version-env",
+            "[template_provider_type.BitcoinCoreIpc]\nnetwork = \"regtest\"\nfee_threshold = 0\nmin_interval = 5",
+        );
+        let loaded: Result<Config, _> =
+            load_config(path.to_str().unwrap(), "TPVERSION", &[], ENUM_KEYS);
+        remove_env("TPVERSION__TEMPLATE_PROVIDER_TYPE__BITCOINCOREIPC__VERSION");
+        assert!(loaded.is_ok(), "{loaded:?}");
+    }
 }
