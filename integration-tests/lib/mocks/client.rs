@@ -5,10 +5,13 @@ use crate::{
     utils::{CONNECT_RETRY_INTERVAL, handshake_as_client},
 };
 use std::{net::SocketAddr, time::Duration};
-use stratum_apps::stratum_core::{
-    codec_sv2::SerializedFrame,
-    common_messages_sv2::{Protocol, SetupConnectionOwned},
-    parsers_sv2::{AnyMessageOwned, CommonMessagesOwned},
+use stratum_apps::{
+    key_utils::Secp256k1PublicKey,
+    stratum_core::{
+        codec_sv2::SerializedFrame,
+        common_messages_sv2::{Protocol, SetupConnectionOwned},
+        parsers_sv2::{AnyMessageOwned, CommonMessagesOwned},
+    },
 };
 use tokio::net::TcpStream;
 use tokio_util::sync::{CancellationToken, DropGuard};
@@ -61,7 +64,8 @@ pub struct MockClient {
 }
 
 impl MockClient {
-    /// Connects to the server at `server_address`, retrying until it accepts the connection.
+    /// Connects to the server at `server_address` with the test authority, retrying until it
+    /// accepts the connection.
     ///
     /// With a `setup_connection`, the client sends the `SetupConnection` that opens the connection.
     /// It doesn't wait for the server's answer, which is the test's to assert. Without one, the
@@ -69,6 +73,21 @@ impl MockClient {
     pub async fn new(
         server_address: SocketAddr,
         setup_connection: Option<ClientSetupConnection>,
+    ) -> Self {
+        Self::new_with_authority(
+            server_address,
+            setup_connection,
+            crate::TEST_AUTHORITY_PUBLIC_KEY.parse().expect("valid key"),
+        )
+        .await
+    }
+
+    /// Like [`MockClient::new`], but verifies the server's certificate against
+    /// `authority_public_key`.
+    pub async fn new_with_authority(
+        server_address: SocketAddr,
+        setup_connection: Option<ClientSetupConnection>,
+        authority_public_key: Secp256k1PublicKey,
     ) -> Self {
         let label = format!("MockClient of {server_address}");
         let connect = async {
@@ -84,9 +103,9 @@ impl MockClient {
             .unwrap_or_else(|_| panic!("{label}: timeout while connecting"));
         let tasks = CancellationToken::new();
         let guard = tasks.clone().drop_guard();
-        let (frames, sender) = handshake_as_client(stream, tasks)
+        let (frames, sender) = handshake_as_client(stream, authority_public_key, tasks)
             .await
-            .unwrap_or_else(|| panic!("{label}: the Noise handshake failed"));
+            .unwrap_or_else(|error| panic!("{label}: the Noise handshake failed: {error}"));
         let connection = Connection::new(label, sender);
         if let Some(setup_connection) = setup_connection {
             connection.send(setup_connection.message()).await;

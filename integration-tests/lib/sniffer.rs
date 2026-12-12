@@ -108,6 +108,7 @@ impl<'a> Sniffer<'a> {
                         }
                     }
                 },
+                crate::TEST_AUTHORITY_PUBLIC_KEY.parse().expect("valid key"),
                 CancellationToken::new(),
             )
             .await

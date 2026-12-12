@@ -16,6 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 use stratum_apps::{
+    key_utils::Secp256k1PublicKey,
     network_helpers::noise_connection::Connection,
     stratum_core::{
         noise_sv2::Initiator,
@@ -262,22 +263,16 @@ pub async fn handshake_as_server(
     }
 }
 
-/// Performs the Noise handshake as the client on `stream`. Cancelling `cancellation_token` closes
-/// the connection.
+/// Performs the Noise handshake as the client with `authority_public_key` on `stream`, returning
+/// the connection error when the handshake fails. Cancelling `cancellation_token` closes the
+/// connection.
 pub async fn handshake_as_client(
     stream: tokio::net::TcpStream,
+    authority_public_key: Secp256k1PublicKey,
     cancellation_token: CancellationToken,
-) -> Option<(Receiver<InboundFrame>, Sender<OutboundFrame>)> {
-    // Every server the harness connects to presents a certificate from the test authority.
-    let initiator = Initiator::new(
-        crate::TEST_AUTHORITY_PUBLIC_KEY
-            .parse::<stratum_apps::key_utils::Secp256k1PublicKey>()
-            .expect("valid key")
-            .0,
-    );
-    Connection::connect::<OutboundFrame>(stream, initiator, cancellation_token)
-        .await
-        .ok()
+) -> Result<(Receiver<InboundFrame>, Sender<OutboundFrame>), stratum_apps::network_helpers::Error> {
+    let initiator = Initiator::new(authority_public_key.0);
+    Connection::connect::<OutboundFrame>(stream, initiator, cancellation_token).await
 }
 
 pub async fn recv_from_down_send_to_up(
