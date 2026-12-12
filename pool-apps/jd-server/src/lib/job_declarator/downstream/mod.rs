@@ -28,7 +28,7 @@ use stratum_apps::{
         common_messages_sv2::MESSAGE_TYPE_SETUP_CONNECTION,
         handlers_sv2::HandleCommonMessagesFromClientOwnedAsync,
         job_declaration_sv2::{DeclareMiningJobOwned, ProvideMissingTransactionsSuccessOwned},
-        parsers_sv2::{AnyMessageOwned, parse_message_frame_with_tlvs},
+        parsers_sv2::{AnyMessageOwned, JobDeclarationOwned, parse_message_frame_with_tlvs},
     },
     sync::{SharedLock, SharedMap},
     task_manager::TaskManager,
@@ -376,6 +376,27 @@ impl Downstream {
         }
     }
 
+    /// A [`Downstream`] with nothing waiting and channels nobody is at the other end of, for
+    /// tests that register a client with the job declarator without a connection.
+    #[cfg(test)]
+    pub fn disconnected(downstream_id: DownstreamId) -> Self {
+        Self {
+            negotiated_extensions: SharedLock::new(Vec::new()),
+            pending_declare_mining_jobs: SharedMap::new(),
+            pending_checked_at: SharedLock::new(None),
+            downstream_io: DownstreamIo {
+                to_job_declarator_sender: unbounded().0,
+                from_job_declarator_receiver: unbounded().1,
+                to_downstream_sender: unbounded().0,
+                from_downstream_receiver: unbounded().1,
+            },
+            downstream_id,
+            supported_extensions: Vec::new(),
+            required_extensions: Vec::new(),
+            downstream_cancellation_token: CancellationToken::new(),
+        }
+    }
+
     /// Starts the downstream message loop.
     ///
     /// Performs the initial `SetupConnection` handshake, spawns the pending-jobs janitor, then
@@ -576,10 +597,15 @@ impl Downstream {
                 )
                 .map_err(|e| error::JDSError::disconnect(e, self.downstream_id))?;
 
+                // Of the Job Declaration messages, only the ones a client sends are expected.
                 let jd_message = match any_message.into_owned() {
-                    AnyMessageOwned::JobDeclaration(msg) => msg,
+                    AnyMessageOwned::JobDeclaration(
+                        msg @ (JobDeclarationOwned::AllocateMiningJobToken(_)
+                        | JobDeclarationOwned::DeclareMiningJob(_)
+                        | JobDeclarationOwned::ProvideMissingTransactionsSuccess(_)
+                        | JobDeclarationOwned::PushSolution(_)),
+                    ) => msg,
                     _ => {
-                        error!("Expected JobDeclaration message but got different type");
                         return Err(error::JDSError::disconnect(
                             error::JDSErrorKind::UnexpectedMessage(
                                 header.ext_type_without_channel_msg(),
@@ -600,19 +626,30 @@ impl Downstream {
                 // todo
                 // self.handle_extensions_message_frame_from_client
             }
-            MessageType::Common | MessageType::Mining | MessageType::TemplateDistribution => {
-                warn!(
+            // A message of no known type that carries an extension type is discarded. That is
+            // what the protocol asks of a message with an unknown extension type that is for
+            // the receiving end, and the JDS negotiates no extension.
+            MessageType::Unknown if header.ext_type_without_channel_msg() != 0 => {
+                debug!(
                     ext_type = ?header.ext_type(),
                     msg_type = ?header.msg_type(),
-                    "Received unexpected message from downstream."
+                    "Discarding an unknown message that carries an extension type."
                 );
             }
-            MessageType::Unknown => {
-                warn!(
-                    ext_type = ?header.ext_type(),
-                    msg_type = ?header.msg_type(),
-                    "Received unknown message from downstream."
-                );
+            // Nothing but Job Declaration messages is expected on a connection that is set up,
+            // so any other message without an extension type disconnects the client, which is
+            // logged where the error is handled.
+            MessageType::Common
+            | MessageType::Mining
+            | MessageType::TemplateDistribution
+            | MessageType::Unknown => {
+                return Err(error::JDSError::disconnect(
+                    error::JDSErrorKind::UnexpectedMessage(
+                        header.ext_type_without_channel_msg(),
+                        header.msg_type(),
+                    ),
+                    self.downstream_id,
+                ));
             }
         }
         Ok(())
@@ -631,7 +668,6 @@ mod tests {
         binary_sv2::U256Owned,
         common_messages_sv2::{Protocol, SetupConnectionOwned},
         job_declaration_sv2::{AllocateMiningJobTokenOwned, AllocateMiningJobTokenSuccessOwned},
-        parsers_sv2::JobDeclarationOwned,
     };
 
     fn wtxid(byte: u8) -> Wtxid {
@@ -851,6 +887,92 @@ mod tests {
             .encode_into(&mut bytes)
             .expect("Failed to serialize the injected frame");
         InboundFrame::from_bytes(bytes.into()).expect("Injected frame is a whole frame")
+    }
+
+    // A message of no known type disconnects the client when it has no extension type, and is
+    // discarded when it has one the JDS does not know.
+    //
+    // The conversion is only a no-op while this crate is built alone, as in `serialize_frame`.
+    #[allow(clippy::useless_conversion)]
+    #[tokio::test]
+    async fn an_unknown_message_is_discarded_only_with_an_unknown_extension_type() {
+        // A whole frame with an empty payload: extension type, message type, length.
+        let frame = |extension_type: u16, message_type: u8| {
+            let mut bytes = extension_type.to_le_bytes().to_vec();
+            bytes.extend([message_type, 0, 0, 0]);
+            InboundFrame::from_bytes(bytes.into()).expect("a header is a whole frame")
+        };
+        let mut downstream = Downstream::disconnected(1);
+
+        let error = downstream
+            .handle_message_from_downstream(Ok(frame(0, 0xff)))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.kind,
+            error::JDSErrorKind::UnexpectedMessage(0, 0xff)
+        ));
+        assert!(matches!(error.action, error::Action::Disconnect(1)));
+
+        downstream
+            .handle_message_from_downstream(Ok(frame(0x7abc, 0xff)))
+            .await
+            .unwrap();
+    }
+
+    // A client that sends a Job Declaration message only a server sends is disconnected.
+    #[tokio::test]
+    async fn a_message_only_a_server_sends_disconnects_the_client() {
+        let message = JobDeclarationOwned::AllocateMiningJobTokenSuccess(
+            AllocateMiningJobTokenSuccessOwned {
+                request_id: 1,
+                mining_job_token: vec![].try_into().expect("empty token fits"),
+                coinbase_outputs: vec![].try_into().expect("empty outputs fit"),
+            },
+        );
+        let frame = serialize_frame(AnyMessageOwned::JobDeclaration(message));
+
+        let error = Downstream::disconnected(1)
+            .handle_message_from_downstream(Ok(frame))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            error.kind,
+            error::JDSErrorKind::UnexpectedMessage(..)
+        ));
+        assert!(matches!(error.action, error::Action::Disconnect(1)));
+    }
+
+    // A client that is set up and sends a message of another protocol, here `SetupConnection`
+    // again, is disconnected.
+    #[tokio::test]
+    async fn a_message_of_another_protocol_disconnects_the_client() {
+        let empty = || "".to_string().try_into().expect("empty string fits");
+        let setup_connection = SetupConnectionOwned {
+            protocol: Protocol::JobDeclarationProtocol,
+            min_version: 2,
+            max_version: 2,
+            flags: 1,
+            endpoint_host: empty(),
+            endpoint_port: 0,
+            vendor: empty(),
+            hardware_version: empty(),
+            firmware: empty(),
+            device_id: empty(),
+        };
+        let frame = serialize_frame(AnyMessageOwned::Common(setup_connection.into()));
+
+        let error = Downstream::disconnected(1)
+            .handle_message_from_downstream(Ok(frame))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            error.kind,
+            error::JDSErrorKind::UnexpectedMessage(0, MESSAGE_TYPE_SETUP_CONNECTION)
+        ));
+        assert!(matches!(error.action, error::Action::Disconnect(1)));
     }
 
     // The loop handles a message it took off a channel to the end, even while the handler waits

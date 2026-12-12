@@ -2,7 +2,7 @@ use crate::{
     error,
     error::JDSError,
     job_declarator::{
-        JobDeclarationMessage, JobDeclarator,
+        JobDeclarationMessage, JobDeclarator, MAX_PENDING_DECLARATIONS_PER_DOWNSTREAM,
         downstream::{PendingDeclareMiningJob, take_pending_at_other_tips},
         job_validation::DeclareMiningJobResult,
     },
@@ -40,7 +40,8 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
         // indicates a bug.
         let client_id =
             client_id.ok_or_else(|| JDSError::shutdown(error::JDSErrorKind::ClientNotFound(0)))?;
-        // Disconnect: downstream may have been cleaned up between message dispatch and handling.
+        // Disconnect: the client is gone, which only shutdown does while its message is
+        // handled.
         let Some(negotiated_extensions) = self.downstream_clients.with(&client_id, |downstream| {
             downstream
                 .negotiated_extensions
@@ -164,8 +165,23 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
             }
         };
 
-        // was `DeclareMiningJob.mining_job_token` previously allocated for this client?
-        if !self.token_manager.is_allocated(token, client_id) {
+        // Was `DeclareMiningJob.mining_job_token` allocated for this client, and is this the
+        // one declaration made with it? A declaration waits for transactions under its request
+        // id, so one that is waiting is not declared again either, with any token. The
+        // declaration already waiting, and its token, stay as they are.
+        let request_id_waiting = self
+            .downstream_clients
+            .with(&client_id, |downstream| {
+                downstream
+                    .pending_declare_mining_jobs
+                    .contains_key(&msg.request_id)
+            })
+            .unwrap_or(false);
+        if request_id_waiting
+            || !self
+                .token_manager
+                .claim_for_declaration(token, client_id, msg.request_id)
+        {
             // Send DeclareMiningJobError back to client
             let error_message = DeclareMiningJobErrorOwned {
                 request_id: msg.request_id,
@@ -202,35 +218,33 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
         let latest_prev_hash = self.job_validator.latest_prev_hash();
         let response = match result {
             // if job is valid, activate token and return DeclareMiningJobSuccess
-            DeclareMiningJobResult::Success => {
-                match self.token_manager.activate(token, client_id) {
-                    Some(activated_token) => {
-                        let declare_mining_job_success = DeclareMiningJobSuccessOwned {
-                            request_id: msg.request_id,
-                            new_mining_job_token: activated_token
-                                .to_le_bytes()
-                                .to_vec()
-                                .try_into()
-                                .expect("must always be valid B0_255"),
-                        };
-                        JobDeclarationOwned::DeclareMiningJobSuccess(declare_mining_job_success)
-                    }
-                    None => {
-                        let declare_mining_job_error = DeclareMiningJobErrorOwned {
-                            request_id: msg.request_id,
-                            error_code: ERROR_CODE_DECLARE_MINING_JOB_INVALID_MINING_JOB_TOKEN
-                                .as_bytes()
-                                .to_vec()
-                                .try_into()
-                                .expect("error code string must be valid B0_255"),
-                            error_details: Vec::new()
-                                .try_into()
-                                .expect("empty array must be valid B0_64K"),
-                        };
-                        JobDeclarationOwned::DeclareMiningJobError(declare_mining_job_error)
-                    }
+            DeclareMiningJobResult::Success => match self.activate_accepted(client_id, token) {
+                Some(activated_token) => {
+                    let declare_mining_job_success = DeclareMiningJobSuccessOwned {
+                        request_id: msg.request_id,
+                        new_mining_job_token: activated_token
+                            .to_le_bytes()
+                            .to_vec()
+                            .try_into()
+                            .expect("must always be valid B0_255"),
+                    };
+                    JobDeclarationOwned::DeclareMiningJobSuccess(declare_mining_job_success)
                 }
-            }
+                None => {
+                    let declare_mining_job_error = DeclareMiningJobErrorOwned {
+                        request_id: msg.request_id,
+                        error_code: ERROR_CODE_DECLARE_MINING_JOB_INVALID_MINING_JOB_TOKEN
+                            .as_bytes()
+                            .to_vec()
+                            .try_into()
+                            .expect("error code string must be valid B0_255"),
+                        error_details: Vec::new()
+                            .try_into()
+                            .expect("empty array must be valid B0_64K"),
+                    };
+                    JobDeclarationOwned::DeclareMiningJobError(declare_mining_job_error)
+                }
+            },
             // if job is invalid, return DeclareMiningJobError
             DeclareMiningJobResult::Error(error) => {
                 // make sure we clean up the allocated token
@@ -259,7 +273,8 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
                     self.message_received_at,
                 );
 
-                // Disconnect: downstream may have disconnected between dispatch and handling.
+                // Disconnect: the client is gone, which only shutdown does while its
+                // message is handled.
                 self.downstream_clients
                     .with(&client_id, |downstream| {
                         downstream
@@ -285,6 +300,21 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
 
         self.refuse_pending_declarations_at_other_tips(client_id, latest_prev_hash, &client_sender)
             .await?;
+        // Counted here, where this declaration has joined the ones waiting and those left from
+        // another tip are gone. Disconnecting the client drops what it has waiting, and its
+        // tokens.
+        let waiting = self
+            .downstream_clients
+            .with(&client_id, |downstream| {
+                downstream.pending_declare_mining_jobs.len()
+            })
+            .unwrap_or(0);
+        if waiting > MAX_PENDING_DECLARATIONS_PER_DOWNSTREAM {
+            return Err(JDSError::disconnect(
+                error::JDSErrorKind::TooManyPendingDeclarations(client_id),
+                client_id,
+            ));
+        }
         self.respond_to_declaration(
             client_id,
             &client_sender,
@@ -317,7 +347,8 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
                 )
             })?;
 
-        // Disconnect: downstream may have disconnected between dispatch and handling.
+        // Disconnect: the client is gone, which only shutdown does while its message is
+        // handled.
         let maybe_pending_declare_mining_job = self
             .downstream_clients
             .with(&client_id, |downstream| {
@@ -341,6 +372,24 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
         let pending_declare_mining_job_token: JdToken = pending.token();
         let (rounds, received_at) = (pending.rounds(), pending.inserted_at);
 
+        // The token may have expired while the declaration waited, or given its place to a
+        // newer one of the client's. Without the token there is nothing to activate, so the
+        // declaration is not validated again.
+        if !self.token_manager.claim_for_declaration(
+            pending_declare_mining_job_token,
+            client_id,
+            msg.request_id,
+        ) {
+            let refusal = self.refuse_declaration(
+                msg.request_id,
+                pending_declare_mining_job_token,
+                ERROR_CODE_DECLARE_MINING_JOB_INVALID_MINING_JOB_TOKEN,
+            );
+            return self
+                .respond_to_declaration(client_id, &client_sender, refusal, rounds, received_at)
+                .await;
+        }
+
         // The validator gets everything the client has supplied for this declaration, this
         // answer included, since a round only asks for what the node did not hold on the round
         // before. An answer with more transactions than the declaration lists, or more bytes
@@ -355,7 +404,6 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
                 "Rejecting DeclareMiningJob: more transactions supplied than declared, or more bytes than a block holds"
             );
             let refusal = self.refuse_declaration(
-                client_id,
                 msg.request_id,
                 pending_declare_mining_job_token,
                 ERROR_CODE_DECLARE_MINING_JOB_INVALID_JOB,
@@ -376,13 +424,20 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
             )
             .await;
         let latest_prev_hash = self.job_validator.latest_prev_hash();
+        // Whether the chain tip moved since the declaration was first validated. A round that
+        // does not accept it then ends it with `stale-chain-tip`, whatever else it found.
+        let tip_moved = pending
+            .prev_hash
+            .is_some_and(|prev_hash| latest_prev_hash != Some(prev_hash));
+        let result = if tip_moved && !matches!(result, DeclareMiningJobResult::Success) {
+            DeclareMiningJobResult::Error(ERROR_CODE_DECLARE_MINING_JOB_STALE_CHAIN_TIP)
+        } else {
+            result
+        };
         let response = match result {
             // if job is valid, activate token and return DeclareMiningJobSuccess
             DeclareMiningJobResult::Success => {
-                match self
-                    .token_manager
-                    .activate(pending_declare_mining_job_token, client_id)
-                {
+                match self.activate_accepted(client_id, pending_declare_mining_job_token) {
                     Some(activated_token) => {
                         let declare_mining_job_success = DeclareMiningJobSuccessOwned {
                             request_id: msg.request_id,
@@ -441,8 +496,8 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
                             transactions = unknown_tx_position_list.len(),
                             "Asking again for declared transactions the node no longer holds"
                         );
-                        // Disconnect: downstream may have disconnected between dispatch and
-                        // handling.
+                        // Disconnect: the client is gone, which only shutdown does while
+                        // its message is handled.
                         self.downstream_clients
                             .with(&client_id, |downstream| {
                                 downstream
@@ -467,7 +522,6 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
                         )
                     }
                     None => self.refuse_declaration(
-                        client_id,
                         msg.request_id,
                         pending_declare_mining_job_token,
                         ERROR_CODE_DECLARE_MINING_JOB_MISSING_TXS,
@@ -540,7 +594,6 @@ impl JobDeclarator {
                 "Refusing DeclareMiningJob: the chain tip moved while it waited on the client"
             );
             let refusal = self.refuse_declaration(
-                client_id,
                 request_id,
                 token,
                 ERROR_CODE_DECLARE_MINING_JOB_STALE_CHAIN_TIP,
@@ -593,19 +646,33 @@ impl JobDeclarator {
         Ok(())
     }
 
-    /// Refuses a declaration the JDS does not validate again, with `error_code`: its token is
-    /// released and the validator drops what it kept for it, so nothing the declaration brought
+    /// Activates the allocated token of a declaration the validator accepted, and returns the
+    /// active token. The validator keeps an accepted declaration for its active token to
+    /// resolve to, so it is told of each one left without: this declaration when its token
+    /// cannot be activated, and the one whose active token gave its place to the new one.
+    fn activate_accepted(&self, client_id: usize, allocated_token: JdToken) -> Option<JdToken> {
+        let Some(activated) = self.token_manager.activate(allocated_token, client_id) else {
+            self.job_validator
+                .forget_accepted_job(client_id, allocated_token);
+            return None;
+        };
+        if let Some(replaced) = activated.replaced {
+            self.job_validator.forget_accepted_job(client_id, replaced);
+        }
+        Some(activated.active_token)
+    }
+
+    /// Refuses a declaration the JDS does not validate again, with `error_code`, and releases
+    /// its token. The caller has taken it out of the waiting declarations, and the validator
+    /// keeps nothing for a declaration it has not accepted, so nothing the declaration brought
     /// outlives the answer. Returns the `DeclareMiningJob.Error` to send.
     pub(super) fn refuse_declaration(
         &self,
-        client_id: usize,
         request_id: u32,
         token: JdToken,
         error_code: &'static str,
     ) -> JobDeclarationOwned {
         self.token_manager.deallocate(token);
-        self.job_validator
-            .cleanup_declaration(client_id, request_id, token);
         JobDeclarationOwned::DeclareMiningJobError(DeclareMiningJobErrorOwned {
             request_id,
             error_code: error_code

@@ -3,7 +3,7 @@
 use crate::{
     error::JDSErrorKind,
     job_declarator::{
-        ALLOCATED_TOKEN_TIMEOUT_SECS, JANITOR_INTERVAL_SECS,
+        ACTIVE_TOKEN_TIMEOUT_SECS, JANITOR_INTERVAL_SECS,
         job_validation::{DeclareMiningJobResult, JobValidationEngine, SetCustomMiningJobResult},
     },
 };
@@ -37,8 +37,7 @@ use stratum_apps::{
             ERROR_CODE_DECLARE_MINING_JOB_INVALID_COINBASE_TX,
             ERROR_CODE_DECLARE_MINING_JOB_INVALID_COINBASE_TX_INPUT,
             ERROR_CODE_DECLARE_MINING_JOB_INVALID_MINING_JOB_TOKEN,
-            ERROR_CODE_DECLARE_MINING_JOB_STALE_CHAIN_TIP, ProvideMissingTransactionsSuccessOwned,
-            PushSolutionOwned,
+            ProvideMissingTransactionsSuccessOwned, PushSolutionOwned,
         },
         mining_sv2::{
             ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_COINBASE_PREFIX,
@@ -52,29 +51,29 @@ use stratum_apps::{
             ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_NBITS,
             ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_NTIME_START,
             ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_VERSION,
-            ERROR_CODE_SET_CUSTOM_MINING_JOB_JOB_NOT_YET_VALIDATED,
             ERROR_CODE_SET_CUSTOM_MINING_JOB_STALE_CHAIN_TIP, SetCustomMiningJobOwned,
         },
     },
     sync::{SharedLock, SharedMap},
     tp_type::BitcoinNetwork,
-    utils::types::{DownstreamId, JdToken, RequestId},
+    utils::types::{DownstreamId, JdToken},
 };
 
-/// Snapshot of a previously declared mining job, stored after a `DeclareMiningJob` is
-/// successfully validated (or while waiting for missing transactions).
+/// Snapshot of a previously declared mining job, stored once its `DeclareMiningJob` is
+/// successfully validated.
 ///
 /// Used by [`BitcoinCoreIPCEngine::handle_set_custom_mining_job`] to cross-check that a
 /// subsequent `SetCustomMiningJob` matches the original declaration.
 #[derive(Clone)]
 struct DeclaredCustomJob {
     declare_mining_job: DeclareMiningJobOwned,
-    validation_context: ValidationContext, // committed at the time we receive DeclareMiningJob
-    merkle_path: Vec<TxMerkleNode>,        // populated only on JdResponse::Success
-    // The lowest time the declared block may carry. Populated only on JdResponse::Success, and
-    // only when Bitcoin Core told it, which takes v32.x or later.
+    validation_context: ValidationContext, // what Bitcoin Core validated the declaration at
+    merkle_path: Vec<TxMerkleNode>,
+    // The lowest time the declared block may carry, when Bitcoin Core told it, which takes
+    // v32.x or later.
     min_ntime: Option<u32>,
-    validated: bool,
+    // When the declaration was accepted, right before its token became active.
+    accepted_at: Instant,
 }
 
 /// A downstream's most recent `DeclareMiningJob.Success` with its non-coinbase transactions,
@@ -84,13 +83,9 @@ struct SolvableJob {
     txdata: Vec<Transaction>,
 }
 
-#[derive(Clone, Copy)]
-struct AllocatedTokenEntry {
-    request_id: RequestId,
-    inserted_at: Instant,
-}
-
-/// Per-downstream client state for declared custom jobs and their token entries.
+/// Per-downstream client state: the declarations accepted from it, each under the allocated
+/// token it was made with, which is what a `SetCustomMiningJob` resolves to through its active
+/// token. A declaration that is refused, or still waiting for transactions, is not kept here.
 ///
 /// A `PushSolution` is rebuilt from the downstream's most recent `DeclareMiningJob.Success`, the
 /// only job whose transactions are kept, since they are a block's worth of memory. It stays until
@@ -100,75 +95,26 @@ struct AllocatedTokenEntry {
 /// propagated by the client alone.
 #[derive(Default)]
 struct DownstreamState {
-    declared_custom_jobs: HashMap<RequestId, DeclaredCustomJob>,
-    allocated_token_entries: HashMap<JdToken, AllocatedTokenEntry>,
+    declared_custom_jobs: HashMap<JdToken, DeclaredCustomJob>,
     most_recent_success: Option<SolvableJob>,
 }
 
 impl DownstreamState {
-    /// Stores a DeclaredCustomJob and its corresponding allocated token.
-    ///
-    /// A token stays allocated until a declaration made with it succeeds, so it can be declared
-    /// with again under a new request id, and the job it pointed at before goes, since no token
-    /// reaches it any more.
-    fn insert_declared_custom_job(
-        &mut self,
-        request_id: RequestId,
-        allocated_token: JdToken,
-        declared_custom_job: DeclaredCustomJob,
-    ) {
-        self.declared_custom_jobs
-            .insert(request_id, declared_custom_job);
-        let previous = self.allocated_token_entries.insert(
-            allocated_token,
-            AllocatedTokenEntry {
-                request_id,
-                inserted_at: Instant::now(),
-            },
-        );
-        if let Some(previous) = previous.filter(|previous| previous.request_id != request_id) {
-            self.declared_custom_jobs.remove(&previous.request_id);
-        }
-    }
-
-    /// Removes both the DeclaredCustomJob and its corresponding allocated token.
-    fn remove_declared_custom_job(&mut self, request_id: RequestId, allocated_token: JdToken) {
-        self.declared_custom_jobs.remove(&request_id);
-        self.allocated_token_entries.remove(&allocated_token);
-    }
-
-    /// Atomically removes and returns a declared custom job by its token.
-    fn take_declared_custom_job(&mut self, allocated_token: JdToken) -> Option<DeclaredCustomJob> {
-        let entry = self.allocated_token_entries.remove(&allocated_token)?;
-        let job = self.declared_custom_jobs.remove(&entry.request_id)?;
-        Some(job)
-    }
-
-    /// Removes expired allocated tokens and their corresponding DeclaredCustomJob.
-    /// Returns a list of expired `(token, request_id)` pairs for logging.
-    fn prune_expired_allocations(
-        &mut self,
-        now: Instant,
-        token_timeout: Duration,
-    ) -> Vec<(JdToken, RequestId)> {
-        let mut expired = Vec::new();
-        self.allocated_token_entries.retain(|token, entry| {
-            let keep = now.saturating_duration_since(entry.inserted_at) <= token_timeout;
+    /// Drops the accepted jobs whose active token has lasted its time by `now`: no
+    /// `SetCustomMiningJob` is accepted with that token any more, so nothing resolves to them.
+    fn prune_expired_jobs(&mut self, downstream_id: DownstreamId, now: Instant) {
+        let token_timeout = Duration::from_secs(ACTIVE_TOKEN_TIMEOUT_SECS);
+        self.declared_custom_jobs.retain(|token, job| {
+            let keep = now.saturating_duration_since(job.accepted_at) <= token_timeout;
             if !keep {
-                self.declared_custom_jobs.remove(&entry.request_id);
-                expired.push((*token, entry.request_id));
+                tracing::debug!(
+                    downstream_id,
+                    token,
+                    "Removed expired declared custom job state"
+                );
             }
             keep
         });
-
-        expired
-    }
-
-    /// Looks up the ValidationContext for a given RequestId.
-    fn validation_context_for_request(&self, request_id: RequestId) -> Option<ValidationContext> {
-        self.declared_custom_jobs
-            .get(&request_id)
-            .map(|job| job.validation_context)
     }
 }
 
@@ -187,18 +133,6 @@ impl DeclaredCustomJob {
     /// Returns `prev_hash`.
     fn get_prev_hash(&self) -> BlockHash {
         self.validation_context.prev_hash
-    }
-
-    /// The coinbase merkle branch of the declared job, to compare with a
-    /// `SetCustomMiningJob.merkle_path`.
-    ///
-    /// Errors only while the job is not validated yet, so error_code =
-    /// "declared-job-not-yet-validated" and the () error type is sufficient.
-    fn get_merkle_path(&self) -> Result<Vec<TxMerkleNode>, ()> {
-        if !self.validated {
-            return Err(());
-        }
-        Ok(self.merkle_path.clone())
     }
 }
 
@@ -555,22 +489,13 @@ impl BitcoinCoreIPCEngine {
         let janitor_cancellation = cancellation_token.clone();
         tokio::spawn(async move {
             let janitor_interval = Duration::from_secs(JANITOR_INTERVAL_SECS);
-            let token_timeout = Duration::from_secs(ALLOCATED_TOKEN_TIMEOUT_SECS);
             loop {
                 tokio::select! {
                     _ = janitor_cancellation.cancelled() => break,
                     _ = tokio::time::sleep(janitor_interval) => {
                         let now = Instant::now();
                         janitor_downstream_states.for_each_mut(|downstream_id, state| {
-                            let expired = state.prune_expired_allocations(now, token_timeout);
-                            for (token, request_id) in expired {
-                                tracing::debug!(
-                                    downstream_id,
-                                    token,
-                                    request_id,
-                                    "Removed expired declared custom job state"
-                                );
-                            }
+                            state.prune_expired_jobs(downstream_id, now);
                         });
                     }
                 }
@@ -585,13 +510,6 @@ impl BitcoinCoreIPCEngine {
             jdp_thread_handle: SharedLock::new(Some(jdp_thread_handle)),
         })
     }
-}
-
-fn validation_context_drifted(
-    previous_ctx: ValidationContext,
-    current_ctx: ValidationContext,
-) -> bool {
-    previous_ctx.prev_hash != current_ctx.prev_hash
 }
 
 #[cfg_attr(not(test), hotpath::measure_all)]
@@ -618,14 +536,9 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
         self.downstream_states.remove(&downstream_id);
     }
 
-    fn cleanup_declaration(
-        &self,
-        downstream_id: DownstreamId,
-        request_id: RequestId,
-        allocated_token: JdToken,
-    ) {
+    fn forget_accepted_job(&self, downstream_id: DownstreamId, allocated_token: JdToken) {
         self.downstream_states.with_mut(&downstream_id, |state| {
-            state.remove_declared_custom_job(request_id, allocated_token);
+            state.declared_custom_jobs.remove(&allocated_token);
         });
     }
 
@@ -728,18 +641,9 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
                 Vec::new()
             };
 
-        let previous_pending_validation_context =
-            provide_missing_transactions_success.as_ref().and_then(|_| {
-                self.downstream_states
-                    .with(&downstream_id, |state| {
-                        state.validation_context_for_request(declare_mining_job.request_id)
-                    })
-                    .flatten()
-            });
-
-        // Ensure downstream state exists before awaiting IPC response.
-        // Later writes must use `with_mut` only, so a disconnect cleanup that removes this
-        // state cannot be undone by recreating it after the response arrives.
+        // Ensure downstream state exists before awaiting IPC response. This is the only place
+        // it is created: later writes use `with_mut`, which leaves a state that was removed
+        // meanwhile removed.
         self.downstream_states
             .with_mut_or_default(downstream_id, |_| {});
 
@@ -809,18 +713,16 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
                     validation_context: ValidationContext { prev_hash, nbits },
                     merkle_path: coinbase_merkle_path(&txdata),
                     min_ntime,
-                    validated: true,
+                    accepted_at: Instant::now(),
                 };
                 let updated = self.downstream_states.with_mut(&downstream_id, |state| {
                     state.most_recent_success = Some(SolvableJob {
                         job: declared_custom_job.clone(),
                         txdata,
                     });
-                    state.insert_declared_custom_job(
-                        declare_mining_job.request_id,
-                        allocated_token,
-                        declared_custom_job,
-                    );
+                    state
+                        .declared_custom_jobs
+                        .insert(allocated_token, declared_custom_job);
                 });
                 if updated.is_none() {
                     tracing::error!(downstream_id, "downstream state missing after IPC response");
@@ -830,75 +732,9 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
                 }
                 DeclareMiningJobResult::Success
             }
-            JdResponse::Error {
-                error_code,
-                validation_context,
-            } => {
-                self.downstream_states.with_mut(&downstream_id, |state| {
-                    state
-                        .remove_declared_custom_job(declare_mining_job.request_id, allocated_token);
-                });
-
-                let tip_drifted = previous_pending_validation_context
-                    .map(|previous_ctx| {
-                        validation_context_drifted(previous_ctx, validation_context)
-                    })
-                    .unwrap_or(false);
-
-                if tip_drifted {
-                    DeclareMiningJobResult::Error(ERROR_CODE_DECLARE_MINING_JOB_STALE_CHAIN_TIP)
-                } else {
-                    DeclareMiningJobResult::Error(error_code)
-                }
-            }
-            JdResponse::MissingTransactions {
-                missing_wtxids,
-                validation_context,
-            } => {
-                let tip_drifted = previous_pending_validation_context
-                    .map(|previous_ctx| {
-                        validation_context_drifted(previous_ctx, validation_context)
-                    })
-                    .unwrap_or(false);
-
-                // If this is a retry after ProvideMissingTransactionsSuccess and context drifted,
-                // classify as stale-chain-tip instead of asking for yet another missing-txs round.
-                if provide_missing_transactions_success.is_some() && tip_drifted {
-                    self.downstream_states.with_mut(&downstream_id, |state| {
-                        state.remove_declared_custom_job(
-                            declare_mining_job.request_id,
-                            allocated_token,
-                        );
-                    });
-
-                    DeclareMiningJobResult::Error(ERROR_CODE_DECLARE_MINING_JOB_STALE_CHAIN_TIP)
-                } else {
-                    let declared_custom_job = DeclaredCustomJob {
-                        declare_mining_job: declare_mining_job_static,
-                        validation_context,
-                        merkle_path: Vec::new(),
-                        min_ntime: None,
-                        validated: false, // this is only set to true on JdResponse::Success
-                    };
-                    let updated = self.downstream_states.with_mut(&downstream_id, |state| {
-                        state.insert_declared_custom_job(
-                            declare_mining_job.request_id,
-                            allocated_token,
-                            declared_custom_job,
-                        );
-                    });
-                    if updated.is_none() {
-                        tracing::error!(
-                            downstream_id,
-                            "downstream state missing after IPC response"
-                        );
-                        return DeclareMiningJobResult::Error(
-                            ERROR_CODE_DECLARE_MINING_JOB_INTERNAL_ERROR,
-                        );
-                    }
-
-                    DeclareMiningJobResult::MissingTransactions(missing_wtxids)
-                }
+            JdResponse::Error { error_code, .. } => DeclareMiningJobResult::Error(error_code),
+            JdResponse::MissingTransactions { missing_wtxids, .. } => {
+                DeclareMiningJobResult::MissingTransactions(missing_wtxids)
             }
         }
     }
@@ -995,7 +831,7 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
         let declared_custom_job = match self
             .downstream_states
             .with_mut(&downstream_id, |state| {
-                state.take_declared_custom_job(allocated_token)
+                state.declared_custom_jobs.remove(&allocated_token)
             })
             .flatten()
         {
@@ -1011,14 +847,6 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
                 );
             }
         };
-
-        // Job may be pending retry after missing txs and not fully validated yet.
-        if !declared_custom_job.validated {
-            tracing::error!("Job not yet validated");
-            return SetCustomMiningJobResult::Error(
-                ERROR_CODE_SET_CUSTOM_MINING_JOB_JOB_NOT_YET_VALIDATED,
-            );
-        }
 
         // Get declared values from stored job
         let declared_prev_hash = declared_custom_job.get_prev_hash();
@@ -1165,14 +993,7 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
 
         // validate merkle path
         {
-            let declared_merkle_path = match declared_custom_job.get_merkle_path() {
-                Ok(path) => path,
-                Err(_) => {
-                    return SetCustomMiningJobResult::Error(
-                        ERROR_CODE_SET_CUSTOM_MINING_JOB_JOB_NOT_YET_VALIDATED,
-                    );
-                }
-            };
+            let declared_merkle_path = &declared_custom_job.merkle_path;
 
             let custom_merkle_path: Vec<TxMerkleNode> = set_custom_mining_job
                 .merkle_path
@@ -1180,7 +1001,7 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
                 .map(|u256| TxMerkleNode::from_byte_array(u256.to_array()))
                 .collect();
 
-            if declared_merkle_path != custom_merkle_path {
+            if *declared_merkle_path != custom_merkle_path {
                 tracing::debug!(
                     "merkle path mismatch: custom={:?}, declared={:?}",
                     custom_merkle_path,
@@ -1295,7 +1116,7 @@ mod tests {
             },
             merkle_path: coinbase_merkle_path(&txdata),
             min_ntime: None,
-            validated: true,
+            accepted_at: Instant::now(),
         };
         SolvableJob { job, txdata }
     }
@@ -1360,22 +1181,32 @@ mod tests {
         );
     }
 
+    // An accepted job goes once its active token has lasted its time, and the job a solved
+    // block is rebuilt from stays.
     #[test]
-    fn a_job_declared_again_under_its_token_replaces_the_one_before() {
-        let mut state = DownstreamState::default();
-        let mut waiting = accepted_job(1).job;
-        waiting.validated = false;
-        state.insert_declared_custom_job(1, 7, waiting);
-        state.insert_declared_custom_job(2, 7, accepted_job(2).job);
-        assert!(!state.declared_custom_jobs.contains_key(&1));
-        assert!(state.take_declared_custom_job(7).is_some());
+    fn an_accepted_job_expires_with_its_active_token() {
+        let mut state = DownstreamState {
+            most_recent_success: Some(accepted_job(1)),
+            ..Default::default()
+        };
+        let accepted_at = Instant::now();
+        let mut job = accepted_job(1).job;
+        job.accepted_at = accepted_at;
+        state.declared_custom_jobs.insert(10, job);
+        let token_timeout = Duration::from_secs(ACTIVE_TOKEN_TIMEOUT_SECS);
+
+        state.prune_expired_jobs(7, accepted_at + token_timeout);
+        assert!(state.declared_custom_jobs.contains_key(&10));
+
+        state.prune_expired_jobs(7, accepted_at + token_timeout + Duration::from_secs(1));
         assert!(state.declared_custom_jobs.is_empty());
+        assert!(state.most_recent_success.is_some());
     }
 
-    // A declaration the JDS refuses without validating again leaves the engine neither its job
-    // nor its token entry.
+    // The engine drops the one accepted job it is told to, and keeps nothing for a downstream it
+    // does not know.
     #[test]
-    fn cleaning_up_a_declaration_leaves_no_entry() {
+    fn forgetting_an_accepted_job_drops_that_job_alone() {
         let (request_sender, _request_receiver) = async_channel::unbounded();
         let engine = BitcoinCoreIPCEngine {
             request_sender,
@@ -1384,21 +1215,83 @@ mod tests {
             cancellation_token: CancellationToken::new(),
             jdp_thread_handle: SharedLock::new(None),
         };
-        let mut waiting = accepted_job(1).job;
-        waiting.validated = false;
         engine.downstream_states.with_mut_or_default(7, |state| {
-            state.insert_declared_custom_job(1, 10, waiting);
+            state.declared_custom_jobs.insert(10, accepted_job(1).job);
+            state.declared_custom_jobs.insert(11, accepted_job(1).job);
         });
 
-        engine.cleanup_declaration(7, 1, 10);
+        engine.forget_accepted_job(7, 10);
+        engine.forget_accepted_job(8, 10);
 
         let left = engine.downstream_states.with(&7, |state| {
-            (
-                state.declared_custom_jobs.len(),
-                state.allocated_token_entries.len(),
-            )
+            state
+                .declared_custom_jobs
+                .keys()
+                .copied()
+                .collect::<Vec<_>>()
         });
-        assert_eq!(left, Some((0, 0)));
+        assert_eq!(left, Some(vec![11]));
+        assert!(!engine.downstream_states.contains_key(&8));
+    }
+
+    // Two declarations a client makes under one request id, each with its own token, are kept
+    // apart: a custom job is compared with the declaration made with the token it presents.
+    #[tokio::test]
+    async fn a_token_resolves_to_its_own_declaration_when_request_ids_repeat() {
+        let (request_sender, request_receiver) = async_channel::unbounded();
+        let engine = BitcoinCoreIPCEngine {
+            request_sender,
+            downstream_states: SharedMap::new(),
+            latest_prev_hash: SharedLock::new(None),
+            cancellation_token: CancellationToken::new(),
+            jdp_thread_handle: SharedLock::new(None),
+        };
+        // This Bitcoin Core accepts every declaration, as one without other transactions.
+        tokio::spawn(async move {
+            while let Ok(request) = request_receiver.recv().await {
+                if let JdRequest::DeclareMiningJob { response_tx, .. } = request {
+                    let _ = response_tx.send(JdResponse::Success {
+                        prev_hash: BlockHash::all_zeros(),
+                        nbits: CompactTarget::from_consensus(NBITS),
+                        txdata: Vec::new(),
+                        min_ntime: None,
+                    });
+                }
+            }
+        });
+
+        // The same request id and coinbase, told apart by their token and block version.
+        let mut jobs = Vec::new();
+        for (token, version) in [(10u64, BLOCK_VERSION), (11, BLOCK_VERSION | 4)] {
+            let mut job = accepted_job(1).job;
+            job.merkle_path = Vec::new();
+            job.declare_mining_job.request_id = 5;
+            job.declare_mining_job.version = version;
+            job.declare_mining_job.mining_job_token =
+                token.to_le_bytes().to_vec().try_into().unwrap();
+            let result = engine
+                .handle_declare_mining_job(
+                    7,
+                    job.declare_mining_job.clone(),
+                    None,
+                    &pool_payout_script(),
+                )
+                .await;
+            assert!(matches!(result, DeclareMiningJobResult::Success));
+            jobs.push((token, job));
+        }
+
+        for (token, job) in jobs {
+            let mut custom_job = custom_job_of(&job);
+            custom_job.version = job.get_version();
+            let result = engine
+                .handle_set_custom_mining_job(7, custom_job, token, EXTRANONCE_LEN)
+                .await;
+            assert!(
+                matches!(result, SetCustomMiningJobResult::Success),
+                "token {token} resolved to another declaration"
+            );
+        }
     }
 
     /// The prefix and suffix of [`accepted_job`]'s coinbase: a 12-byte scriptSig of which the
@@ -1846,7 +1739,7 @@ mod tests {
             let mut custom_job = custom_job_of(&job);
             custom_job.ntime_start = ntime_start;
             engine.downstream_states.with_mut_or_default(7, |state| {
-                state.insert_declared_custom_job(1, 10, job);
+                state.declared_custom_jobs.insert(10, job);
             });
 
             let result = engine
@@ -1887,7 +1780,7 @@ mod tests {
         let mut custom_job = custom_job_of(&accepted_job(1).job);
         custom_job.coinbase_prefix = vec![0x03, 1].try_into().unwrap();
         engine.downstream_states.with_mut_or_default(7, |state| {
-            state.insert_declared_custom_job(1, 10, job);
+            state.declared_custom_jobs.insert(10, job);
         });
 
         let result = engine
@@ -1974,7 +1867,7 @@ mod tests {
         ];
         for (case, coinbase_prefix, full_extranonce_size, accepted) in cases {
             engine.downstream_states.with_mut_or_default(7, |state| {
-                state.insert_declared_custom_job(1, 10, job.clone());
+                state.declared_custom_jobs.insert(10, job.clone());
             });
             let mut custom_job = declared.clone();
             custom_job.coinbase_prefix = coinbase_prefix.clone().try_into().unwrap();

@@ -8,7 +8,7 @@ use stratum_apps::{
         },
         mining_sv2::SetCustomMiningJobOwned,
     },
-    utils::types::{DownstreamId, JdToken, RequestId},
+    utils::types::{DownstreamId, JdToken},
 };
 
 pub mod bitcoin_core_ipc;
@@ -37,6 +37,11 @@ pub mod bitcoin_core_ipc;
 #[async_trait::async_trait]
 pub trait JobValidationEngine: Send + Sync {
     /// Handles a declare mining job request.
+    ///
+    /// A declaration that waits for transactions is validated again with what the client has
+    /// supplied, as `provide_missing_transactions_success`. The JDS keeps it meanwhile, so an
+    /// implementation only has to keep the declarations it accepts, each under the token it was
+    /// made with: that token is what `handle_set_custom_mining_job` is later called with.
     ///
     /// `pool_payout_script` is the script of the pool payout output, the first one
     /// `AllocateMiningJobToken.Success` hands out. The declared coinbase has to allocate sats,
@@ -79,24 +84,23 @@ pub trait JobValidationEngine: Send + Sync {
 
     /// Removes validation state associated with a downstream connection.
     ///
-    /// Called by [`crate::job_declarator::JobDeclarator`] when a downstream disconnects.
+    /// Called by [`crate::job_declarator::JobDeclarator`] when a client disconnects, from
+    /// the loop that makes the `handle_declare_mining_job` and `handle_push_solution` calls: none
+    /// of them is pending for that client, and none is made for it afterwards.
     fn cleanup_downstream(&self, downstream_id: DownstreamId);
 
-    /// Removes the state kept for a declaration the JDS refuses without validating it again,
-    /// so nothing the declaration brought outlives the refusal.
+    /// Drops the declaration accepted with `allocated_token`, which is left without an active
+    /// token before a `SetCustomMiningJob` presented one: the token could not be activated, or
+    /// its active token gave its place to a newer one of the downstream's. No
+    /// `handle_set_custom_mining_job` call is made for it any more.
     ///
-    /// Default implementation keeps nothing per declaration, so there is nothing to remove.
-    fn cleanup_declaration(
-        &self,
-        _downstream_id: DownstreamId,
-        _request_id: RequestId,
-        _allocated_token: JdToken,
-    ) {
-    }
+    /// Default implementation keeps nothing per declaration, so there is nothing to drop.
+    fn forget_accepted_job(&self, _downstream_id: DownstreamId, _allocated_token: JdToken) {}
 
     /// The chain tip the backend validated its latest declaration against, from any downstream,
     /// once it has validated one. The JDS refuses the declarations a client left waiting since
-    /// another tip.
+    /// another tip, and answers `stale-chain-tip` when a declaration that waited for
+    /// transactions is not accepted at another tip than it was first validated at.
     ///
     /// Default implementation knows no tip, so nothing waiting is ever refused for it.
     fn latest_prev_hash(&self) -> Option<BlockHash> {
