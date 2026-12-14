@@ -162,7 +162,7 @@ impl ChannelManager {
                 LoopControl::Continue
             }
             Action::Shutdown => {
-                warn!(error_kind = ?e.kind, "{context} requested shutdown");
+                warn!(error_kind = ?e.kind, "{context} requested to stop mining");
                 cancellation_token.cancel();
                 LoopControl::Break
             }
@@ -299,9 +299,8 @@ impl ChannelManager {
         // propagate. Everything after this point (waiting for the first template, then accepting)
         // runs in a background task, so bootstrap is never held hostage by the Template Provider.
         info!("Starting downstream server at {listening_address}");
-        let (static_public_key, certificate) = credentials.check().await.map_err(|e| {
-            PoolError::shutdown(crate::error::PoolErrorKind::Configuration(e.to_string()))
-        })?;
+        let (static_public_key, certificate) =
+            credentials.check().await.map_err(PoolError::shutdown)?;
         info!(
             static_public_key = %static_public_key,
             not_valid_after = certificate.not_valid_after(),

@@ -164,6 +164,7 @@ impl JobDeclarator {
         &self,
         context: &str,
         e: &JDSError<error::JobDeclarator>,
+        cancellation_token: &CancellationToken,
     ) -> LoopControl {
         match e.action {
             error::Action::Log => {
@@ -181,6 +182,7 @@ impl JobDeclarator {
             }
             error::Action::Shutdown => {
                 warn!(error_kind = ?e.kind, "{context} requested shutdown");
+                cancellation_token.cancel();
                 LoopControl::Break
             }
         }
@@ -199,9 +201,8 @@ impl JobDeclarator {
         required_extensions: Vec<u16>,
     ) -> JDSResult<(), error::JobDeclarator> {
         info!("Starting downstream server at {listening_address}");
-        let (static_public_key, certificate) = credentials.check().await.map_err(|e| {
-            JDSError::shutdown(crate::error::JDSErrorKind::InvalidConfig(e.to_string()))
-        })?;
+        let (static_public_key, certificate) =
+            credentials.check().await.map_err(JDSError::shutdown)?;
         info!(
             static_public_key = %static_public_key,
             not_valid_after = certificate.not_valid_after(),
@@ -309,7 +310,7 @@ impl JobDeclarator {
     /// The loop multiplexes over:
     /// - Incoming JDP messages from all downstreams.
     /// - Disconnect notifications from individual downstreams.
-    /// - The global cancellation token.
+    /// - The cancellation token, which it cancels itself on an error it cannot go on from.
     pub async fn start(
         mut self,
         cancellation_token: CancellationToken,
@@ -330,6 +331,7 @@ impl JobDeclarator {
                             if let LoopControl::Break = self.handle_error_action(
                                 "JobDeclarator::handle_message_from_downstream",
                                 &e,
+                                &cancellation_token,
                             ) {
                                 break;
                             }
@@ -806,5 +808,23 @@ mod tests {
             .await
             .expect("the loop did not exit after shutdown");
         assert!(client_inbox.is_empty());
+    }
+
+    // Without the loop nobody answers the clients, so it does not end on an error without ending
+    // what the server is part of.
+    #[tokio::test]
+    async fn the_loop_cancels_its_token_on_an_error_it_cannot_go_on_from() {
+        let jd = new_test_job_declarator(Arc::new(CountingEngine::default())).await;
+        let cancellation_token = CancellationToken::new();
+        jd.clone()
+            .start(cancellation_token.clone(), Arc::new(TaskManager::new()))
+            .await
+            .unwrap();
+
+        // The channel the messages of the clients come from.
+        jd.job_declarator_io.job_declarator_sender.close();
+        tokio::time::timeout(Duration::from_secs(5), cancellation_token.cancelled())
+            .await
+            .expect("the loop ended without cancelling its token");
     }
 }

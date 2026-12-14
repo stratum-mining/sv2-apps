@@ -81,7 +81,7 @@ pub struct Downstream {
     pub supported_extensions: Vec<u16>,
     /// Extensions that the pool requires
     pub required_extensions: Vec<u16>,
-    /// Per-connection cancellation token (child of the global token).
+    /// Per-connection cancellation token (child of the mining run's stop token).
     /// Cancelled when this downstream's message loop exits, causing
     /// the associated I/O tasks to shut down.
     downstream_connection_token: CancellationToken,
@@ -139,7 +139,7 @@ impl Downstream {
                 warn!(
                     downstream_id = self.downstream_id,
                     error_kind = ?e.kind,
-                    "{context} requested shutdown; cancelling global token"
+                    "{context} requested to stop mining"
                 );
                 cancellation_token.cancel();
                 LoopControl::Break

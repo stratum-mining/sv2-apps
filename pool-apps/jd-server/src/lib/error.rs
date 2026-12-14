@@ -15,6 +15,7 @@
 use std::{fmt::Debug, marker::PhantomData, sync::PoisonError};
 
 use stratum_apps::{
+    network_helpers,
     stratum_core::{
         binary_sv2, codec_sv2, framing_sv2, handlers_sv2::HandlerErrorType, noise_sv2,
         parsers_sv2::ParserError,
@@ -120,6 +121,7 @@ pub enum JDSErrorKind {
     ProtocolVersionMismatch,
     OneshotRecv(tokio::sync::oneshot::error::RecvError),
     InvalidConfig(String),
+    NetworkHelpersError(network_helpers::Error),
     PoisonLock,
 }
 
@@ -149,6 +151,12 @@ impl<Owner> JDSError<Owner> {
 impl From<std::io::Error> for JDSErrorKind {
     fn from(e: std::io::Error) -> Self {
         JDSErrorKind::Io(e)
+    }
+}
+
+impl From<network_helpers::Error> for JDSErrorKind {
+    fn from(e: network_helpers::Error) -> Self {
+        JDSErrorKind::NetworkHelpersError(e)
     }
 }
 
