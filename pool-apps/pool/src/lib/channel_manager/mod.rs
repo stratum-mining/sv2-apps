@@ -65,7 +65,11 @@ const POOL_MAX_CHANNELS: u32 = 16_777_216;
 // Bytes consumed by the per-channel `local_index`. Derived from
 // [`POOL_MAX_CHANNELS`] so the two stay in sync.
 const POOL_LOCAL_PREFIX_BYTES: u8 = bytes_needed(POOL_MAX_CHANNELS);
-const POOL_ALLOCATION_BYTES: u8 = POOL_SERVER_BYTES + POOL_LOCAL_PREFIX_BYTES;
+// Random bytes the allocator adds to every extranonce prefix, so that a client cannot open
+// channels until it is assigned a prefix whose space it has already searched: each time an
+// index is allocated, such a prefix comes up with a probability of one in 2^32.
+const POOL_RANDOM_BYTES: u8 = 4;
+const POOL_ALLOCATION_BYTES: u8 = POOL_SERVER_BYTES + POOL_LOCAL_PREFIX_BYTES + POOL_RANDOM_BYTES;
 const CLIENT_SEARCH_SPACE_BYTES: u8 = 16;
 pub const FULL_EXTRANONCE_SIZE: u8 = POOL_ALLOCATION_BYTES + CLIENT_SEARCH_SPACE_BYTES;
 
@@ -182,6 +186,7 @@ impl ChannelManager {
             local_prefix_bytes,
             FULL_EXTRANONCE_SIZE,
             POOL_MAX_CHANNELS,
+            POOL_RANDOM_BYTES,
             stratum_apps::utils::extranonce_allocator_seed(),
         )
         .map_err(PoolError::shutdown)?;

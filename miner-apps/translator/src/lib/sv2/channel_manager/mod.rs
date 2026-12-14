@@ -70,6 +70,11 @@ pub(crate) const AGGREGATED_TPROXY_MAX_CHANNELS: u32 = 65_536;
 pub(crate) const AGGREGATED_TPROXY_LOCAL_PREFIX_BYTES: u8 =
     bytes_needed(AGGREGATED_TPROXY_MAX_CHANNELS);
 
+/// Random bytes the allocators add to every extranonce prefix. None: the translator computes
+/// no payout from the shares it accepts from its clients. A value other than 0 also
+/// has to be added to the extranonce size the translator requests from its upstream.
+pub(crate) const TPROXY_RANDOM_BYTES: u8 = 0;
+
 /// Maximum number of channels managed by the per-downstream
 /// [`ExtranonceAllocator`] built in non-aggregated mode. Each downstream
 /// already has its own dedicated upstream channel, so no `local_index` is
@@ -1516,6 +1521,7 @@ mod tests {
                     vec![],
                     12,
                     AGGREGATED_TPROXY_MAX_CHANNELS,
+                    0,
                     [0; 16],
                 )
                 .unwrap(),
@@ -2884,7 +2890,7 @@ mod tests {
             true,
         );
         let mut allocator =
-            ExtranonceAllocator::from_upstream_prefix(vec![0; 4], vec![0; 23], 32, 1, [0; 16])
+            ExtranonceAllocator::from_upstream_prefix(vec![0; 4], vec![0; 23], 32, 1, 0, [0; 16])
                 .unwrap();
         let allocated_prefix = allocator.allocate_extended(4).unwrap();
         let original_prefix = allocated_prefix.as_bytes().to_vec();
@@ -2992,7 +2998,7 @@ mod tests {
     async fn aggregated_channel_capacity_exhaustion_rejects_request() {
         let (manager, sv1_server_receiver) = create_connected_aggregated_channel_manager();
         let mut allocator =
-            ExtranonceAllocator::from_upstream_prefix(vec![0; 4], vec![0; 1], 12, 1, [0; 16])
+            ExtranonceAllocator::from_upstream_prefix(vec![0; 4], vec![0; 1], 12, 1, 0, [0; 16])
                 .unwrap();
         let occupied_prefix = allocator.allocate_extended(6).unwrap();
         manager

@@ -27,7 +27,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::{
     channel_manager::{
-        ChannelManager, CustomJobStage, JDC_LOCAL_PREFIX_BYTES, JDC_MAX_CHANNELS,
+        ChannelManager, CustomJobStage, JDC_LOCAL_PREFIX_BYTES, JDC_MAX_CHANNELS, JDC_RANDOM_BYTES,
         downstream_message_handler::RouteMessageTo,
     },
     error::{self, Action, JDCError, JDCErrorKind},
@@ -173,6 +173,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
             Vec::new(),
             total_len as u8,
             JDC_MAX_CHANNELS,
+            JDC_RANDOM_BYTES,
             stratum_apps::utils::extranonce_allocator_seed(),
         )
         .map_err(|e| {
@@ -425,6 +426,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                         Vec::new(),
                         full_extranonce_size as u8,
                         JDC_MAX_CHANNELS,
+                        JDC_RANDOM_BYTES,
                         stratum_apps::utils::extranonce_allocator_seed(),
                     ) {
                         Ok(e) => e,

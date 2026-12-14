@@ -2,7 +2,8 @@ use crate::{
     error::{self, TproxyError, TproxyErrorKind, TproxyResult},
     sv2::channel_manager::{
         AGGREGATED_TPROXY_LOCAL_PREFIX_BYTES, AGGREGATED_TPROXY_MAX_CHANNELS, ChannelManager,
-        NON_AGGREGATED_TPROXY_MAX_CHANNELS, PendingChannelRequest, max_target::UpstreamMaxTarget,
+        NON_AGGREGATED_TPROXY_MAX_CHANNELS, PendingChannelRequest, TPROXY_RANDOM_BYTES,
+        max_target::UpstreamMaxTarget,
     },
     utils::{AGGREGATED_CHANNEL_ID, AggregatedState, aggregated_upstream_user_identity},
 };
@@ -172,6 +173,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                     vec![0u8; local_prefix_padding_len],
                     full_extranonce_size,
                     AGGREGATED_TPROXY_MAX_CHANNELS,
+                    TPROXY_RANDOM_BYTES,
                     stratum_apps::utils::extranonce_allocator_seed(),
                 )
                 .map_err(|e| {
@@ -344,6 +346,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                         vec![0u8; local_prefix_padding_len],
                         full_extranonce_size,
                         NON_AGGREGATED_TPROXY_MAX_CHANNELS,
+                        TPROXY_RANDOM_BYTES,
                         stratum_apps::utils::extranonce_allocator_seed(),
                     )
                     .map_err(|e| {
