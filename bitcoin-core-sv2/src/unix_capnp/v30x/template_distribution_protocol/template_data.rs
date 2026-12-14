@@ -261,6 +261,7 @@ impl TemplateData {
         let solution_block_hash = solution_block.block_hash().to_string();
         let solution_block_path = path_dir.join(format!("{solution_block_hash}.dat"));
 
+        std::fs::create_dir_all(path_dir).map_err(TemplateDataError::FailedToWriteSolution)?;
         File::create(&solution_block_path)
             .and_then(|mut file| file.write_all(&solution_block_bytes))
             .map_err(TemplateDataError::FailedToWriteSolution)?;
