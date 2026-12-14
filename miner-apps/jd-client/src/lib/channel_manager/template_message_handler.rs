@@ -15,7 +15,7 @@ use stratum_apps::stratum_core::{
     parsers_sv2::Tlv,
     template_distribution_sv2::{SetNewPrevHashOwned as SetNewPrevHashTdpOwned, *},
 };
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, warn};
 
 use crate::{
     channel_manager::{ChannelManager, CustomJob, CustomJobStage, WaitingWork},
@@ -42,7 +42,7 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
         msg: NewTemplateOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        info!("Received: {}", msg);
+        debug!("Received: {}", msg);
 
         // JDC hands the template out with the outputs it holds now: they go in the downstream jobs
         // built below, and every job built from the template later, downstream or upstream, pays
@@ -90,7 +90,7 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
                     group_channel
                         .on_new_template(msg.clone(), coinbase_outputs.clone())
                         .map_err(|e| {
-                            tracing::error!("Error while adding template to group channel: {e:?}");
+                            error!(error = ?e, "Failed to add template to group channel");
                             JDCError::shutdown(e)
                         })?;
 
@@ -119,7 +119,9 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
                 messages.push(
                     (
                         downstream_id,
-                        MiningOwned::NewExtendedMiningJob(group_channel_job.get_job_message().clone()),
+                        MiningOwned::NewExtendedMiningJob(
+                            group_channel_job.get_job_message().clone(),
+                        ),
                     )
                         .into(),
                 );
@@ -138,8 +140,10 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
                         standard_channel
                             .on_group_channel_job(group_channel_job.clone())
                             .map_err(|e| {
-                                tracing::error!(
-                                    "Error while adding group channel job to standard channel: {channel_id:?} {e:?}"
+                                error!(
+                                    channel_id,
+                                    error = ?e,
+                                    "Failed to add group channel job to standard channel"
                                 );
                                 JDCError::shutdown(e)
                             })?;
@@ -147,8 +151,10 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
                         standard_channel
                             .on_new_template(msg.clone(), coinbase_outputs.clone())
                             .map_err(|e| {
-                                tracing::error!(
-                                    "Error while adding template to standard channel: {channel_id:?} {e:?}"
+                                error!(
+                                    channel_id,
+                                    error = ?e,
+                                    "Failed to add template to standard channel"
                                 );
                                 JDCError::shutdown(e)
                             })?;
@@ -199,8 +205,10 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
                     extended_channel
                         .on_group_channel_job(group_channel_job.clone())
                         .map_err(|e| {
-                            tracing::error!(
-                                "Error while adding group channel job to extended channel: {channel_id:?} {e:?}"
+                            error!(
+                                channel_id,
+                                error = ?e,
+                                "Failed to add group channel job to extended channel"
                             );
                             JDCError::shutdown(e)
                         })?;
@@ -215,7 +223,7 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
 
         for message in messages {
             if let Err(e) = message.forward(&self.channel_manager_io).await {
-                tracing::error!("Failed to forward message {e:?}");
+                debug!(error = ?e, "Failed to forward message (channel closed)");
             }
         }
 
@@ -250,7 +258,7 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
         msg: RequestTransactionDataSuccessOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        info!("Received: {}", msg);
+        debug!("Received: {}", msg);
 
         // Only the answer for a template whose transaction data JDC requested and has not
         // received yet is acted on, and taking the template out makes a duplicate answer one JDC
@@ -278,7 +286,7 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
         msg: SetNewPrevHashTdpOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        info!("Received: {}", msg);
+        debug!("Received: {}", msg);
 
         // A prevhash naming the template the chain tip already activated is that chain tip again:
         // everything it would change, the first one changed.
@@ -402,8 +410,9 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
                     group_channel
                         .on_set_new_prev_hash(msg.clone())
                         .map_err(|e| {
-                            tracing::error!(
-                                "Error while adding new prev hash to group channel: {e:?}"
+                            warn!(
+                                error = ?e,
+                                "Failed to apply previous block hash to group channel"
                             );
                             JDCError::fallback(e)
                         })?;
@@ -454,8 +463,10 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
                     standard_channel
                         .on_set_new_prev_hash(msg.clone())
                         .map_err(|e| {
-                            tracing::error!(
-                                "Error while adding new prev hash to standard channel: {channel_id:?} {e:?}"
+                            warn!(
+                                channel_id,
+                                error = ?e,
+                                "Failed to apply previous block hash to standard channel"
                             );
                             JDCError::fallback(e)
                         })?;
@@ -492,8 +503,9 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
                     extended_channel
                         .on_set_new_prev_hash(msg.clone())
                         .map_err(|e| {
-                            tracing::error!(
-                                "Error while adding new prev hash to extended channel: {e:?}"
+                            warn!(
+                                error = ?e,
+                                "Failed to apply previous block hash to extended channel"
                             );
                             JDCError::fallback(e)
                         })
@@ -507,7 +519,7 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
 
         for message in messages {
             if let Err(e) = message.forward(&self.channel_manager_io).await {
-                tracing::error!("Failed to forward message {e:?}");
+                debug!(error = ?e, "Failed to forward message (channel closed)");
             }
         }
 

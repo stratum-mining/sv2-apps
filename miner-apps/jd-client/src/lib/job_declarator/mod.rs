@@ -21,7 +21,7 @@ use stratum_apps::{
     },
 };
 use tokio::net::TcpStream;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, warn};
 
 use crate::{
     error::{self, Action, JDCError, JDCErrorKind, JDCResult, LoopControl},
@@ -139,14 +139,16 @@ impl JobDeclarator {
         let candidate_addrs = resolve_host(&upstream_entry.jds_host, upstream_entry.jds_port)
             .await
             .map_err(|e| {
-                error!(
-                    "Failed to resolve JDS address {}:{}: {e}",
-                    upstream_entry.jds_host, upstream_entry.jds_port
+                warn!(
+                    host = %upstream_entry.jds_host,
+                    port = upstream_entry.jds_port,
+                    error = %e,
+                    "Failed to resolve JDS address"
                 );
                 JDCError::fallback(JDCErrorKind::NetworkHelpersError(e.into()))
             })?;
 
-        info!("Connecting to JD Server at {candidate_addrs:?}");
+        debug!(?candidate_addrs, "Connecting to JDS");
         // Each resolved address gets an attempt, so a JD Server that publishes both an IPv6 and
         // an IPv4 address is still reachable when only one of the two accepts connections.
         let stream = tokio::time::timeout(
@@ -157,12 +159,12 @@ impl JobDeclarator {
         .map_err(JDCError::fallback)?
         .map_err(JDCError::fallback)?;
         let addr = stream.peer_addr().map_err(JDCError::fallback)?;
-        info!("Connection established with JD Server at {addr} in mode: {mode:?}");
+        debug!(%addr, ?mode, "Connection established with JDS");
 
         let (noise_stream_reader, noise_stream_writer) = tokio::select! {
             biased;
             _ = cancellation_token.cancelled() => {
-                info!("Shutdown received during handshake, dropping connection");
+                debug!("Shutdown received during handshake, dropping connection");
                 return Err(JDCError::shutdown(JDCErrorKind::CouldNotInitiateSystem));
             }
             result = connect_with_noise(stream, upstream_entry.authority_pubkey) => {
@@ -220,11 +222,11 @@ impl JobDeclarator {
                 tokio::select! {
                     biased;
                     _ = cancellation_token.cancelled() => {
-                        info!("Job Declarator: received shutdown signal");
+                        debug!("Job Declarator received shutdown signal");
                         break;
                     }
                     _ = fallback_token.cancelled() => {
-                        info!("Job Declarator: fallback triggered");
+                        debug!("Job Declarator received fallback signal");
                         break;
                     }
                     received = self.job_declarator_io.jds_receiver.recv() => {
@@ -256,7 +258,7 @@ impl JobDeclarator {
                 }
             }
             self.job_declarator_io.close();
-            warn!("JobDeclarator: unified message loop exited.");
+            debug!("Job Declarator message loop exited");
         }));
     }
 
@@ -266,17 +268,17 @@ impl JobDeclarator {
     /// - Waits for and validates server response.
     /// - Completes SV2 protocol handshake.
     pub async fn setup_connection(&mut self) -> JDCResult<(), error::JobDeclarator> {
-        info!("Sending SetupConnection to JDS at {}", self.socket_address);
+        debug!(socket_address = %self.socket_address, "Sending SetupConnection to JDS");
 
         let setup_connection = get_setup_connection_message_jds(&self.socket_address, &self.mode);
         let sv2_frame = OutboundFrame::from_message(Message::Common(setup_connection.into()))
             .map_err(|e| {
-                error!(error=?e, "Failed to serialize SetupConnection message.");
+                error!(error = ?e, "Failed to serialize SetupConnection message");
                 JDCError::shutdown(e)
             })?;
 
         if let Err(e) = self.job_declarator_io.jds_sender.send(sv2_frame).await {
-            error!(error=?e, "Failed to send SetupConnection frame.");
+            debug!(error = ?e, "Failed to forward message (channel closed)");
             return Err(JDCError::fallback(JDCErrorKind::ChannelErrorSender));
         }
         debug!("SetupConnection frame sent successfully.");
@@ -287,7 +289,7 @@ impl JobDeclarator {
             .recv()
             .await
             .map_err(|e| {
-                error!(error=?e, "No handshake response received from Job declarator.");
+                warn!(error = ?e, "No handshake response received from JDS");
                 JDCError::fallback(JDCErrorKind::ChannelErrorSender)
             })?;
 
@@ -312,7 +314,7 @@ impl JobDeclarator {
         self.handle_common_message_frame_from_server(None, header, incoming.payload())
             .await?;
 
-        info!("Job declarator: SV2 handshake completed successfully.");
+        debug!("JDS handshake completed successfully");
         Ok(())
     }
 
@@ -332,12 +334,12 @@ impl JobDeclarator {
                     .send(sv2_frame)
                     .await
                     .map_err(|e| {
-                        error!("Failed to send message to outbound channel: {:?}", e);
+                        debug!(error = ?e, "Failed to forward message (channel closed)");
                         JDCError::fallback(JDCErrorKind::ChannelErrorSender)
                     })?;
             }
             Err(e) => {
-                warn!("Channel manager receiver closed or errored: {:?}", e);
+                debug!(error = ?e, "Channel manager receiver closed");
             }
         }
         Ok(())
@@ -362,7 +364,7 @@ impl JobDeclarator {
 
         match protocol_message_type(extension_type, message_type) {
             MessageType::Common => {
-                info!(ext_type = ?extension_type, msg_type = ?message_type, "Handling common message from Upstream.");
+                debug!(ext_type = ?extension_type, msg_type = ?message_type, "Handling common message from JDS");
                 self.handle_common_message_frame_from_server(None, header, sv2_frame.payload())
                     .await?;
             }
@@ -375,12 +377,15 @@ impl JobDeclarator {
                     .send(message)
                     .await
                     .map_err(|e| {
-                        error!(error=?e, "Failed to send Job declaration message to channel manager.");
+                        debug!(error = ?e, "Failed to forward message (channel closed)");
                         JDCError::shutdown(JDCErrorKind::ChannelErrorSender)
                     })?;
             }
             _ => {
-                warn!("Received unsupported message type from Job declarator: {message_type}");
+                debug!(
+                    message_type,
+                    extension_type, "Received unsupported message type from JDS"
+                );
             }
         }
 

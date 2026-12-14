@@ -23,6 +23,7 @@ All types of contributions are encouraged and valued. See the [Table of Contents
   - [Contribution workflow](#contribution-workflow)
   - [Companion PRs for stratum changes](#companion-prs-for-stratum-changes)
   - [Monitoring API Schema](#monitoring-api-schema)
+  - [Logging](#logging)
   - [Your First Code Contribution](#your-first-code-contribution)
   
 
@@ -224,6 +225,27 @@ Public API exposure includes, but is not limited to:
 For crates that are already `1.0.0` or above, an incompatible version bump means a MAJOR bump. For `0.x.y` crates, an incompatible version bump usually means a MINOR bump, for example `0.2.3 -> 0.3.0`.
 
 On every global release, a github issue (titled "version bumps for `x.y.z`" or similar) is used to keep track of all crate version bumps. If a PR is bumping some crate version, the PR author should take note on the corresponding issue.
+
+### Logging
+
+Logs are layered so each level adds information without repeating the level above it. New log lines default to `DEBUG` unless they earn another level.
+
+#### Levels
+
+- **`ERROR`**: Unrecoverable failures or broken invariants where the component cannot continue. Never for single-client drops, routine disconnects, or clean shutdowns.
+- **`WARN`**: Degraded operation or actionable issues — unreachable dependencies, fallback, approaching limits, or peer misbehavior/rejections (e.g. low-difficulty/duplicate shares, unsupported extensions, share flooding).
+- **`INFO`**: Operator-level view that the component is working — startup/mode, listeners, handshakes, channel opens, block found, stale-tip rejections, and fallback or shutdown once per component (not per client). Keep recurring work events (jobs, shares) at `INFO` only where volume stays readable; in high-fan-out services serving many clients, move them to `DEBUG`.
+- **`DEBUG`**: External protocol boundary and decisions — each decoded message once at the wire boundary (`Received from / Sending to <peer>`), validation, vardiff, queueing/skip reasons, share acks, and one `"stopped"` line per component on teardown.
+- **`TRACE`**: Internal plumbing — inter-component hops (`Sender -> receiver: ...`), single-line frame header summaries (extension, message type, payload length) instead of `Debug` dumps, and I/O task or internal-channel lifecycle.
+
+Log a failure once at the site that handles it (propagating sites and routine non-final retries stay at `DEBUG`). Do not model routine disconnects or teardown as errors just to exit a loop. On ties, pick the lower level.
+
+#### Style
+
+- Name peers/channels by protocol role (`SV2 server`, `SV1 client`, `SV2 channel`, `JDS`, `JDC`, `TP`), not Rust internals or generic `upstream`/`downstream`. Write `previous block hash`, `channel`/`channel_id`, and `sequence_number` (not `prevhash`, `ch`, `seq`).
+- Default to structured `key=value` fields (always on `ERROR`/`WARN` and error values: `error = %e` for display, `error = ?e` for debug); short readable scalars (worker name, address, channel ID, signal) may sit inline in narrative sentences.
+- Print SV2 messages with `{}` (never `{:?}`). Never log credentials/passwords (e.g. inbound SV1 `mining.authorize`).
+- Phrase `INFO`/`WARN` with context, outcome, and plain reason (plus action or consequence on `WARN`).
 
 ### Your First Code Contribution
 >In order to contribute, a basic learning about git and github is needed. If you're not familiar with them, have a look at https://docs.github.com/en/get-started/start-your-journey/git-and-github-learning-resources to dig into and learn how to use them.

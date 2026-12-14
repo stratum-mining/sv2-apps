@@ -8,6 +8,7 @@ use crate::{
         downstream::{DownstreamData, Sv1ServerEvent},
         sv1_server::sv1_difficulty,
     },
+    utils::channel_label,
 };
 
 use stratum_apps::{
@@ -15,13 +16,16 @@ use stratum_apps::{
         bitcoin::Target,
         channels_sv2::{
             Vardiff,
-            target::{hash_rate_from_target, hash_rate_to_target},
+            target::{bytes_to_hex, hash_rate_from_target, hash_rate_to_target},
         },
         mining_sv2::SetTargetOwned,
     },
-    utils::types::{ChannelId, DownstreamId, Hashrate},
+    utils::{
+        log_format::format_hashrate,
+        types::{ChannelId, DownstreamId, Hashrate},
+    },
 };
-use tracing::{debug, error, info, trace, warn};
+use tracing::{debug, error, trace, warn};
 
 enum AggregatedSnapshot {
     /// Aggregate hashrate and minimum target of all downstreams with an open channel.
@@ -42,12 +46,9 @@ impl Sv1Server {
     /// This method implements the SV1 server's variable difficulty logic for all downstreams.
     /// Every 60 seconds, this method updates the difficulty state for each downstream.
     pub(super) async fn spawn_vardiff_loop(self: Arc<Self>) -> TproxyResult<(), error::Sv1Server> {
-        info!("Variable difficulty adjustment enabled - starting vardiff loop");
-
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
         loop {
             ticker.tick().await;
-            info!("Starting vardiff loop for downstreams");
 
             self.handle_vardiff_updates().await?;
         }
@@ -63,7 +64,6 @@ impl Sv1Server {
         let mut updates = Vec::new();
 
         self.vardiff.try_for_each_mut(|downstream_id, vardiff_state| {
-            debug!("Updating vardiff for downstream_id: {}", downstream_id);
             let (channel_id, hashrate, target) = match self
                 .with_registered_downstream(downstream_id, |downstream| {
                     downstream
@@ -86,10 +86,7 @@ impl Sv1Server {
             let Some(channel_id) = channel_id else {
                 // Upstream channel closure and downstream cleanup are asynchronous. A vardiff
                 // snapshot may briefly retain the downstream after its channel was cleared.
-                debug!(
-                    "Skipping vardiff update for downstream_id {} without an active channel",
-                    downstream_id
-                );
+                debug!("Skipping vardiff for SV1 client {downstream_id}: its SV2 channel is closed");
                 return Ok(());
             };
             let new_hashrate_opt =
@@ -106,8 +103,11 @@ impl Sv1Server {
                     ) {
                         Ok(target) => target,
                         Err(e) => {
-                            error!(
-                                "Failed to calculate target for downstream {downstream_id} hashrate {new_hashrate}: {e:?}; skipping vardiff update"
+                            warn!(
+                                downstream_id,
+                                hashrate = new_hashrate,
+                                error = ?e,
+                                "Failed to calculate target from hashrate (skipping vardiff update)"
                             );
                             return Ok(());
                         }
@@ -127,6 +127,11 @@ impl Sv1Server {
                         }
                         return Err(e);
                     }
+                    debug!(
+                        "Vardiff: SV1 client {downstream_id} hashrate estimate {} -> {}",
+                        format_hashrate(hashrate),
+                        format_hashrate(new_hashrate)
+                    );
                     updates.push((downstream_id, channel_id, new_target, new_hashrate));
                 }
                 Ok(None) => {
@@ -147,7 +152,11 @@ impl Sv1Server {
                 Err(e) => {
                     // A vardiff failure for one downstream should not take down the
                     // proxy; skip this downstream's update.
-                    error!("Failed to update vardiff for downstream {downstream_id}: {e:?}; skipping");
+                    warn!(
+                        downstream_id,
+                        error = ?e,
+                        "Failed to update vardiff for downstream (skipping)"
+                    );
                 }
             }
             Ok(())
@@ -169,9 +178,10 @@ impl Sv1Server {
                 if !matches!(e.action, Action::Disconnect(_)) {
                     return Err(e);
                 }
-                warn!(
-                    "Failed to send mining.set_difficulty to downstream {downstream_id}: {:?}; skipping (likely disconnected)",
-                    e.kind
+                debug!(
+                    downstream_id,
+                    error = ?e.kind,
+                    "Failed to send mining.set_difficulty to downstream (downstream disconnecting)"
                 );
             }
         }
@@ -242,7 +252,7 @@ impl Sv1Server {
             .send((MiningOwned::UpdateChannel(update_channel), None))
             .await
             .map_err(|e| {
-                error!("Failed to send aggregated UpdateChannel: {:?}", e);
+                error!(error = ?e, "Failed to send aggregated UpdateChannel to channel manager");
                 TproxyError::shutdown(TproxyErrorKind::ChannelErrorSender)
             })
     }
@@ -269,8 +279,9 @@ impl Sv1Server {
                 .await
                 .map_err(|e| {
                     error!(
-                        "Failed to send UpdateChannel for downstream {}: {:?}",
-                        downstream_id, e
+                        downstream_id,
+                        error = ?e,
+                        "Failed to send UpdateChannel to channel manager"
                     );
                     TproxyError::shutdown(TproxyErrorKind::ChannelErrorSender)
                 })?;
@@ -299,7 +310,7 @@ impl Sv1Server {
 
             let Some(hashrate) = hashrate else {
                 trace!(
-                    "Excluding downstream {downstream_id} from aggregated UpdateChannel: channel is not open"
+                    "Vardiff: SV1 client {downstream_id} left out of the aggregated UpdateChannel, its SV2 channel is not open"
                 );
                 return Ok(());
             };
@@ -312,8 +323,11 @@ impl Sv1Server {
             let target = match hash_rate_to_target(hashrate as f64, shares_per_minute) {
                 Ok(target) => target,
                 Err(e) => {
-                    error!(
-                        "Failed to calculate exact target for downstream {downstream_id} hashrate {hashrate}: {e:?}; excluding from aggregated UpdateChannel"
+                    warn!(
+                        downstream_id,
+                        hashrate,
+                        error = ?e,
+                        "Failed to calculate exact target from hashrate (excluding from aggregated UpdateChannel)"
                     );
                     return Ok(());
                 }
@@ -357,9 +371,10 @@ impl Sv1Server {
         set_target: SetTargetOwned,
     ) -> TproxyResult<(), error::Sv1Server> {
         let upstream_target = Target::from_le_bytes(set_target.target.to_array());
-        debug!(
-            "Received SetTarget for channel {}: upstream_target = {}",
-            set_target.channel_id, upstream_target
+        trace!(
+            "Channel manager -> SV1 server: SetTarget for {}, target {}",
+            channel_label(set_target.channel_id),
+            bytes_to_hex(&upstream_target.to_be_bytes())
         );
         // With vardiff disabled the upstream sets the miners' difficulty, so the hashrate reported
         // for them is the one its target implies.
@@ -390,7 +405,10 @@ impl Sv1Server {
             })?;
         } else {
             let Some(downstream_id) = self.channel_owner(set_target.channel_id) else {
-                warn!("No downstream found for channel {}", set_target.channel_id);
+                debug!(
+                    channel_id = set_target.channel_id,
+                    "No downstream found for channel on SetTarget"
+                );
                 return Ok(());
             };
             if let Err(e) = self.with_registered_downstream(downstream_id, |downstream| {
@@ -400,7 +418,10 @@ impl Sv1Server {
                     .map_err(TproxyError::shutdown)
             }) {
                 if matches!(e.kind, TproxyErrorKind::DownstreamNotPresent(_)) {
-                    warn!("No downstream found for downstream_id {}", downstream_id);
+                    debug!(
+                        downstream_id,
+                        "No downstream found for downstream ID on SetTarget"
+                    );
                     return Ok(());
                 }
                 return Err(e);
@@ -457,8 +478,11 @@ impl Sv1Server {
                     let difficulty = match sv1_difficulty(target) {
                         Ok(difficulty) => difficulty,
                         Err(e) => {
-                            error!(
-                                "Failed to build mining.set_difficulty for downstream {downstream_id} from target {target}: {e:?}; keeping its current difficulty"
+                            warn!(
+                                downstream_id,
+                                target = %target,
+                                error = ?e,
+                                "Failed to build mining.set_difficulty from target (keeping current difficulty)"
                             );
                             return None;
                         }
@@ -467,7 +491,9 @@ impl Sv1Server {
                         return None;
                     }
                     trace!(
-                        "Queueing mining.set_difficulty for downstream {downstream_id}: target {target}, upstream target {upstream_target}"
+                        "SV1 server -> SV1 client {downstream_id}: mining.set_difficulty queued, target {}, SV2 channel target {}",
+                        bytes_to_hex(&target.to_be_bytes()),
+                        bytes_to_hex(&upstream_target.to_be_bytes())
                     );
                     data.advertised_target = Some(difficulty.target);
                     Some(difficulty)
@@ -496,7 +522,7 @@ impl Sv1Server {
         match hash_rate_from_target(target.to_le_bytes().into(), self.shares_per_minute as f64) {
             Ok(hashrate) => Some(hashrate as Hashrate),
             Err(e) => {
-                warn!("Failed to derive hashrate from upstream target {target}: {e:?}");
+                warn!(target = %target, error = ?e, "Failed to derive hashrate from upstream target");
                 None
             }
         }
@@ -541,8 +567,8 @@ impl Sv1Server {
             .await
             .map_err(|e| {
                 error!(
-                    "Failed to send UpdateChannel after downstream state change: {:?}",
-                    e
+                    error = ?e,
+                    "Failed to send UpdateChannel after downstream state change"
                 );
                 TproxyError::shutdown(TproxyErrorKind::ChannelErrorSender)
             })
