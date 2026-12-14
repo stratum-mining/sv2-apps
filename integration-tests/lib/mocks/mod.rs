@@ -272,6 +272,18 @@ mod tests {
     }
 
     #[tokio::test]
+    #[should_panic(expected = "the Noise handshake failed: Invalid Certificate")]
+    async fn client_rejects_a_certificate_from_another_authority() {
+        let address = get_available_address();
+        let _server = MockServer::new(address, None).await;
+        let wrong_authority: stratum_apps::key_utils::Secp256k1PublicKey =
+            "9bDuixKmZqAJnrmP746n8zU1wyAQRrus7th9dxnkPg6RzQvCnan"
+                .parse()
+                .unwrap();
+        MockClient::new_with_authority(address, None, wrong_authority).await;
+    }
+
+    #[tokio::test]
     async fn server_refuses_an_unsupported_protocol_or_version() {
         let address = get_available_address();
         let _server = MockServer::new(address, mining()).await;
