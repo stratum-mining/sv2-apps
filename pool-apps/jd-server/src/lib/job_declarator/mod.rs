@@ -36,7 +36,7 @@ use stratum_apps::{
         parsers_sv2::{JobDeclarationOwned, Tlv},
     },
     sync::SharedMap,
-    task_manager::TaskManager,
+    task_manager::ChildTaskManager,
     utils::types::{DownstreamId, JdToken},
 };
 use tokio::net::TcpListener;
@@ -153,7 +153,7 @@ impl JobDeclarator {
         engine: Arc<dyn JobValidationEngine>,
         cancellation_token: CancellationToken,
         coinbase_reward_script: CoinbaseRewardScript,
-        task_manager: Arc<TaskManager>,
+        task_manager: ChildTaskManager,
     ) -> Result<Self, JDSErrorKind> {
         let (job_declarator_sender, job_declarator_receiver) =
             unbounded::<DownstreamJobDeclarationMessage>();
@@ -166,7 +166,7 @@ impl JobDeclarator {
             downstream_client_senders: SharedMap::new(),
         });
 
-        let token_manager = TokenManager::new(cancellation_token, Arc::clone(&task_manager));
+        let token_manager = TokenManager::new(cancellation_token, task_manager.clone());
 
         Ok(Self {
             token_manager,
@@ -220,15 +220,14 @@ impl JobDeclarator {
         self,
         credentials: ResponderCredentials,
         listening_address: SocketAddr,
-        task_manager: Arc<TaskManager>,
+        task_manager: ChildTaskManager,
         cancellation_token: CancellationToken,
         supported_extensions: Vec<u16>,
         required_extensions: Vec<u16>,
     ) -> JDSResult<(), error::JobDeclarator> {
         info!("Starting downstream server at {listening_address}");
-        let (static_public_key, certificate) = credentials.check().await.map_err(|e| {
-            JDSError::shutdown(crate::error::JDSErrorKind::InvalidConfig(e.to_string()))
-        })?;
+        let (static_public_key, certificate) =
+            credentials.check().await.map_err(JDSError::shutdown)?;
         info!(
             static_public_key = %static_public_key,
             not_valid_after = certificate.not_valid_after(),
@@ -353,7 +352,7 @@ impl JobDeclarator {
     pub async fn start(
         mut self,
         cancellation_token: CancellationToken,
-        task_manager: Arc<TaskManager>,
+        task_manager: ChildTaskManager,
     ) -> JDSResult<(), error::JobDeclarator> {
         task_manager.spawn(async move {
             loop {
@@ -585,6 +584,7 @@ mod tests {
                 PushSolutionOwned,
             },
         },
+        task_manager::TaskManager,
         utils::types::RequestId,
     };
 
@@ -700,7 +700,7 @@ mod tests {
                 "addr(tb1qa0sm0hxzj0x25rh8gw5xlzwlsfvvyz8u96w3p8)",
             )
             .unwrap(),
-            Arc::new(TaskManager::default()),
+            ChildTaskManager::default(),
         )
         .await
         .unwrap()
@@ -1159,9 +1159,9 @@ mod tests {
         jd.downstream_clients.insert(0, Downstream::disconnected(0));
 
         let cancellation_token = CancellationToken::new();
-        let task_manager = Arc::new(TaskManager::default());
+        let task_manager = TaskManager::default();
         jd.clone()
-            .start(cancellation_token.clone(), task_manager.clone())
+            .start(cancellation_token.clone(), task_manager.child())
             .await
             .unwrap();
 
@@ -1206,7 +1206,7 @@ mod tests {
             JobDeclarationOwned::DeclareMiningJobSuccess(m) if m.request_id == 7
         ));
         assert!(
-            task_manager.join_or_abort(wait).await,
+            task_manager.finish().await,
             "the loop did not exit after shutdown"
         );
         assert!(client_inbox.is_empty());
@@ -1219,7 +1219,7 @@ mod tests {
         let jd = new_test_job_declarator(Arc::new(CountingEngine::default())).await;
         let cancellation_token = CancellationToken::new();
         jd.clone()
-            .start(cancellation_token.clone(), Arc::new(TaskManager::default()))
+            .start(cancellation_token.clone(), ChildTaskManager::default())
             .await
             .unwrap();
 
@@ -1249,7 +1249,7 @@ mod tests {
         jd.downstream_clients.insert(0, Downstream::disconnected(0));
         let token = jd.token_manager.allocate(0, "farm_01".to_string());
         jd.clone()
-            .start(CancellationToken::new(), Arc::new(TaskManager::default()))
+            .start(CancellationToken::new(), ChildTaskManager::default())
             .await
             .unwrap();
 

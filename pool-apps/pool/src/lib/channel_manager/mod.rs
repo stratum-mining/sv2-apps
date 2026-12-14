@@ -36,7 +36,7 @@ use stratum_apps::{
         template_distribution_sv2::{NewTemplateOwned, SetNewPrevHashOwned},
     },
     sync::{SharedLock, SharedMap},
-    task_manager::TaskManager,
+    task_manager::ChildTaskManager,
     utils::types::{
         ChannelId, DownstreamId, SHARE_ACKNOWLEDGMENT_PERIOD, SharesPerMinute, VardiffKey,
     },
@@ -162,7 +162,7 @@ impl ChannelManager {
                 LoopControl::Continue
             }
             Action::Shutdown => {
-                warn!(error_kind = ?e.kind, "{context} requested shutdown");
+                warn!(error_kind = ?e.kind, "{context} requested to stop mining");
                 cancellation_token.cancel();
                 LoopControl::Break
             }
@@ -288,7 +288,7 @@ impl ChannelManager {
         self,
         credentials: ResponderCredentials,
         listening_address: SocketAddr,
-        task_manager: Arc<TaskManager>,
+        task_manager: ChildTaskManager,
         cancellation_token: CancellationToken,
         channel_manager_sender: Sender<(DownstreamId, MiningOwned, Option<Vec<Tlv>>)>,
     ) -> PoolResult<(), error::ChannelManager> {
@@ -299,9 +299,8 @@ impl ChannelManager {
         // propagate. Everything after this point (waiting for the first template, then accepting)
         // runs in a background task, so bootstrap is never held hostage by the Template Provider.
         info!("Starting downstream server at {listening_address}");
-        let (static_public_key, certificate) = credentials.check().await.map_err(|e| {
-            PoolError::shutdown(crate::error::PoolErrorKind::Configuration(e.to_string()))
-        })?;
+        let (static_public_key, certificate) =
+            credentials.check().await.map_err(PoolError::shutdown)?;
         info!(
             static_public_key = %static_public_key,
             not_valid_after = certificate.not_valid_after(),
@@ -468,7 +467,7 @@ impl ChannelManager {
     pub async fn start(
         self,
         cancellation_token: CancellationToken,
-        task_manager: Arc<TaskManager>,
+        task_manager: ChildTaskManager,
         coinbase_outputs: Vec<TxOut>,
     ) -> PoolResult<(), error::ChannelManager> {
         self.coinbase_output_constraints(coinbase_outputs).await?;
@@ -906,6 +905,7 @@ mod tests {
             },
             template_distribution_sv2::{NewTemplateOwned, SetNewPrevHashOwned},
         },
+        task_manager::TaskManager,
         tp_type::TemplateProviderType,
     };
 
@@ -915,7 +915,7 @@ mod tests {
     struct Running {
         manager: ChannelManager,
         cancellation_token: CancellationToken,
-        task_manager: Arc<TaskManager>,
+        task_manager: TaskManager,
         from_template_provider: Sender<TemplateDistributionOwned>,
         // Kept so the channel the downstreams send on stays open.
         _from_downstreams: Sender<(DownstreamId, MiningOwned, Option<Vec<Tlv>>)>,
@@ -1142,12 +1142,12 @@ mod tests {
             .insert(1, downstream_sender);
 
         let cancellation_token = CancellationToken::new();
-        let task_manager = Arc::new(TaskManager::default());
+        let task_manager = TaskManager::default();
         manager
             .clone()
             .start(
                 cancellation_token.clone(),
-                task_manager.clone(),
+                task_manager.child(),
                 coinbase_outputs,
             )
             .await
@@ -1297,7 +1297,7 @@ mod tests {
             MiningOwned::SetCustomMiningJobError(m) if m.request_id == 7
         ));
         assert!(
-            running.task_manager.join_or_abort(WAIT).await,
+            running.task_manager.finish().await,
             "the loop did not exit after shutdown"
         );
     }

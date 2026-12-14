@@ -169,6 +169,24 @@ cd pool-apps/pool
 cargo run -- -c config-examples/pool-config-hosted-sv2-tp-example.toml
 ```
 
+### Running Without Mining
+
+Pool runs until it is told to stop. Besides that, only an error in its configuration ends it: one
+that cannot be loaded, server keys that fail their check at startup, a `[jds]` section without
+`BitcoinCoreIpc`, a Bitcoin Core data directory that cannot be worked out, or a monitoring address
+that cannot be bound.
+
+- While the Template Provider cannot be reached, at startup or after it was lost, Pool runs without
+  mining: its downstream port is closed, and so is the one of its Job Declaration Server, so that
+  miners and Job Declaration clients can go elsewhere. Once the Template Provider is back Pool mines
+  again, on the same addresses.
+- Any other error Pool cannot go on from, such as a downstream port that cannot be opened, ends
+  mining in the same way: every client is disconnected, and Pool starts mining again.
+- Pool starts mining again no sooner than 10 seconds after the attempt that ended on the error
+  started.
+- The monitoring API, when an address is configured for it, answers the whole time. While Pool is
+  not mining it reports no clients.
+
 ## Solo Mining Mode
 
 The solo/donation payout mode is computed during runtime from the `user_identity` value of `OpenStandardMiningChannel`/`OpenExtendedMiningChannel`.

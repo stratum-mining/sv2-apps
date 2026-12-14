@@ -52,7 +52,7 @@ use stratum_apps::{
         },
     },
     sync::{SharedLock, SharedMap},
-    tp_type::BitcoinNetwork,
+    tp_type::{BitcoinNetwork, resolve_ipc_socket_path},
     utils::types::{DownstreamId, JdToken},
 };
 
@@ -357,39 +357,12 @@ impl BitcoinCoreIPCEngine {
         data_dir: Option<PathBuf>,
         cancellation_token: CancellationToken,
     ) -> Result<Self, JDSErrorKind> {
-        // Construct the Bitcoin Core Unix socket path
-        let unix_socket_path = {
-            let base_dir = match data_dir {
-                Some(dir) => dir,
-                None => {
-                    // Use OS default Bitcoin data directory
-                    let home = std::env::var("HOME").map_err(|e| {
-                        JDSErrorKind::BitcoinCoreIPC(format!("Cannot get HOME directory: {e}"))
-                    })?;
-
-                    #[cfg(target_os = "macos")]
-                    let base = PathBuf::from(home).join("Library/Application Support/Bitcoin");
-
-                    #[cfg(target_os = "linux")]
-                    let base = PathBuf::from(home).join(".bitcoin");
-
-                    #[cfg(not(any(target_os = "macos", target_os = "linux",)))]
-                    return Err(JDSErrorKind::BitcoinCoreIPC("Unsupported OS".to_string()));
-
-                    base
-                }
-            };
-
-            // Add network subdirectory if not mainnet
-            let socket_dir = match network {
-                BitcoinNetwork::Mainnet => base_dir,
-                BitcoinNetwork::Testnet4 => base_dir.join("testnet4"),
-                BitcoinNetwork::Signet => base_dir.join("signet"),
-                BitcoinNetwork::Regtest => base_dir.join("regtest"),
-            };
-
-            socket_dir.join("node.sock")
-        };
+        let unix_socket_path = resolve_ipc_socket_path(&network, data_dir).ok_or_else(|| {
+            JDSErrorKind::InvalidConfig(
+                "Could not determine Bitcoin data directory. Please set data_dir in config."
+                    .to_string(),
+            )
+        })?;
 
         // Create channel for communicating with BitcoinCoreSv2JDP
         let (request_sender, request_receiver) = async_channel::unbounded::<JdRequest>();

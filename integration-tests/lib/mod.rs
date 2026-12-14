@@ -44,6 +44,9 @@ macro_rules! shutdown_all {
 }
 
 const SHARES_PER_MINUTE: f32 = 120.0;
+// How long a Pool the harness starts waits before it starts mining again after an attempt that
+// ended on an error, instead of the 10 seconds of a deployment.
+const POOL_MINING_RESTART_FLOOR: Duration = Duration::from_secs(1);
 
 pub const POOL_COINBASE_REWARD_ADDRESS: &str = "tb1qa0sm0hxzj0x25rh8gw5xlzwlsfvvyz8u96w3p8";
 const POOL_COINBASE_REWARD_DESCRIPTOR: &str = "addr(tb1qa0sm0hxzj0x25rh8gw5xlzwlsfvvyz8u96w3p8)";
@@ -167,7 +170,7 @@ pub async fn start_pool(
         monitoring_cache_refresh_secs,
         None, // no JDS
     );
-    let pool = PoolSv2::new(config);
+    let pool = PoolSv2::new(config).with_mining_restart_floor(POOL_MINING_RESTART_FLOOR);
     let pool_clone = pool.clone();
     tokio::spawn(async move {
         _ = pool_clone.start().await;
@@ -411,7 +414,7 @@ pub async fn start_pool_with_jds(
         Some(JDSPartialConfig::new(jds_address)),
     );
 
-    let pool = PoolSv2::new(config);
+    let pool = PoolSv2::new(config).with_mining_restart_floor(POOL_MINING_RESTART_FLOOR);
     let pool_clone = pool.clone();
     tokio::spawn(async move {
         _ = pool_clone.start().await;

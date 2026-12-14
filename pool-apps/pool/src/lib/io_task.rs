@@ -1,11 +1,9 @@
-use std::sync::Arc;
-
 use async_channel::{Receiver, Sender};
 use stratum_apps::{
     bitcoin_core_sv2::CancellationToken,
     channel_utils::ReceiverCleanup,
     network_helpers::noise_stream::{NoiseTcpReadHalf, NoiseTcpWriteHalf},
-    task_manager::TaskManager,
+    task_manager::ChildTaskManager,
     utils::types::{InboundFrame, OutboundFrame},
 };
 use tracing::{Instrument as _, error, trace, warn};
@@ -14,7 +12,7 @@ use tracing::{Instrument as _, error, trace, warn};
 #[track_caller]
 #[cfg_attr(not(test), hotpath::measure)]
 pub fn spawn_io_tasks(
-    task_manager: Arc<TaskManager>,
+    task_manager: ChildTaskManager,
     mut reader: NoiseTcpReadHalf,
     mut writer: NoiseTcpWriteHalf,
     outbound_rx: Receiver<OutboundFrame>,

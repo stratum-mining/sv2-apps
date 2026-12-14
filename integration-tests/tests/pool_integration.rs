@@ -6,17 +6,24 @@ use stratum_apps::stratum_core::parsers_sv2::{
 // `PoolSv2` is a module that implements the Pool role in the Stratum V2 protocol.
 use integration_tests_sv2::{
     interceptor::{MessageDirection, ReplaceMessage},
-    mocks::{ClientSetupConnection, MockClient},
+    mocks::{ClientSetupConnection, MockClient, MockServer, ServerSetupConnection},
+    prometheus_metrics_assertions::MonitoringApi,
     template_provider::DifficultyLevel,
+    utils::{ABSENCE_WINDOW, get_available_address, wait_for_listener},
     *,
 };
-use stratum_apps::stratum_core::{
-    binary_sv2::Seq0255Owned,
-    common_messages_sv2::{Protocol, has_work_selection, *},
-    mining_sv2::*,
-    parsers_sv2::{self},
-    template_distribution_sv2::*,
+use std::time::Duration;
+use stratum_apps::{
+    monitoring::{HealthResponse, routes},
+    stratum_core::{
+        binary_sv2::Seq0255Owned,
+        common_messages_sv2::{Protocol, has_work_selection, *},
+        mining_sv2::*,
+        parsers_sv2::{self},
+        template_distribution_sv2::*,
+    },
 };
+use tokio::net::TcpStream;
 
 // This test starts a Template Provider and a Pool, and checks if they exchange the correct
 // messages upon connection.
@@ -1117,4 +1124,225 @@ async fn pool_require_standard_jobs_set_rejects_open_extended_mining_channel() {
     );
 
     pool.shutdown().await;
+}
+
+// A Pool whose Template Provider cannot be used keeps running and tries again, with its
+// monitoring API up and its downstream port closed. Once a Template Provider answers on that
+// address the Pool asks it for templates and opens its downstream port, without a restart. Here
+// the first server does not speak the Template Distribution Protocol, so it refuses each
+// `SetupConnection`.
+#[tokio::test]
+async fn pool_starts_mining_once_its_template_provider_answers() {
+    start_tracing();
+
+    let tp_addr = get_available_address();
+    let refusing = MockServer::new(
+        tp_addr,
+        Some(ServerSetupConnection::new([(Protocol::MiningProtocol, 0)])),
+    )
+    .await;
+    let (pool, pool_addr, monitoring_addr) =
+        start_pool(sv2_tp_config(tp_addr), vec![], vec![], true, 1).await;
+    let monitoring =
+        MonitoringApi::builder(monitoring_addr.expect("monitoring is enabled")).build();
+
+    // Two attempts, each of which is refused.
+    refusing.wait_for_close(0).await;
+    refusing.wait_for_close(1).await;
+    drop(refusing);
+    let health: HealthResponse = monitoring.fetch_typed(routes::HEALTH).await;
+    assert_eq!(
+        health.status, "ok",
+        "the monitoring API answers while the Pool has no Template Provider"
+    );
+    assert!(
+        TcpStream::connect(pool_addr).await.is_err(),
+        "the Pool accepts no downstream while it has no Template Provider"
+    );
+
+    let tp = MockServer::new(
+        tp_addr,
+        Some(ServerSetupConnection::new([(
+            Protocol::TemplateDistributionProtocol,
+            0,
+        )])),
+    )
+    .await;
+    tp.wait_for_message_type_and_clean_queue(0, MESSAGE_TYPE_COINBASE_OUTPUT_CONSTRAINTS)
+        .await;
+    tokio::task::spawn_blocking(move || {
+        wait_for_listener(
+            pool_addr,
+            Duration::from_secs(15),
+            "the Pool's downstream port",
+        )
+    })
+    .await
+    .expect("the Pool opens its downstream port once it has a Template Provider");
+
+    pool.shutdown().await;
+}
+
+// A Pool that loses its Template Provider disconnects its downstreams and closes its downstream
+// port, so that they can go elsewhere, and keeps running. Once a Template Provider answers on
+// that address again the Pool asks it for templates and opens its downstream port again. Its
+// monitoring API answers in the meantime.
+#[tokio::test]
+async fn pool_starts_mining_again_once_its_template_provider_is_back() {
+    start_tracing();
+
+    let (tp, tp_addr) = start_template_provider(None, DifficultyLevel::Low);
+    let (pool, pool_addr, monitoring_addr) =
+        start_pool(sv2_tp_config(tp_addr), vec![], vec![], true, 1).await;
+    let monitoring =
+        MonitoringApi::builder(monitoring_addr.expect("monitoring is enabled")).build();
+    let downstream = MockClient::new(
+        pool_addr,
+        Some(ClientSetupConnection::new(Protocol::MiningProtocol)),
+    )
+    .await;
+    downstream
+        .wait_for_message_type(MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS)
+        .await;
+    let health: HealthResponse = monitoring.fetch_typed(routes::HEALTH).await;
+    assert_eq!(
+        health.status, "ok",
+        "the monitoring API answers while the Pool mines"
+    );
+
+    drop(tp);
+    downstream.wait_for_close().await;
+    // No Template Provider answers on that address, so the port stays closed once it is.
+    tokio::time::sleep(ABSENCE_WINDOW).await;
+    assert!(
+        TcpStream::connect(pool_addr).await.is_err(),
+        "the Pool accepts no downstream once it lost its Template Provider"
+    );
+    let health: HealthResponse = monitoring.fetch_typed(routes::HEALTH).await;
+    assert_eq!(
+        health.status, "ok",
+        "the monitoring API answers once the Pool lost its Template Provider"
+    );
+
+    let tp = MockServer::new(
+        tp_addr,
+        Some(ServerSetupConnection::new([(
+            Protocol::TemplateDistributionProtocol,
+            0,
+        )])),
+    )
+    .await;
+    tp.wait_for_message_type_and_clean_queue(0, MESSAGE_TYPE_COINBASE_OUTPUT_CONSTRAINTS)
+        .await;
+    tokio::task::spawn_blocking(move || {
+        wait_for_listener(
+            pool_addr,
+            Duration::from_secs(15),
+            "the Pool's downstream port",
+        )
+    })
+    .await
+    .expect("the Pool opens its downstream port once its Template Provider is back");
+
+    let health: HealthResponse = monitoring.fetch_typed(routes::HEALTH).await;
+    assert_eq!(
+        health.status, "ok",
+        "the monitoring API answers once the Pool mines again"
+    );
+
+    pool.shutdown().await;
+}
+
+// A Pool that cannot reach Bitcoin Core keeps running, with its monitoring API up and its
+// downstream port closed, and shuts down when asked.
+#[tokio::test]
+async fn pool_runs_without_serving_while_bitcoin_core_cannot_be_reached() {
+    start_tracing();
+
+    // No node runs on this data directory, which does not exist.
+    let data_dir = std::env::temp_dir().join(format!("no-bitcoin-core-{}", std::process::id()));
+    let (pool, pool_addr, monitoring_addr) =
+        start_pool(ipc_config(data_dir, false, None), vec![], vec![], true, 1).await;
+    let monitoring =
+        MonitoringApi::builder(monitoring_addr.expect("monitoring is enabled")).build();
+
+    // Long enough for the Pool to try again.
+    tokio::time::sleep(ABSENCE_WINDOW).await;
+    let health: HealthResponse = monitoring.fetch_typed(routes::HEALTH).await;
+    assert_eq!(
+        health.status, "ok",
+        "the monitoring API answers while Bitcoin Core cannot be reached"
+    );
+    assert!(
+        TcpStream::connect(pool_addr).await.is_err(),
+        "the Pool accepts no downstream while Bitcoin Core cannot be reached"
+    );
+
+    tokio::time::timeout(Duration::from_secs(15), pool.shutdown())
+        .await
+        .expect("the Pool shuts down while Bitcoin Core cannot be reached");
+}
+
+// A Pool whose Bitcoin Core node goes away disconnects its downstreams and closes its downstream
+// port, and keeps running with its monitoring API up. So does a Pool with a Job Declaration
+// Server, which has a connection to Bitcoin Core of its own and closes its port too.
+#[tokio::test]
+async fn pool_stops_serving_when_bitcoin_core_goes_away() {
+    start_tracing();
+
+    for with_jds in [false, true] {
+        let what = if with_jds {
+            "with a Job Declaration Server"
+        } else {
+            "without a Job Declaration Server"
+        };
+        let bitcoin_core = start_bitcoin_core_latest(DifficultyLevel::Low);
+        let (pool, pool_addr, jds_addr, monitoring_addr) = if with_jds {
+            let (pool, pool_addr, jds_addr, monitoring_addr) =
+                start_pool_with_jds(&bitcoin_core, vec![], vec![], true).await;
+            (pool, pool_addr, Some(jds_addr), monitoring_addr)
+        } else {
+            let (pool, pool_addr, monitoring_addr) = start_pool(
+                ipc_config(
+                    bitcoin_core.data_dir().clone(),
+                    bitcoin_core.is_signet(),
+                    None,
+                ),
+                vec![],
+                vec![],
+                true,
+                1,
+            )
+            .await;
+            (pool, pool_addr, None, monitoring_addr)
+        };
+        let monitoring =
+            MonitoringApi::builder(monitoring_addr.expect("monitoring is enabled")).build();
+        let downstream = MockClient::new(
+            pool_addr,
+            Some(ClientSetupConnection::new(Protocol::MiningProtocol)),
+        )
+        .await;
+        downstream
+            .wait_for_message_type(MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS)
+            .await;
+
+        drop(bitcoin_core);
+        downstream.wait_for_close().await;
+        // Bitcoin Core is not coming back, so neither are the ports once they are closed.
+        tokio::time::sleep(ABSENCE_WINDOW).await;
+        for addr in [Some(pool_addr), jds_addr].into_iter().flatten() {
+            assert!(
+                TcpStream::connect(addr).await.is_err(),
+                "the Pool accepts no connection on {addr} once Bitcoin Core is gone, {what}"
+            );
+        }
+        let health: HealthResponse = monitoring.fetch_typed(routes::HEALTH).await;
+        assert_eq!(
+            health.status, "ok",
+            "the monitoring API answers once Bitcoin Core is gone, {what}"
+        );
+
+        pool.shutdown().await;
+    }
 }

@@ -16,7 +16,6 @@ use crate::{
 use async_channel::{Receiver, RecvError, Sender, unbounded};
 use std::{
     collections::HashSet,
-    sync::Arc,
     time::{Duration, Instant},
 };
 use stratum_apps::{
@@ -31,7 +30,7 @@ use stratum_apps::{
         parsers_sv2::{AnyMessageOwned, JobDeclarationOwned, parse_message_frame_with_tlvs},
     },
     sync::{SharedLock, SharedMap},
-    task_manager::TaskManager,
+    task_manager::ChildTaskManager,
     utils::{
         protocol_message_type::{MessageType, protocol_message_type},
         types::{DownstreamId, InboundFrame, JdToken, OutboundFrame, RequestId},
@@ -335,7 +334,7 @@ impl Downstream {
         from_job_declarator_receiver: Receiver<JobDeclarationMessage>,
         supported_extensions: Vec<u16>,
         required_extensions: Vec<u16>,
-        task_manager: Arc<TaskManager>,
+        task_manager: ChildTaskManager,
         global_cancellation_token: CancellationToken,
     ) -> Self {
         let (noise_stream_reader, noise_stream_writer) = noise_stream.into_split();
@@ -406,7 +405,7 @@ impl Downstream {
     /// via `disconnect_sender`.
     pub async fn start(
         mut self,
-        task_manager: Arc<TaskManager>,
+        task_manager: ChildTaskManager,
         cleanup: impl FnOnce(DownstreamId) + Send + 'static,
     ) {
         // Setup initial connection
@@ -482,7 +481,7 @@ impl Downstream {
 
     /// Spawns a periodic task that evicts stale [`PendingDeclareMiningJob`] entries
     /// older than `ALLOCATED_TOKEN_TIMEOUT_SECS`.
-    fn spawn_pending_jobs_janitor(&self, task_manager: Arc<TaskManager>) {
+    fn spawn_pending_jobs_janitor(&self, task_manager: ChildTaskManager) {
         let cancellation_token = self.downstream_cancellation_token.clone();
         let pending_declare_mining_jobs = self.pending_declare_mining_jobs.clone();
         let downstream_id = self.downstream_id;
@@ -1032,9 +1031,7 @@ mod tests {
             )))
             .await
             .unwrap();
-        downstream
-            .start(Arc::new(TaskManager::default()), |_| {})
-            .await;
+        downstream.start(ChildTaskManager::default(), |_| {}).await;
         downstream_outbox
             .recv()
             .await

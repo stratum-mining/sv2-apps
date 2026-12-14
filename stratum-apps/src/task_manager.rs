@@ -129,15 +129,6 @@ impl TaskManager {
         self.tasks.spawn(fut);
     }
 
-    /// Waits for all the tasks of this task manager to finish, those of its children left out,
-    /// and aborts those still running after `timeout`.
-    ///
-    /// None of them is left once this returns, not even one spawned in the meantime. Tells
-    /// whether they all finished on their own.
-    pub async fn join_or_abort(&self, timeout: Duration) -> bool {
-        self.tasks.join_or_abort(Instant::now() + timeout).await
-    }
-
     /// Tells the tasks of `child` to stop and waits until none of them is left, aborting those
     /// that outlive the graceful timeout. This task manager and its other children go on. Tells
     /// whether the tasks all finished on their own.
@@ -288,7 +279,7 @@ mod tests {
         let manager = TaskManager::default();
         let task = spawn_holding(&manager, tokio::time::sleep(Duration::from_secs(3)));
 
-        assert!(manager.join_or_abort(Duration::from_secs(5)).await);
+        assert!(manager.finish().await);
         assert_eq!(Arc::strong_count(&task), 1);
     }
 
@@ -310,7 +301,7 @@ mod tests {
             }
         });
 
-        assert!(!manager.join_or_abort(Duration::from_secs(5)).await);
+        assert!(!manager.finish().await);
         assert_eq!(Arc::strong_count(&stuck), 1);
         assert_eq!(Arc::strong_count(&late), 1);
     }

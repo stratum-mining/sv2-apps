@@ -21,7 +21,7 @@ use stratum_apps::{
         parsers_sv2::{Tlv, parse_message_frame_with_tlvs},
     },
     sync::{SharedLock, SharedMap},
-    task_manager::TaskManager,
+    task_manager::ChildTaskManager,
     utils::{
         protocol_message_type::{MessageType, protocol_message_type},
         types::{ChannelId, DownstreamId, InboundFrame, OutboundFrame},
@@ -81,7 +81,7 @@ pub struct Downstream {
     pub supported_extensions: Vec<u16>,
     /// Extensions that the pool requires
     pub required_extensions: Vec<u16>,
-    /// Per-connection cancellation token (child of the global token).
+    /// Per-connection cancellation token (child of the mining run's stop token).
     /// Cancelled when this downstream's message loop exits, causing
     /// the associated I/O tasks to shut down.
     downstream_connection_token: CancellationToken,
@@ -139,7 +139,7 @@ impl Downstream {
                 warn!(
                     downstream_id = self.downstream_id,
                     error_kind = ?e.kind,
-                    "{context} requested shutdown; cancelling global token"
+                    "{context} requested to stop mining"
                 );
                 cancellation_token.cancel();
                 LoopControl::Break
@@ -157,7 +157,7 @@ impl Downstream {
         channel_manager_receiver: Receiver<(MiningOwned, Option<Vec<Tlv>>)>,
         noise_stream: NoiseTcpStream,
         cancellation_token: CancellationToken,
-        task_manager: Arc<TaskManager>,
+        task_manager: ChildTaskManager,
         supported_extensions: Vec<u16>,
         required_extensions: Vec<u16>,
     ) -> Self {
@@ -248,7 +248,7 @@ impl Downstream {
     pub async fn start(
         mut self,
         cancellation_token: CancellationToken,
-        task_manager: Arc<TaskManager>,
+        task_manager: ChildTaskManager,
         on_disconnect: impl FnOnce(DownstreamId) + Send + 'static,
     ) {
         // Setup initial connection
@@ -524,7 +524,7 @@ mod tests {
         downstream
             .start(
                 CancellationToken::new(),
-                Arc::new(TaskManager::default()),
+                ChildTaskManager::default(),
                 |_| {},
             )
             .await;

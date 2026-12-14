@@ -49,6 +49,8 @@ pub struct PoolError<Owner> {
 pub enum Action {
     Log,
     Disconnect(DownstreamId),
+    /// Stop every component of the current mining run. The runtime then starts the next run, so
+    /// this ends mining as it stands and not the Pool.
     Shutdown,
 }
 
@@ -184,6 +186,8 @@ pub enum PoolErrorKind {
     Timeout,
     /// Error deserializing the configuration.
     BadConfigDeserialize(stratum_apps::config_helpers::ConfigError),
+    /// Error from the network helpers, such as server keys that fail their check
+    NetworkHelpersError(stratum_apps::network_helpers::Error),
 }
 
 impl std::fmt::Display for PoolErrorKind {
@@ -244,6 +248,7 @@ impl std::fmt::Display for PoolErrorKind {
             Jds(e) => write!(f, "JDS error: {e:?}"),
             Timeout => write!(f, "Time out error"),
             BadConfigDeserialize(e) => write!(f, "Bad `config` TOML deserialize: `{e:?}`"),
+            NetworkHelpersError(e) => write!(f, "Network error: {e}"),
         }
     }
 }
@@ -257,6 +262,12 @@ impl From<std::io::Error> for PoolErrorKind {
 impl From<stratum_apps::config_helpers::ConfigError> for PoolErrorKind {
     fn from(e: stratum_apps::config_helpers::ConfigError) -> PoolErrorKind {
         PoolErrorKind::BadConfigDeserialize(e)
+    }
+}
+
+impl From<stratum_apps::network_helpers::Error> for PoolErrorKind {
+    fn from(e: stratum_apps::network_helpers::Error) -> PoolErrorKind {
+        PoolErrorKind::NetworkHelpersError(e)
     }
 }
 

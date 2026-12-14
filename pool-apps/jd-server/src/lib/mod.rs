@@ -17,7 +17,7 @@
 //!
 //! When used as a library (embedded in Pool), the caller is responsible for owning the
 //! [`CancellationToken`](stratum_apps::bitcoin_core_sv2::CancellationToken) and
-//! [`TaskManager`](stratum_apps::task_manager::TaskManager).
+//! [`ChildTaskManager`](stratum_apps::task_manager::ChildTaskManager).
 //!
 //! [Job Declaration Protocol (JDP)]: https://github.com/stratum-mining/sv2-spec/blob/main/07-Job-Declaration-Protocol.md
 
