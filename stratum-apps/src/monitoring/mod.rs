@@ -24,9 +24,9 @@ pub use client::{
     Sv2ClientsMonitoring, Sv2ClientsSummary,
 };
 pub use http_server::{
-    ErrorResponse, HealthResponse, MonitoringServer, RootResponse, ServerChannelsResponse,
-    ServerResponse, Sv1ClientsResponse, Sv2ClientChannelsResponse, Sv2ClientResponse,
-    Sv2ClientsResponse,
+    BoundMonitoringServer, ErrorResponse, HealthResponse, MonitoringServer, RootResponse,
+    ServerChannelsResponse, ServerResponse, Sv1ClientsResponse, Sv2ClientChannelsResponse,
+    Sv2ClientResponse, Sv2ClientsResponse,
 };
 #[cfg(feature = "asic-rs-telemetry")]
 pub use miner_telemetry::{

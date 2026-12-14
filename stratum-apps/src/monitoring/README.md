@@ -70,6 +70,16 @@ tokio::spawn(async move {
 // shutdown_tx.send(()).ok();
 ```
 
+`run` binds the address and serves. An application that has to treat an address it cannot bind as
+a startup error calls `bind` first, where the error comes back to it, and `spawn` on the result,
+which runs the server in a task until the application shuts down.
+
+The server keeps the sources it was created with. An application that builds its components anew
+while it runs, for instance at every upstream connection, gives the server a
+`SharedLock<Option<Arc<_>>>` instead, and puts the current component in it. While that is `None`
+the API reports no channels and no clients, so it keeps answering while there is no component to
+report from.
+
 ## Prometheus Metrics
 
 **System:**

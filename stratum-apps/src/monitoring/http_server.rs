@@ -16,6 +16,7 @@ use super::{
     snapshot_cache::SnapshotCache,
     sv1::{Sv1ClientInfo, Sv1ClientsMonitoring, Sv1ClientsSummary},
 };
+use crate::task_manager::TaskManager;
 use axum::{
     Router,
     extract::{Path, Query, State},
@@ -32,7 +33,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::net::TcpListener;
-use tracing::info;
+use tokio_util::sync::CancellationToken;
+use tracing::{error, info};
 use utoipa::{IntoParams, OpenApi, ToSchema};
 use utoipa_swagger_ui::SwaggerUi;
 
@@ -142,6 +144,12 @@ pub struct MonitoringServer {
     refresh_interval: Duration,
 }
 
+/// A [`MonitoringServer`] whose address is bound, see [`MonitoringServer::bind`].
+pub struct BoundMonitoringServer {
+    listener: TcpListener,
+    server: MonitoringServer,
+}
+
 impl MonitoringServer {
     /// Create a new monitoring server with automatic cache refresh.
     ///
@@ -227,6 +235,28 @@ impl MonitoringServer {
         Ok(self)
     }
 
+    /// Binds the server's address without serving requests yet.
+    ///
+    /// For an application that treats an address it cannot bind as a startup error: it binds
+    /// here, where the error comes back to it, and runs the result in a task afterwards.
+    pub async fn bind(self) -> std::io::Result<BoundMonitoringServer> {
+        let listener = TcpListener::bind(self.bind_address).await?;
+        Ok(BoundMonitoringServer {
+            listener,
+            server: self,
+        })
+    }
+
+    /// Binds the server's address and runs the server, as [`BoundMonitoringServer::run`] does.
+    pub async fn run(
+        self,
+        shutdown_signal: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.bind().await?.run(shutdown_signal).await
+    }
+}
+
+impl BoundMonitoringServer {
     /// Run the monitoring server until the shutdown signal completes
     ///
     /// Starts an HTTP server that exposes monitoring data as JSON.
@@ -241,14 +271,16 @@ impl MonitoringServer {
         self,
         shutdown_signal: impl Future<Output = ()> + Send + 'static,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        info!("Starting monitoring server on http://{}", self.bind_address);
-        info!("Cache refresh interval: {:?}", self.refresh_interval);
-
-        let listener = TcpListener::bind(self.bind_address).await?;
+        let Self { listener, server } = self;
+        info!(
+            "Starting monitoring server on http://{}",
+            server.bind_address
+        );
+        info!("Cache refresh interval: {:?}", server.refresh_interval);
 
         // Spawn background task to refresh cache periodically
-        let cache_for_refresh = self.state.cache.clone();
-        let refresh_interval = self.refresh_interval;
+        let cache_for_refresh = server.state.cache.clone();
+        let refresh_interval = server.refresh_interval;
         let refresh_handle = tokio::spawn(async move {
             let mut interval = tokio::time::interval(refresh_interval);
             loop {
@@ -283,15 +315,15 @@ impl MonitoringServer {
             .merge(SwaggerUi::new(routes::SWAGGER_UI).url(routes::OPENAPI_SPEC, ApiDoc::openapi()))
             .nest(routes::API_V1_PREFIX, api_v1)
             .route(routes::METRICS, get(handle_prometheus_metrics))
-            .with_state(self.state);
+            .with_state(server.state);
 
         info!(
             "Swagger UI available at http://{}/swagger-ui",
-            self.bind_address
+            server.bind_address
         );
         info!(
             "Prometheus metrics available at http://{}/metrics",
-            self.bind_address
+            server.bind_address
         );
 
         let server_handle = axum::serve(listener, app).with_graceful_shutdown(async move {
@@ -307,6 +339,19 @@ impl MonitoringServer {
 
         info!("Monitoring server stopped");
         result.map_err(|e| e.into())
+    }
+
+    /// Runs the server in a task of `task_manager` until `application`, the application's
+    /// shutdown signal, is cancelled. A server that fails cancels it: the application does not
+    /// go on without the API it was configured to serve.
+    pub fn spawn(self, task_manager: &TaskManager, application: CancellationToken) {
+        task_manager.spawn(async move {
+            if let Err(e) = self.run(application.clone().cancelled_owned()).await {
+                error!("Monitoring server error: {e:?}");
+                application.cancel();
+            }
+            info!("Monitoring server task exited");
+        });
     }
 }
 
