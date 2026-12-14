@@ -17,6 +17,8 @@ This crate is organized into several main modules:
 - **`mining_run`** - One run of mining, which a component's error ends without ending the application
 - **`upstream_selector`** - Upstream priority, failure backoff, connection walks and probes shared by
   the miner-side applications
+- **`bitcoin_core_tdp`** - The connection to Bitcoin Core over IPC that Pool and JDC take their
+  templates from (with the `bitcoin-core-sv2` and `core` features)
 
 The crate also re-exports `stratum-core`, the central hub for the Stratum V2 ecosystem that provides a cohesive API for all low-level protocol functionality.
 With the `bitcoin-core-sv2` feature enabled, it also re-exports `bitcoin_core_sv2` runtime APIs.

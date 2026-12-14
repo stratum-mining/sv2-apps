@@ -4,11 +4,12 @@
 //! Client's (JDC) initialization, bootstrap stages, background service loops, and graceful teardown
 //! or fallback.
 
-use std::{sync::Arc, thread::JoinHandle};
+use std::sync::Arc;
 
 use async_channel::{Receiver, Sender, unbounded};
 use stratum_apps::{
     bitcoin_core_sv2::CancellationToken,
+    bitcoin_core_tdp::{BitcoinCoreConnection, BitcoinCoreSv2TDPConfig, connect_to_bitcoin_core},
     fallback_coordinator::FallbackCoordinator,
     stratum_core::{
         bitcoin::TxOut,
@@ -28,10 +29,7 @@ use crate::{
     error::JDCErrorKind,
     jd_mode::JDMode,
     job_declarator::JobDeclarator,
-    template_receiver::{
-        bitcoin_core::{BitcoinCoreSv2TDPConfig, connect_to_bitcoin_core},
-        sv2_tp::Sv2Tp,
-    },
+    template_receiver::sv2_tp::Sv2Tp,
     upstream::Upstream,
     utils::{UpstreamEntry, UpstreamState},
 };
@@ -55,11 +53,6 @@ struct Io {
     tp_to_channel_manager_receiver: Receiver<TemplateDistributionOwned>,
 }
 
-struct BitcoinCoreSv2Handle {
-    join_handle: JoinHandle<()>,
-    cancellation_token: CancellationToken,
-}
-
 /// The core coordinator of the JDC runtime, parameterized by its current bootstrap `State`.
 ///
 /// It manages the lifecycle of essential sub-services and channels, ensuring resources
@@ -69,7 +62,7 @@ pub(super) struct JdcRuntime<State> {
     mode: JDMode,
     fallback_coordinator: FallbackCoordinator,
     task_manager: Arc<TaskManager>,
-    bitcoin_core_sv2: Option<BitcoinCoreSv2Handle>,
+    bitcoin_core_sv2: Option<BitcoinCoreConnection>,
     jd_client: JobDeclaratorClient,
     upstreams: UpstreamSelector<UpstreamEntry>,
     state: State,
@@ -304,13 +297,7 @@ impl<State> JdcRuntime<State> {
         self.jd_client.cancellation_token.cancel();
 
         if let Some(bitcoin_core_sv2) = self.bitcoin_core_sv2 {
-            bitcoin_core_sv2.cancellation_token.cancel();
-
-            info!("Waiting for BitcoinCoreSv2TDP dedicated thread to shutdown...");
-            match bitcoin_core_sv2.join_handle.join() {
-                Ok(_) => info!("BitcoinCoreSv2TDP dedicated thread shutdown complete."),
-                Err(e) => error!("BitcoinCoreSv2TDP dedicated thread error: {e:?}"),
-            }
+            bitcoin_core_sv2.close().await;
         }
 
         warn!(
@@ -417,7 +404,7 @@ impl JdcRuntime<IoReady> {
     async fn bootstrap_template_provider(
         self,
     ) -> Result<JdcRuntime<TemplateProviderReady>, (JDCErrorKind, JdcRuntime<IoReady>)> {
-        let mut bitcoin_core_sv2: Option<BitcoinCoreSv2Handle> = None;
+        let mut bitcoin_core_sv2: Option<BitcoinCoreConnection> = None;
 
         match self.jd_client.config.template_provider_type().clone() {
             TemplateProviderType::Sv2Tp {
@@ -479,7 +466,6 @@ impl JdcRuntime<IoReady> {
                 let incoming_tdp_receiver = self.state.io.channel_manager_to_tp_receiver.clone();
                 let outgoing_tdp_sender = self.state.io.tp_to_channel_manager_sender.clone();
 
-                let bitcoin_core_cancellation_token = CancellationToken::new();
                 let max_past_jobs = self.jd_client.config.max_past_jobs();
                 // One template per job a channel can still accept a share on: the active job
                 // plus the past ones it keeps, each built from its own template. A zero is not a
@@ -497,18 +483,18 @@ impl JdcRuntime<IoReady> {
                     max_same_tip_templates,
                     incoming_tdp_receiver,
                     outgoing_tdp_sender,
-                    cancellation_token: bitcoin_core_cancellation_token.clone(),
                 };
 
-                bitcoin_core_sv2 = Some(BitcoinCoreSv2Handle {
-                    join_handle: connect_to_bitcoin_core(
-                        bitcoin_core_config,
-                        self.jd_client.cancellation_token.clone(),
-                        self.task_manager.clone(),
-                    )
-                    .await,
-                    cancellation_token: bitcoin_core_cancellation_token,
-                });
+                bitcoin_core_sv2 = match connect_to_bitcoin_core(
+                    bitcoin_core_config,
+                    self.jd_client.cancellation_token.clone(),
+                    self.task_manager.clone(),
+                )
+                .await
+                {
+                    Some(bitcoin_core_sv2) => Some(bitcoin_core_sv2),
+                    None => return Err((JDCErrorKind::CouldNotInitiateSystem, self)),
+                };
             }
         }
 
