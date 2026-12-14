@@ -44,7 +44,7 @@ use stratum_apps::{
         parsers_sv2::{AnyMessageOwned, MiningOwned, TlvField, TlvList},
     },
     sync::{SharedLock, SharedMap},
-    task_manager::TaskManager,
+    task_manager::ChildTaskManager,
     upstream_channel::{MAX_TARGET_GRACE_PERIOD, UpstreamMaxTarget},
     utils::{
         protocol_message_type::{MessageType, protocol_message_type},
@@ -465,7 +465,7 @@ impl ChannelManager {
             Action::Shutdown => {
                 warn!(
                     error_kind = ?e.kind,
-                    "{context} requested shutdown"
+                    "{context} requested to stop mining"
                 );
                 cancellation_token.cancel();
                 LoopControl::Break
@@ -560,14 +560,15 @@ impl ChannelManager {
     /// and error reporting.
     ///
     /// # Arguments
-    /// * `cancellation_token` - Global application cancellation token
+    /// * `cancellation_token` - Stops the component: cancelled when the translator shuts down, and
+    ///   by any component that hits an error it cannot go on from
     /// * `fallback_coordinator` - Fallback coordinator
     /// * `task_manager` - Manager for tracking spawned tasks
     pub async fn run_channel_manager_tasks(
         self: Arc<Self>,
         cancellation_token: CancellationToken,
         fallback_coordinator: FallbackCoordinator,
-        task_manager: Arc<TaskManager>,
+        task_manager: ChildTaskManager,
     ) {
         let fallback_token = fallback_coordinator.token();
         task_manager.spawn(fallback_coordinator.track(async move {
@@ -575,8 +576,8 @@ impl ChannelManager {
                 // Each message arm only receives. A handler runs in its arm's body, where a message
                 // on another channel cannot stop it, and shutdown and fallback are looked at again
                 // once it returns. A handler that waits holds both back for as long as it waits,
-                // and nothing bounds fallback's wait for this loop, so whatever a handler awaits
-                // has to be bounded.
+                // and a fallback that waits for this loop past the graceful timeout ends the
+                // mining run, so whatever a handler awaits has to be bounded.
                 tokio::select! {
                     biased;
                     _ = cancellation_token.cancelled() => {
@@ -3965,7 +3966,7 @@ mod tests {
             .run_channel_manager_tasks(
                 CancellationToken::new(),
                 FallbackCoordinator::new(),
-                Arc::new(TaskManager::default()),
+                ChildTaskManager::default(),
             )
             .await;
 

@@ -42,6 +42,9 @@ where
 /// Configuration for the Translator.
 #[derive(Debug, Deserialize, Clone)]
 pub struct TranslatorConfig {
+    /// The upstreams to mine on, in priority order. With none, the Translator runs without
+    /// mining: it accepts no miner and connects to nothing.
+    #[serde(default)]
     pub upstreams: Vec<Upstream>,
     /// The address for the downstream interface.
     pub downstream_address: String,
@@ -642,6 +645,26 @@ mod tests {
         assert_eq!(config.upstreams[0].user_identity, "sri/solo/bc1qprimary");
         assert_eq!(config.upstreams[1].user_identity, "bc1qbackup.worker");
         assert!(!config.verify_payout);
+    }
+
+    #[test]
+    fn upstreams_may_be_left_out() {
+        let toml = r#"
+            downstream_address = "0.0.0.0"
+            downstream_port = 34255
+            max_supported_version = 2
+            min_supported_version = 2
+            downstream_extranonce2_size = 4
+            aggregate_channels = false
+
+            [downstream_difficulty_config]
+            min_individual_miner_hashrate = 10_000_000_000_000.0
+            shares_per_minute = 6.0
+            enable_vardiff = true
+            job_keepalive_interval_secs = 60
+            "#;
+        let config: TranslatorConfig = toml::from_str(toml).unwrap();
+        assert!(config.upstreams.is_empty());
     }
 }
 

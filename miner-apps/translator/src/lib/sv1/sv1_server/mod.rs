@@ -71,7 +71,7 @@ use stratum_apps::{
         },
     },
     sync::{SharedLock, SharedMap},
-    task_manager::TaskManager,
+    task_manager::ChildTaskManager,
     utils::types::{ChannelId, DownstreamId, Hashrate, RequestId, SharesPerMinute},
 };
 use tokio::net::TcpListener;
@@ -308,7 +308,7 @@ impl Sv1Server {
                         error!(
                             downstream_id,
                             error_kind = ?cleanup_error.kind,
-                            "failed to clean up disconnected downstream; cancelling global token"
+                            "failed to clean up disconnected downstream; stopping mining"
                         );
                         cancellation_token.cancel();
                         LoopControl::Break
@@ -327,7 +327,7 @@ impl Sv1Server {
             Action::Shutdown => {
                 warn!(
                     error_kind = ?e.kind,
-                    "{context} requested shutdown; cancelling global token"
+                    "{context} requested to stop mining"
                 );
                 cancellation_token.cancel();
                 LoopControl::Break
@@ -490,7 +490,8 @@ impl Sv1Server {
     /// The server will continue running until a shutdown signal is received.
     ///
     /// # Arguments
-    /// * `cancellation_token` - Global application cancellation token
+    /// * `cancellation_token` - Stops the component: cancelled when the translator shuts down, and
+    ///   by any component that hits an error it cannot go on from
     /// * `fallback_coordinator` - Fallback coordinator
     /// * `task_manager` - Manager for spawned async tasks
     ///
@@ -501,7 +502,7 @@ impl Sv1Server {
         self: Arc<Self>,
         cancellation_token: CancellationToken,
         fallback_coordinator: FallbackCoordinator,
-        task_manager: Arc<TaskManager>,
+        task_manager: ChildTaskManager,
     ) -> TproxyResult<(), error::Sv1Server> {
         info!("Starting SV1 server on {}", self.listener_addr);
 
@@ -543,8 +544,8 @@ impl Sv1Server {
                 // Each message arm only receives. A handler runs in its arm's body, where a message
                 // on another channel cannot stop it, and shutdown and fallback are looked at again
                 // once it returns. A handler that waits holds both back for as long as it waits,
-                // and nothing bounds fallback's wait for this loop, so whatever a handler awaits
-                // has to be bounded.
+                // and a fallback that waits for this loop past the graceful timeout ends the
+                // mining run, so whatever a handler awaits has to be bounded.
                 tokio::select! {
                     biased;
                     // Handle app shutdown signal
@@ -611,7 +612,7 @@ impl Sv1Server {
                                             error!(
                                                 downstream_id,
                                                 error_kind = ?e.kind,
-                                                "failed to clean up disconnected downstream; cancelling global token"
+                                                "failed to clean up disconnected downstream; stopping mining"
                                             );
                                             disconnect_cancellation_token.cancel();
                                         }
@@ -5677,7 +5678,7 @@ mod tests {
             .start(
                 CancellationToken::new(),
                 FallbackCoordinator::new(),
-                Arc::new(TaskManager::default()),
+                ChildTaskManager::default(),
             )
             .await
             .unwrap();

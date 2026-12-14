@@ -8,7 +8,6 @@ use crate::{
 use async_channel::{Receiver, RecvError, Sender, unbounded};
 use std::{
     net::SocketAddr,
-    sync::Arc,
     time::{Duration, Instant},
 };
 use stratum_apps::{
@@ -26,7 +25,7 @@ use stratum_apps::{
         parsers_sv2::AnyMessageOwned,
     },
     sync::SharedLock,
-    task_manager::TaskManager,
+    task_manager::ChildTaskManager,
     utils::{
         protocol_message_type::{MessageType, protocol_message_type},
         types::{InboundFrame, Message, OutboundFrame},
@@ -225,7 +224,7 @@ impl Upstream {
             Action::Shutdown => {
                 warn!(
                     error_kind = ?e.kind,
-                    "{context} requested shutdown"
+                    "{context} requested to stop mining"
                 );
                 cancellation_token.cancel();
                 LoopControl::Break
@@ -248,7 +247,8 @@ impl Upstream {
     /// * `upstream` - The upstream candidate currently being attempted.
     /// * `channel_manager_sender` - Channel to send messages to the channel manager
     /// * `channel_manager_receiver` - Channel to receive messages from the channel manager
-    /// * `cancellation_token` - Global application cancellation token
+    /// * `cancellation_token` - Stops the component: cancelled when the translator shuts down, and
+    ///   by any component that hits an error it cannot go on from
     /// * `fallback_coordinator` - Coordinator the connection's I/O ends with
     /// * `protocol_reconnect` - Where a reconnect requested by the upstream is handed to the
     ///   runtime
@@ -263,7 +263,7 @@ impl Upstream {
         channel_manager_receiver: Receiver<OutboundFrame>,
         cancellation_token: CancellationToken,
         fallback_coordinator: FallbackCoordinator,
-        task_manager: Arc<TaskManager>,
+        task_manager: ChildTaskManager,
         required_extensions: Vec<u16>,
         protocol_reconnect: SharedLock<ProtocolReconnect>,
     ) -> TproxyResult<Self, error::Upstream> {
@@ -379,7 +379,7 @@ impl Upstream {
         mut self,
         cancellation_token: CancellationToken,
         fallback_coordinator: FallbackCoordinator,
-        task_manager: Arc<TaskManager>,
+        task_manager: ChildTaskManager,
     ) -> TproxyResult<(), error::Upstream> {
         let fallback_token: CancellationToken = fallback_coordinator.token();
 
@@ -578,7 +578,7 @@ impl Upstream {
         self,
         cancellation_token: CancellationToken,
         fallback_coordinator: FallbackCoordinator,
-        task_manager: Arc<TaskManager>,
+        task_manager: ChildTaskManager,
     ) -> TproxyResult<(), error::Upstream> {
         let fallback_token = fallback_coordinator.token();
         task_manager.spawn(fallback_coordinator.track(async move {
@@ -586,8 +586,8 @@ impl Upstream {
                 // Each message arm only receives. A handler runs in its arm's body, where a message
                 // on another channel cannot stop it, and shutdown and fallback are looked at again
                 // once it returns. A handler that waits holds both back for as long as it waits,
-                // and nothing bounds fallback's wait for this loop, so whatever a handler awaits
-                // has to be bounded.
+                // and a fallback that waits for this loop past the graceful timeout ends the
+                // mining run, so whatever a handler awaits has to be bounded.
                 tokio::select! {
                     biased;
 
@@ -730,7 +730,7 @@ mod tests {
             .run_upstream_task(
                 CancellationToken::new(),
                 FallbackCoordinator::new(),
-                Arc::new(TaskManager::default()),
+                ChildTaskManager::default(),
             )
             .unwrap();
 

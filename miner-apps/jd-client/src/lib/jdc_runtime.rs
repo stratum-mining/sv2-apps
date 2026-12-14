@@ -262,9 +262,10 @@ impl<State> JdcRuntime<State> {
             mode: JDMode::new(self.jd_client.config.mode),
             ..self.pair_connector()
         };
+        // The probe runs on a task manager of its own, a child of JDC's: it stops when JDC does,
+        // which waits for it then.
         self.upstreams.start_probe(
-            &self.task_manager,
-            self.jd_client.cancellation_token.clone(),
+            &self.task_manager.child(),
             &self.fallback_coordinator,
             move |upstream_entry, fallback_coordinator| {
                 let connector = connector.clone();
@@ -317,8 +318,7 @@ impl<State> JdcRuntime<State> {
             "Graceful shutdown: waiting {} seconds for tasks to finish",
             GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS
         );
-        let timeout = std::time::Duration::from_secs(GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS);
-        if self.task_manager.join_or_abort(timeout).await {
+        if self.task_manager.finish().await {
             info!("All tasks joined cleanly");
         } else {
             warn!("Forced shutdown complete");

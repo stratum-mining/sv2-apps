@@ -30,8 +30,7 @@ use rand::Rng;
 use tokio::time::Instant;
 use tracing::{info, warn};
 
-use crate::{fallback_coordinator::FallbackCoordinator, task_manager::TaskManager};
-use tokio_util::sync::CancellationToken;
+use crate::{fallback_coordinator::FallbackCoordinator, task_manager::ChildTaskManager};
 
 /// Connection attempts a walk makes on one upstream before it moves on to the next.
 pub const ATTEMPTS_PER_UPSTREAM: usize = 3;
@@ -272,15 +271,14 @@ impl<E: Clone + Display> UpstreamSelector<E> {
     /// the coordinator it gets. That coordinator is a [`FallbackCoordinator::child`] of
     /// `generation`: its fallback is triggered and awaited once `probe` returned or ran out of
     /// [`PROBE_DEADLINE`], and `generation`'s fallback reaches it when that ends the probe first.
-    /// The connections `probe` opens are expected to close on `cancellation_token`, which ends the
-    /// probe otherwise.
+    /// The task runs on `task_manager`, which the connections `probe` opens are expected to close
+    /// on, and which ends the probe otherwise.
     ///
     /// An error `probe` returns counts as a failure of that upstream and is only logged, with its
     /// `Display`.
     pub fn start_probe<F, Fut, R>(
         &self,
-        task_manager: &TaskManager,
-        cancellation_token: CancellationToken,
+        task_manager: &ChildTaskManager,
         generation: &FallbackCoordinator,
         probe: F,
     ) where
@@ -292,10 +290,11 @@ impl<E: Clone + Display> UpstreamSelector<E> {
         let upstreams = self.clone();
         let generation_coordinator = generation.clone();
         let fallback_token = generation.token();
+        let stopped = task_manager.token();
         task_manager.spawn(generation.track(async move {
             tokio::select! {
                 biased;
-                _ = cancellation_token.cancelled() => {}
+                _ = stopped.cancelled() => {}
                 _ = fallback_token.cancelled() => {}
                 _ = upstreams.probe(&generation_coordinator, probe) => fallback_token.cancel(),
             }
@@ -794,12 +793,9 @@ mod tests {
         selector.lock().connect(1, Instant::now());
         let generation = FallbackCoordinator::new();
 
-        selector.start_probe(
-            &TaskManager::default(),
-            CancellationToken::new(),
-            &generation,
-            |_, _| answers(true),
-        );
+        selector.start_probe(&ChildTaskManager::default(), &generation, |_, _| {
+            answers(true)
+        });
 
         tokio::time::timeout(Duration::from_secs(1), generation.token().cancelled())
             .await
@@ -816,8 +812,7 @@ mod tests {
 
         let probe_closed = Arc::clone(&closed);
         selector.start_probe(
-            &TaskManager::default(),
-            CancellationToken::new(),
+            &ChildTaskManager::default(),
             &generation,
             move |_, coordinator: FallbackCoordinator| {
                 // A connection the probe opened, which takes a while to close once told to.

@@ -66,6 +66,9 @@ pub enum Action {
     /// Reconnect to the endpoint carried by [`TproxyErrorKind::ReconnectRequested`], which the
     /// upstream asked for.
     Reconnect,
+    /// Stop every component of the current mining run. The runtime then leaves the upstream and
+    /// starts the next run, so this ends mining on the current upstream connection and not the
+    /// translator.
     Shutdown,
 }
 

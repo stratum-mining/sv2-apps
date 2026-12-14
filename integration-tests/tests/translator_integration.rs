@@ -3,6 +3,7 @@ use stratum_apps::stratum_core::parsers_sv2::{AnyMessageOwned, CommonMessagesOwn
 use integration_tests_sv2::{
     interceptor::{IgnoreMessage, MessageDirection, ReplaceMessage},
     mocks::{MockServer, ServerSetupConnection},
+    prometheus_metrics_assertions::MonitoringApi,
     start_sv2_translator_with_user_identities,
     sv1_sniffer::SV1MessageFilter,
     template_provider::DifficultyLevel,
@@ -11,6 +12,7 @@ use integration_tests_sv2::{
 };
 use stratum_apps::{
     config_helpers::CoinbaseRewardScript,
+    monitoring::{HealthResponse, ServerChannelsResponse, Sv1ClientsResponse, routes},
     stratum_core::{
         bitcoin::{Amount, TxOut, consensus::serialize},
         mining_sv2::*,
@@ -3318,4 +3320,163 @@ async fn translator_shuts_down_while_no_upstream_is_reachable() {
     run.await
         .expect("the run does not panic")
         .expect("a shutdown while waiting for an upstream is not an error");
+}
+
+// tProxy's monitoring API answers for as long as tProxy runs, whatever happens to mining: while
+// its only upstream is down, while it is connected to it, and once the upstream dropped.
+#[tokio::test]
+async fn translator_monitoring_api_answers_while_the_upstream_comes_and_goes() {
+    start_tracing();
+
+    let upstream_addr = get_available_address();
+    let (translator, tproxy_addr, monitoring_addr) = start_sv2_translator_with_user_identities(
+        &[(upstream_addr, "user_identity".to_string())],
+        false,
+        vec![],
+        vec![],
+        None,
+        true,
+        Some(INITIAL_UPSTREAM_BACKOFF),
+    )
+    .await;
+    let monitoring =
+        MonitoringApi::builder(monitoring_addr.expect("monitoring is enabled")).build();
+
+    let health: HealthResponse = monitoring.fetch_typed(routes::HEALTH).await;
+    assert_eq!(
+        health.status, "ok",
+        "the monitoring API answers while the upstream is down"
+    );
+    wait_for_sv1_port(
+        tproxy_addr,
+        false,
+        "tProxy keeps its SV1 port closed while the upstream is down",
+    )
+    .await;
+
+    let upstream = upstream_answering_setup(upstream_addr).await;
+    upstream.wait_for_held_connection(0).await;
+    wait_for_sv1_port(tproxy_addr, true, "tProxy opens its SV1 port").await;
+    let health: HealthResponse = monitoring.fetch_typed(routes::HEALTH).await;
+    assert_eq!(
+        health.status, "ok",
+        "the monitoring API answers while the upstream is connected"
+    );
+
+    drop(upstream);
+    wait_for_sv1_port(
+        tproxy_addr,
+        false,
+        "tProxy closes its SV1 port once the upstream drops",
+    )
+    .await;
+    let health: HealthResponse = monitoring.fetch_typed(routes::HEALTH).await;
+    assert_eq!(
+        health.status, "ok",
+        "the monitoring API answers once the upstream dropped"
+    );
+
+    translator.shutdown().await;
+}
+
+// With no upstream configured tProxy keeps running without mining: its monitoring API answers and
+// reports no channels and no miners, its SV1 port stays closed, and it shuts down when asked.
+#[tokio::test]
+async fn translator_runs_without_mining_when_no_upstream_is_configured() {
+    start_tracing();
+
+    let (translator, tproxy_addr, monitoring_addr) =
+        start_sv2_translator(&[], false, vec![], vec![], None, true).await;
+    let monitoring =
+        MonitoringApi::builder(monitoring_addr.expect("monitoring is enabled")).build();
+
+    let health: HealthResponse = monitoring.fetch_typed(routes::HEALTH).await;
+    assert_eq!(
+        health.status, "ok",
+        "the monitoring API answers with no upstream configured"
+    );
+    let channels: ServerChannelsResponse = monitoring.fetch_typed(routes::SERVER_CHANNELS).await;
+    assert_eq!(channels.total_extended + channels.total_standard, 0);
+    let miners: Sv1ClientsResponse = monitoring.fetch_typed(routes::SV1_CLIENTS).await;
+    assert_eq!(miners.total, 0);
+    assert!(
+        TcpStream::connect(tproxy_addr).await.is_err(),
+        "tProxy accepts no miner with no upstream configured"
+    );
+
+    translator.shutdown().await;
+}
+
+// tProxy that cannot open its SV1 port leaves the upstream it had just connected to and keeps
+// running. Once the port is free it connects again and serves miners. tProxy opens that port only
+// once it is connected to an upstream, so the test takes the address while the upstream is down.
+#[tokio::test]
+async fn translator_serves_miners_once_its_sv1_address_is_free() {
+    start_tracing();
+
+    let upstream_addr = get_available_address();
+    let (translator, tproxy_addr, _) = start_sv2_translator_with_user_identities(
+        &[(upstream_addr, "user_identity".to_string())],
+        false,
+        vec![],
+        vec![],
+        None,
+        false,
+        Some(INITIAL_UPSTREAM_BACKOFF),
+    )
+    .await;
+    let taken = TcpListener::bind(tproxy_addr)
+        .await
+        .expect("the SV1 address is free");
+    let upstream = upstream_answering_setup(upstream_addr).await;
+
+    // tProxy connects, cannot open its SV1 port, and leaves the upstream.
+    upstream.wait_for_close(0).await;
+
+    drop(taken);
+    upstream.wait_for_held_connection(1).await;
+    wait_for_sv1_port(tproxy_addr, true, "tProxy opens its SV1 port").await;
+
+    translator.shutdown().await;
+}
+
+// A component of tProxy that stops on an error ends mining on that upstream connection, not
+// tProxy: it connects again and opens its SV1 port again. Here the error is a
+// `SetExtranoncePrefix` for the aggregated channel, which tProxy has not opened yet.
+#[tokio::test]
+async fn translator_starts_mining_again_after_a_component_stopped_on_an_error() {
+    start_tracing();
+
+    let upstream_addr = get_available_address();
+    let upstream = upstream_answering_setup(upstream_addr).await;
+    let (translator, tproxy_addr, _) = start_sv2_translator_with_user_identities(
+        &[(upstream_addr, "user_identity".to_string())],
+        true,
+        vec![],
+        vec![],
+        None,
+        false,
+        Some(INITIAL_UPSTREAM_BACKOFF),
+    )
+    .await;
+    let connection = upstream.wait_for_held_connection(0).await;
+    wait_for_sv1_port(tproxy_addr, true, "tProxy opens its SV1 port").await;
+
+    upstream
+        .send(
+            connection,
+            AnyMessageOwned::Mining(parsers_sv2::MiningOwned::SetExtranoncePrefix(
+                SetExtranoncePrefixOwned {
+                    channel_id: 1,
+                    extranonce_prefix: vec![0; 4].try_into().unwrap(),
+                },
+            )),
+        )
+        .await;
+    upstream.wait_for_close(connection).await;
+
+    upstream.wait_for_held_connection(connection + 1).await;
+    wait_for_sv1_port(tproxy_addr, true, "tProxy opens its SV1 port again").await;
+
+    translator.shutdown().await;
 }
