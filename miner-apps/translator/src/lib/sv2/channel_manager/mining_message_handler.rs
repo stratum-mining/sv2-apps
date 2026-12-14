@@ -28,9 +28,12 @@ use stratum_apps::{
         },
         parsers_sv2::{MiningOwned, Tlv},
     },
-    utils::types::{ChannelId, DownstreamId},
+    utils::{
+        log_format::format_prev_hash,
+        types::{ChannelId, DownstreamId},
+    },
 };
-use tracing::{debug, error, warn};
+use tracing::{debug, error, info, warn};
 
 #[cfg_attr(not(test), hotpath::measure_all)]
 impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
@@ -51,8 +54,8 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         m: OpenStandardMiningChannelSuccessOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        debug!("Received: {}", m);
-        debug!(
+        debug!("Received from SV2 server: {}", m);
+        warn!(
             "OpenStandardMiningChannel.Success unexpected: Translator Proxy only opens extended channels upstream"
         );
         Err(TproxyError::log(TproxyErrorKind::UnexpectedMessage(
@@ -67,6 +70,8 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         m: OpenExtendedMiningChannelSuccessOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
+        debug!("Received from SV2 server: {}", m);
+
         // Retrieve the pending channel request data.
         // Both aggregated and non-aggregated modes store data in pending_downstream_channels, keyed
         // by request_id, so the lookup is identical for both.
@@ -116,10 +121,16 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
             self.upstream_max_target_key(m.channel_id),
             UpstreamMaxTarget::new(max_target),
         );
+        // In non-aggregated mode the SV1 server announces each channel with its SV1 client.
+        if self.mode.is_aggregated() {
+            info!(
+                "SV2 channel {} opened, mining as {}",
+                m.channel_id,
+                aggregated_upstream_user_identity(&user_identity)
+            );
+        }
 
         let success = {
-            debug!(%user_identity, nominal_hashrate, "Received: {}", m);
-
             let full_extranonce_size = m.extranonce_size as usize + m.extranonce_prefix.len();
 
             self.group_channels.with_mut_or_insert_with(
@@ -439,8 +450,11 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         m: OpenMiningChannelErrorOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        debug!("Received: {}", m);
-        warn!("OpenMiningChannelError received from upstream; preparing fallback");
+        debug!("Received from SV2 server: {}", m);
+        warn!(
+            error_code = %m.error_code.as_str(),
+            "SV2 server refused to open an SV2 channel; disconnecting all SV1 clients"
+        );
         Err(TproxyError::fallback(
             TproxyErrorKind::OpenMiningChannelError,
         ))
@@ -452,9 +466,13 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         m: UpdateChannelErrorOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        debug!("Received: {}", m);
+        debug!("Received from SV2 server: {}", m);
         let error_code = m.error_code.as_str();
-        warn!(channel_id = m.channel_id, error_code = %error_code, "UpdateChannel rejected by upstream");
+        warn!(
+            channel_id = m.channel_id,
+            error_code = %error_code,
+            "SV2 server rejected UpdateChannel"
+        );
         // The upstream rejected a `max_target` change, so a value it accepted stays in force.
         let key = self.upstream_max_target_key(m.channel_id);
         self.upstream_max_targets.with_mut(&key, |bound| {
@@ -469,7 +487,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         m: CloseChannelOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        debug!("Received: {}", m);
+        debug!("Received from SV2 server: {}", m);
         // are we working in aggregated mode?
         if self.mode.is_aggregated() {
             // even if aggregated channel_id != m.channel_id, we should trigger fallback
@@ -477,7 +495,8 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
             // channel?
             warn!(
                 channel_id = m.channel_id,
-                "CloseChannel received from upstream; preparing fallback"
+                reason_code = %m.reason_code.as_str(),
+                "SV2 server closed SV2 channel; disconnecting all SV1 clients"
             );
             return Err(TproxyError::fallback(
                 TproxyErrorKind::AggregatedChannelClosed,
@@ -537,7 +556,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         m: SetExtranoncePrefixOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        debug!("Received: {}", m);
+        debug!("Received from SV2 server: {}", m);
 
         let new_upstream_prefix = m.extranonce_prefix.to_owned_bytes();
 
@@ -681,7 +700,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         m: SubmitSharesSuccessOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        debug!("Received: {}", m);
+        debug!("Received from SV2 server: {}", m);
 
         // In aggregated mode, the Pool responds with the upstream channel ID, but the
         // channel is stored under AGGREGATED_CHANNEL_ID in the shared channel map.
@@ -706,9 +725,20 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         m: SubmitSharesErrorOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        debug!("Received: {} ❌", m);
+        debug!("Received from SV2 server: {}", m);
         let error_code = m.error_code.as_str();
-        debug!(channel_id = m.channel_id, error_code = %error_code, "SubmitSharesError received from upstream");
+        if error_code == "stale-share" {
+            info!(
+                "SV2 server rejected a stale share on SV2 channel {}",
+                m.channel_id
+            );
+        } else {
+            warn!(
+                channel_id = m.channel_id,
+                error_code = %error_code,
+                "SV2 server rejected a share"
+            );
+        }
 
         let key = if self.mode.is_aggregated() {
             AGGREGATED_CHANNEL_ID
@@ -730,8 +760,8 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         m: NewMiningJobOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        debug!("Received: {}", m);
-        debug!("NewMiningJob ignored: Translator Proxy only supports extended mining jobs");
+        debug!("Received from SV2 server: {}", m);
+        warn!("NewMiningJob ignored: Translator Proxy only supports extended mining jobs");
         Ok(())
     }
 
@@ -741,7 +771,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         m: NewExtendedMiningJobOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        debug!("Received: {}", m);
+        debug!("Received from SV2 server: {}", m);
 
         // tProxy declares version rolling as required in SetupConnection. Most SV1 miners need it
         // to produce usable shares, so forwarding a job that disables it would make tProxy discard
@@ -755,6 +785,22 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
             return Err(TproxyError::fallback(
                 TproxyErrorKind::VersionRollingNotAllowed,
             ));
+        }
+
+        let (channels, _, prev_hash) = self.describe_job_target(m.channel_id);
+        match (m.is_future(), prev_hash) {
+            (true, _) => info!(
+                "Future job {} received from the SV2 server for {channels}, waiting for its previous block hash",
+                m.job_id
+            ),
+            (false, Some(prev_hash)) => info!(
+                "Job {} received from the SV2 server for {channels} (previous block hash {prev_hash})",
+                m.job_id
+            ),
+            (false, None) => info!(
+                "Job {} received from the SV2 server for {channels}",
+                m.job_id
+            ),
         }
 
         let m_static = m.clone();
@@ -948,7 +994,14 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         m: SetNewPrevHashOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        debug!("Received: {}", m);
+        debug!("Received from SV2 server: {}", m);
+        let (channels, plural, _) = self.describe_job_target(m.channel_id);
+        info!(
+            "New previous block hash {} from the SV2 server, {channels} {} job {}",
+            format_prev_hash(&m.prev_hash.to_array()),
+            if plural { "start" } else { "starts" },
+            m.job_id
+        );
         let mut m_static = m.clone();
 
         // we update the channel states and keep track of the messages that need to be sent to the
@@ -1173,8 +1226,8 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         m: SetCustomMiningJobSuccessOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        debug!("Received: {}", m);
-        debug!(
+        debug!("Received from SV2 server: {}", m);
+        warn!(
             "SetCustomMiningJob.Success unexpected: Translator Proxy does not support custom mining jobs"
         );
         Err(TproxyError::log(TproxyErrorKind::UnexpectedMessage(
@@ -1189,8 +1242,8 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         m: SetCustomMiningJobErrorOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        debug!("Received: {}", m);
-        debug!(
+        debug!("Received from SV2 server: {}", m);
+        warn!(
             "SetCustomMiningJob.Error unexpected: Translator Proxy does not support custom mining jobs"
         );
         Err(TproxyError::log(TproxyErrorKind::UnexpectedMessage(
@@ -1212,7 +1265,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         m: SetTargetOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        debug!("Received: {}", m);
+        debug!("Received from SV2 server: {}", m);
 
         let m_static = m.clone();
         let new_target = Target::from_le_bytes(m.target.to_array());
@@ -1343,7 +1396,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         m: SetGroupChannelOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        debug!("Received: {}", m);
+        debug!("Received from SV2 server: {}", m);
 
         if m.group_channel_id == AGGREGATED_CHANNEL_ID {
             warn!(
@@ -1495,6 +1548,54 @@ impl ChannelManager {
         }
 
         Ok(())
+    }
+
+    // Names, for operator-facing log lines, the SV2 channels a message sent to `channel_id`
+    // applies to, whether there are several, and the previous block hash they currently mine on.
+    //
+    // A message sent to a group channel applies to every channel in it; in aggregated mode that
+    // is the one aggregated channel.
+    fn describe_job_target(&self, channel_id: ChannelId) -> (String, bool, Option<String>) {
+        let prev_hash_of = |key: ChannelId| {
+            self.extended_channels
+                .with(&key, |channel| {
+                    channel
+                        .get_chain_tip()
+                        .map(|tip| format_prev_hash(&tip.prev_hash().to_array()))
+                })
+                .flatten()
+        };
+        if self.mode.is_aggregated() {
+            let id = self
+                .extended_channels
+                .with(&AGGREGATED_CHANNEL_ID, |channel| channel.get_channel_id())
+                .unwrap_or(channel_id);
+            return (
+                format!("SV2 channel {id}"),
+                false,
+                prev_hash_of(AGGREGATED_CHANNEL_ID),
+            );
+        }
+        match self.group_channels.with(&channel_id, |group| {
+            group.get_channel_ids().copied().collect::<Vec<_>>()
+        }) {
+            Some(members) => (
+                match members.as_slice() {
+                    [member] => format!("SV2 channel {member}"),
+                    _ => format!(
+                        "{} SV2 channels (group channel {channel_id})",
+                        members.len()
+                    ),
+                },
+                members.len() != 1,
+                members.first().and_then(|&member| prev_hash_of(member)),
+            ),
+            None => (
+                format!("SV2 channel {channel_id}"),
+                false,
+                prev_hash_of(channel_id),
+            ),
+        }
     }
 }
 

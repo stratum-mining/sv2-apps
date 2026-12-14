@@ -8,6 +8,7 @@ use crate::{
         downstream::{DownstreamData, Sv1ServerEvent},
         sv1_server::sv1_difficulty,
     },
+    utils::channel_label,
 };
 
 use stratum_apps::{
@@ -15,11 +16,14 @@ use stratum_apps::{
         bitcoin::Target,
         channels_sv2::{
             Vardiff,
-            target::{hash_rate_from_target, hash_rate_to_target},
+            target::{bytes_to_hex, hash_rate_from_target, hash_rate_to_target},
         },
         mining_sv2::SetTargetOwned,
     },
-    utils::types::{ChannelId, DownstreamId, Hashrate},
+    utils::{
+        log_format::format_hashrate,
+        types::{ChannelId, DownstreamId, Hashrate},
+    },
 };
 use tracing::{debug, error, trace, warn};
 
@@ -42,12 +46,9 @@ impl Sv1Server {
     /// This method implements the SV1 server's variable difficulty logic for all downstreams.
     /// Every 60 seconds, this method updates the difficulty state for each downstream.
     pub(super) async fn spawn_vardiff_loop(self: Arc<Self>) -> TproxyResult<(), error::Sv1Server> {
-        debug!("Variable difficulty adjustment enabled, starting vardiff loop");
-
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
         loop {
             ticker.tick().await;
-            debug!("Starting vardiff loop for downstreams");
 
             self.handle_vardiff_updates().await?;
         }
@@ -63,7 +64,6 @@ impl Sv1Server {
         let mut updates = Vec::new();
 
         self.vardiff.try_for_each_mut(|downstream_id, vardiff_state| {
-            debug!("Updating vardiff for downstream_id: {}", downstream_id);
             let (channel_id, hashrate, target) = match self
                 .with_registered_downstream(downstream_id, |downstream| {
                     downstream
@@ -86,10 +86,7 @@ impl Sv1Server {
             let Some(channel_id) = channel_id else {
                 // Upstream channel closure and downstream cleanup are asynchronous. A vardiff
                 // snapshot may briefly retain the downstream after its channel was cleared.
-                debug!(
-                    "Skipping vardiff update for downstream_id {} without an active channel",
-                    downstream_id
-                );
+                debug!("Skipping vardiff for SV1 client {downstream_id}: its SV2 channel is closed");
                 return Ok(());
             };
             let new_hashrate_opt =
@@ -130,6 +127,11 @@ impl Sv1Server {
                         }
                         return Err(e);
                     }
+                    debug!(
+                        "Vardiff: SV1 client {downstream_id} hashrate estimate {} -> {}",
+                        format_hashrate(hashrate),
+                        format_hashrate(new_hashrate)
+                    );
                     updates.push((downstream_id, channel_id, new_target, new_hashrate));
                 }
                 Ok(None) => {
@@ -308,7 +310,7 @@ impl Sv1Server {
 
             let Some(hashrate) = hashrate else {
                 trace!(
-                    "Excluding downstream {downstream_id} from aggregated UpdateChannel: channel is not open"
+                    "Vardiff: SV1 client {downstream_id} left out of the aggregated UpdateChannel, its SV2 channel is not open"
                 );
                 return Ok(());
             };
@@ -369,9 +371,10 @@ impl Sv1Server {
         set_target: SetTargetOwned,
     ) -> TproxyResult<(), error::Sv1Server> {
         let upstream_target = Target::from_le_bytes(set_target.target.to_array());
-        debug!(
-            "Received SetTarget for channel {}: upstream_target = {}",
-            set_target.channel_id, upstream_target
+        trace!(
+            "Channel manager -> SV1 server: SetTarget for {}, target {}",
+            channel_label(set_target.channel_id),
+            bytes_to_hex(&upstream_target.to_be_bytes())
         );
         // With vardiff disabled the upstream sets the miners' difficulty, so the hashrate reported
         // for them is the one its target implies.
@@ -488,7 +491,9 @@ impl Sv1Server {
                         return None;
                     }
                     trace!(
-                        "Queueing mining.set_difficulty for downstream {downstream_id}: target {target}, upstream target {upstream_target}"
+                        "SV1 server -> SV1 client {downstream_id}: mining.set_difficulty queued, target {}, SV2 channel target {}",
+                        bytes_to_hex(&target.to_be_bytes()),
+                        bytes_to_hex(&upstream_target.to_be_bytes())
                     );
                     data.advertised_target = Some(difficulty.target);
                     Some(difficulty)

@@ -7,7 +7,7 @@ use crate::{
     error::{self, Action, LoopControl, TproxyError, TproxyErrorKind, TproxyResult},
     utils::{
         AGGREGATED_CHANNEL_ID, AggregatedState, AtomicAggregatedState,
-        aggregated_upstream_user_identity, tlv_user_identity_from_sv1_worker_name,
+        aggregated_upstream_user_identity, channel_label, tlv_user_identity_from_sv1_worker_name,
     },
 };
 use async_channel::{Receiver, RecvError, Sender};
@@ -44,13 +44,14 @@ use stratum_apps::{
     sync::{SharedLock, SharedMap},
     task_manager::TaskManager,
     utils::{
+        log_format::format_hashrate,
         protocol_message_type::{MessageType, protocol_message_type},
         types::{ChannelId, DownstreamId, Hashrate, InboundFrame, OutboundFrame, RequestId},
     },
 };
 
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, trace, warn};
 
 /// Maximum number of concurrent downstream channels managed by the
 /// aggregated-mode shared [`ExtranonceAllocator`]. Determines
@@ -107,7 +108,6 @@ impl ChannelManagerIo {
     }
 
     fn close(&self) {
-        debug!("Dropping channel manager channels");
         self.upstream_sender.close();
         self.sv1_server_sender.close();
         self.upstream_receiver.close_and_drain();
@@ -459,8 +459,8 @@ impl ChannelManager {
         // default, so it appears nowhere in this application's own config and is
         // otherwise not recoverable from a running instance.
         match max_past_jobs {
-            Some(n) if n > 0 => info!(max_past_jobs = n, "past-jobs retention cap configured"),
-            _ => info!("past-jobs retention cap: using channels_sv2 default"),
+            Some(n) if n > 0 => debug!(max_past_jobs = n, "past-jobs retention cap configured"),
+            _ => debug!("past-jobs retention cap: using channels_sv2 default"),
         }
 
         let channel_manager_io = ChannelManagerIo::new(
@@ -524,14 +524,8 @@ impl ChannelManager {
                 // has to be bounded.
                 tokio::select! {
                     biased;
-                    _ = cancellation_token.cancelled() => {
-                        debug!("Channel manager received shutdown signal");
-                        break;
-                    }
-                    _ = fallback_token.cancelled() => {
-                        debug!("Channel manager fallback triggered");
-                        break;
-                    }
+                    _ = cancellation_token.cancelled() => break,
+                    _ = fallback_token.cancelled() => break,
                     received = self.channel_manager_io.upstream_receiver.recv() => {
                         if let Err(e) = self.clone().handle_message_from_upstream(received).await {
                             if let LoopControl::Break = self.handle_error_action(
@@ -564,7 +558,7 @@ impl ChannelManager {
             }
 
             self.channel_manager_io.close();
-            debug!("Channel manager message loop exited");
+            debug!("Channel manager stopped");
         }));
     }
 
@@ -736,14 +730,8 @@ impl ChannelManager {
                     );
                 }
 
-                debug!(
-                    request_id = open_channel_msg.request_id,
-                    %user_identity,
-                    nominal_hash_rate = hashrate,
-                    "Sending OpenExtendedMiningChannel to upstream"
-                );
-
                 let message = MiningOwned::OpenExtendedMiningChannel(open_channel_msg);
+                debug!("Sending to SV2 server: {message}");
                 let sv2_frame = OutboundFrame::from_message(AnyMessageOwned::Mining(message))
                     .map_err(TproxyError::shutdown)?;
                 self.channel_manager_io
@@ -796,12 +784,6 @@ impl ChannelManager {
                         });
                     match value {
                         Some(Ok(_result)) => {
-                            debug!(
-                                channel_id = upstream_extended_channel_id,
-                                sequence_number = m.sequence_number,
-                                "Forwarding valid extended share to upstream"
-                            );
-
                             // In aggregated mode, use a single sequence counter for all valid
                             // shares.
                             m.sequence_number =
@@ -819,7 +801,7 @@ impl ChannelManager {
                             return Ok(());
                         }
                         Some(Err(validation_error)) => {
-                            debug!(
+                            warn!(
                                 channel_id = upstream_extended_channel_id,
                                 ?validation_error,
                                 "SubmitSharesExtended rejected by upstream channel validation"
@@ -827,7 +809,7 @@ impl ChannelManager {
                             return Ok(());
                         }
                         None => {
-                            debug!(
+                            warn!(
                                 channel_id = upstream_extended_channel_id,
                                 "SubmitSharesExtended references an unknown upstream channel"
                             );
@@ -842,11 +824,6 @@ impl ChannelManager {
                         });
                     match value {
                         Some(Ok(_result)) => {
-                            debug!(
-                                channel_id = m.channel_id,
-                                sequence_number = m.sequence_number,
-                                "Forwarding valid extended share to upstream"
-                            );
                             // In non-aggregated mode, each downstream channel has its own sequence
                             // counter.
                             m.sequence_number = self.next_share_sequence_number(m.channel_id);
@@ -881,7 +858,7 @@ impl ChannelManager {
                             return Ok(());
                         }
                         Some(Err(validation_error)) => {
-                            debug!(
+                            warn!(
                                 channel_id = m.channel_id,
                                 ?validation_error,
                                 "SubmitSharesExtended rejected by upstream channel validation"
@@ -889,13 +866,24 @@ impl ChannelManager {
                             return Ok(());
                         }
                         None => {
-                            debug!(
+                            warn!(
                                 channel_id = m.channel_id,
                                 "SubmitSharesExtended references an unknown upstream channel"
                             );
                             return Ok(());
                         }
                     }
+                }
+
+                match sv1_worker_name.as_deref().filter(|name| !name.is_empty()) {
+                    Some(name) => info!(
+                        "Share from {name} sent to the SV2 server on SV2 channel {}",
+                        m.channel_id
+                    ),
+                    None => info!(
+                        "Share sent to the SV2 server on SV2 channel {}",
+                        m.channel_id
+                    ),
                 }
 
                 // Send the share upstream (common for both aggregated and non-aggregated modes)
@@ -913,6 +901,10 @@ impl ChannelManager {
                         let tlv_user_identity =
                             tlv_user_identity_from_sv1_worker_name(sv1_worker_name)
                                 .map_err(TproxyError::shutdown)?;
+                        debug!(
+                            "Sending to SV2 server: {m} with worker name {}",
+                            tlv_user_identity.as_str()
+                        );
                         let tlv = tlv_user_identity.to_tlv().map_err(TproxyError::shutdown)?;
                         let tlv_list = TlvList::from_slice(&[tlv]).map_err(|e| {
                             error!(error = ?e, "Failed to create TLV list");
@@ -946,6 +938,7 @@ impl ChannelManager {
 
                 if !sent {
                     let message = MiningOwned::SubmitSharesExtended(m);
+                    debug!("Sending to SV2 server: {message}");
                     let sv2_frame = OutboundFrame::from_message(AnyMessageOwned::Mining(message))
                         .map_err(TproxyError::shutdown)?;
                     self.channel_manager_io
@@ -959,7 +952,15 @@ impl ChannelManager {
                 }
             }
             MiningOwned::UpdateChannel(mut m) => {
-                debug!("Received UpdateChannel from SV1Server: {}", m);
+                trace!(
+                    "SV1 server -> channel manager: UpdateChannel for {}, {}",
+                    if self.mode.is_aggregated() {
+                        channel_label(AGGREGATED_CHANNEL_ID)
+                    } else {
+                        channel_label(m.channel_id)
+                    },
+                    format_hashrate(m.nominal_hash_rate)
+                );
 
                 if self.mode.is_aggregated() {
                     // Update the aggregated channel's nominal hashrate so
@@ -998,13 +999,9 @@ impl ChannelManager {
                     )
                 });
 
-                debug!(
-                    channel_id = m.channel_id,
-                    nominal_hash_rate = m.nominal_hash_rate,
-                    "Sending UpdateChannel to upstream"
-                );
                 // Forward UpdateChannel message to upstream
                 let message = MiningOwned::UpdateChannel(m);
+                debug!("Sending to SV2 server: {message}");
                 let sv2_frame = OutboundFrame::from_message(AnyMessageOwned::Mining(message))
                     .map_err(TproxyError::shutdown)?;
 
@@ -1018,7 +1015,10 @@ impl ChannelManager {
                     })?;
             }
             MiningOwned::CloseChannel(m) => {
-                debug!("Received CloseChannel from Sv1Server: {m}");
+                trace!(
+                    "SV1 server -> channel manager: CloseChannel for {}",
+                    channel_label(m.channel_id)
+                );
 
                 // Guard: never remove the aggregated upstream sentinel entry
                 // here. `AGGREGATED_CHANNEL_ID` represents the single shared
@@ -1041,10 +1041,7 @@ impl ChannelManager {
                 //   on that one slot), so the prefix's `Weak` reference fails to upgrade and there
                 //   is nothing to clear.
                 if self.extended_channels.remove(&m.channel_id).is_some() {
-                    debug!(
-                        channel_id = m.channel_id,
-                        "Removed channel from extended_channels"
-                    );
+                    trace!("Removed channel {} from extended_channels", m.channel_id);
                 } else {
                     debug!(
                         channel_id = m.channel_id,
@@ -1071,6 +1068,7 @@ impl ChannelManager {
                 // them disconnects.
                 if !self.mode.is_aggregated() {
                     let message = MiningOwned::CloseChannel(m);
+                    debug!("Sending to SV2 server: {message}");
                     let sv2_frame = OutboundFrame::from_message(AnyMessageOwned::Mining(message))
                         .map_err(TproxyError::shutdown)?;
 
@@ -1412,10 +1410,7 @@ impl ChannelManager {
             .for_each_mut(|group_channel_id, group_channel| {
                 if group_channel.has_channel_id(channel_id) {
                     group_channel.remove_channel_id(channel_id);
-                    debug!(
-                        channel_id,
-                        group_channel_id, "Removed channel from group channel"
-                    );
+                    trace!("Removed channel {channel_id} from group channel {group_channel_id}");
                     if group_channel.is_empty() {
                         emptied_groups.push(group_channel_id);
                     }
@@ -1430,7 +1425,7 @@ impl ChannelManager {
                 })
                 .is_some()
             {
-                debug!(group_channel_id, "Removed empty group channel");
+                trace!("Removed empty group channel {group_channel_id}");
             }
         }
     }

@@ -11,9 +11,9 @@ use stratum_apps::{
         handlers_sv2::HandleExtensionsFromServerOwnedAsync,
         parsers_sv2::{AnyMessageOwned, Tlv},
     },
-    utils::types::OutboundFrame,
+    utils::{log_format::describe_extensions, types::OutboundFrame},
 };
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 #[cfg_attr(not(test), hotpath::measure_all)]
 impl HandleExtensionsFromServerOwnedAsync for ChannelManager {
@@ -34,7 +34,7 @@ impl HandleExtensionsFromServerOwnedAsync for ChannelManager {
         msg: RequestExtensionsSuccessOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        debug!("Received: {}", msg);
+        debug!("Received from SV2 server: {}", msg);
 
         let supported: Vec<u16> = msg.supported_extensions.into_inner();
 
@@ -48,18 +48,22 @@ impl HandleExtensionsFromServerOwnedAsync for ChannelManager {
 
         if !missing_required.is_empty() {
             warn!(
-                missing_extensions = ?missing_required,
-                "RequestExtensions rejected: upstream does not support required extensions (falling back)"
+                missing_extensions = %describe_extensions(&missing_required),
+                "SV2 server does not support required extensions; preparing fallback"
             );
             return Err(TproxyError::fallback(TproxyErrorKind::General(format!(
                 "Server does not support required extensions: {missing_required:?}"
             ))));
         }
 
-        debug!(
-            ?supported,
-            "Negotiated extensions with upstream successfully"
-        );
+        if supported.is_empty() {
+            debug!("SV2 server accepted none of the requested extensions");
+        } else {
+            info!(
+                "SV2 server accepted extensions: {}",
+                describe_extensions(&supported)
+            );
+        }
 
         // Store the negotiated extensions in the shared channel manager data
         self.negotiated_extensions
@@ -75,7 +79,7 @@ impl HandleExtensionsFromServerOwnedAsync for ChannelManager {
         msg: RequestExtensionsErrorOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        debug!("Received: {}", msg);
+        debug!("Received from SV2 server: {}", msg);
 
         let unsupported: Vec<u16> = msg.unsupported_extensions.into_inner();
         let required_by_server: Vec<u16> = msg.required_extensions.into_inner();
@@ -90,8 +94,8 @@ impl HandleExtensionsFromServerOwnedAsync for ChannelManager {
 
         if !missing_required.is_empty() {
             warn!(
-                missing_extensions = ?missing_required,
-                "RequestExtensions rejected: upstream does not support required extensions (falling back)"
+                missing_extensions = %describe_extensions(&missing_required),
+                "SV2 server does not support required extensions; preparing fallback"
             );
             return Err(TproxyError::fallback(
                 TproxyErrorKind::RequiredExtensionsNotSupported(missing_required),
@@ -116,8 +120,8 @@ impl HandleExtensionsFromServerOwnedAsync for ChannelManager {
             if !cannot_support.is_empty() {
                 // Server requires extensions we don't support - must fail over
                 warn!(
-                    unsupported_extensions = ?cannot_support,
-                    "RequestExtensions failed: upstream requires unsupported extensions (falling back)"
+                    unsupported_extensions = %describe_extensions(&cannot_support),
+                    "SV2 server requires extensions tProxy does not support; preparing fallback"
                 );
                 return Err(TproxyError::fallback(
                     TproxyErrorKind::ServerRequiresUnsupportedExtensions(cannot_support),
@@ -125,15 +129,13 @@ impl HandleExtensionsFromServerOwnedAsync for ChannelManager {
             }
 
             // All required extensions are supported - we should retry with them included
-            debug!(
-                required_extensions = ?can_support,
-                "Retrying RequestExtensions with upstream-required extensions"
-            );
+            debug!("Retrying RequestExtensions with the extensions the SV2 server requires");
 
             let new_require_extensions = RequestExtensionsOwned {
                 request_id: msg.request_id + 1,
                 requested_extensions: Seq064KOwned::new(can_support).unwrap(),
             };
+            debug!("Sending to SV2 server: {new_require_extensions}");
 
             let sv2_frame = OutboundFrame::from_message(AnyMessageOwned::Extensions(
                 new_require_extensions.into(),

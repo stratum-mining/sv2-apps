@@ -182,10 +182,17 @@ impl Upstream {
                 LoopControl::Continue
             }
             Action::Fallback => {
-                warn!(
-                    error_kind = ?e.kind,
-                    "{context} requested fallback"
-                );
+                if matches!(e.kind, TproxyErrorKind::ChannelErrorReceiver(_)) {
+                    warn!(
+                        server = %self.address,
+                        "Lost connection to SV2 server; disconnecting all SV1 clients"
+                    );
+                } else {
+                    warn!(
+                        error_kind = ?e.kind,
+                        "{context} requested fallback"
+                    );
+                }
                 fallback_token.cancel();
                 LoopControl::Break
             }
@@ -204,15 +211,18 @@ impl Upstream {
                     // The runtime follows the request once every component has shut down,
                     // through the same coordinated teardown as a fallback.
                     Ok(true) => {
-                        info!(%request, "Upstream requested reconnect");
+                        info!(
+                            "SV2 server asked to reconnect to {}, reconnecting there",
+                            request.upstream()
+                        );
                         fallback_token.cancel();
                         LoopControl::Break
                     }
                     Ok(false) => {
-                        debug!(
-                            %request,
+                        warn!(
+                            server = %request.upstream(),
                             min_interval_secs = PROTOCOL_RECONNECT_MIN_INTERVAL.as_secs(),
-                            "Upstream requested reconnect ignored (within minimum interval)"
+                            "Ignoring SV2 server reconnect request (within minimum interval)"
                         );
                         LoopControl::Continue
                     }
@@ -268,12 +278,6 @@ impl Upstream {
         required_extensions: Vec<u16>,
         protocol_reconnect: SharedLock<ProtocolReconnect>,
     ) -> TproxyResult<Self, error::Upstream> {
-        debug!(
-            host = %upstream.host,
-            port = upstream.port,
-            "Connecting to upstream"
-        );
-
         if cancellation_token.is_cancelled() {
             debug!("Shutdown signal received during upstream connection attempt; aborting");
             return Err(TproxyError::shutdown(
@@ -284,7 +288,7 @@ impl Upstream {
         let candidate_addrs = resolve_host(&upstream.host, upstream.port)
             .await
             .map_err(|e| {
-                warn!(
+                debug!(
                     host = %upstream.host,
                     port = upstream.port,
                     error = %e,
@@ -304,7 +308,7 @@ impl Upstream {
         {
             Ok(socket) => {
                 let resolved_addr = socket.peer_addr().map_err(TproxyError::fallback)?;
-                debug!(addr = %resolved_addr, "Connected to upstream");
+                debug!("TCP connected to SV2 server {resolved_addr}");
 
                 tokio::select! {
                     biased;
@@ -336,10 +340,7 @@ impl Upstream {
                                     channel_manager_sender,
                                     channel_manager_receiver,
                                 );
-                                debug!(
-                                    "Successfully initialized upstream channel with {}",
-                                    resolved_addr
-                                );
+                                debug!("Noise handshake completed with SV2 server {resolved_addr}");
 
                                 Ok(Self {
                                     upstream_io,
@@ -350,7 +351,7 @@ impl Upstream {
                                 })
                             }
                             Err(e) => {
-                                warn!(
+                                debug!(
                                     addr = %resolved_addr,
                                     error = %e,
                                     "Failed Noise handshake with upstream (triggering fallback)"
@@ -364,7 +365,7 @@ impl Upstream {
                 }
             }
             Err(e) => {
-                warn!(
+                debug!(
                     candidates = ?candidate_addrs,
                     error = %e,
                     "Failed to connect to upstream candidate addresses (triggering fallback)"
@@ -408,7 +409,7 @@ impl Upstream {
             }
             result = self.setup_connection() => {
                 if let Err(e) = result {
-                    error!(error = ?e, "Failed to set up connection with upstream");
+                    debug!(error = ?e, "Failed to set up connection with upstream");
                     return Err(e);
                 }
             }
@@ -429,10 +430,10 @@ impl Upstream {
     /// The handshake establishes the protocol version, capabilities, and
     /// other connection parameters needed for SV2 communication.
     pub(crate) async fn setup_connection(&mut self) -> TproxyResult<(), error::Upstream> {
-        debug!("Upstream: initiating SV2 handshake...");
         // Build SetupConnection message
         let setup_conn_msg = Self::get_setup_connection_message(2, 2, &self.address, false)
             .map_err(TproxyError::shutdown)?;
+        debug!("Sending to SV2 server: {setup_conn_msg}");
         let sv2_frame = OutboundFrame::from_message(Message::Common(setup_conn_msg.into()))
             .map_err(|error| {
                 error!(error = ?error, "Failed to serialize SetupConnection message");
@@ -450,12 +451,9 @@ impl Upstream {
             })?;
 
         let mut incoming: InboundFrame = match self.upstream_io.upstream_receiver.recv().await {
-            Ok(frame) => {
-                debug!("Received handshake response from upstream.");
-                frame
-            }
+            Ok(frame) => frame,
             Err(e) => {
-                warn!(error = %e, "Upstream connection closed during handshake");
+                debug!(error = %e, "Upstream connection closed during handshake");
                 return Err(TproxyError::fallback(e));
             }
         };
@@ -478,7 +476,6 @@ impl Upstream {
 
         self.handle_common_message_frame_from_server(None, header, payload)
             .await?;
-        debug!("Upstream: handshake completed successfully.");
 
         // Send RequestExtensions message if there are any required extensions
         if !self.required_extensions.is_empty() {
@@ -488,10 +485,7 @@ impl Upstream {
                     .map_err(TproxyError::shutdown)?,
             };
 
-            debug!(
-                required_extensions = ?self.required_extensions,
-                "Sending RequestExtensions to upstream"
-            );
+            debug!("Sending to SV2 server: {require_extensions}");
 
             let sv2_frame =
                 OutboundFrame::from_message(AnyMessageOwned::Extensions(require_extensions.into()))
@@ -517,16 +511,10 @@ impl Upstream {
     ) -> TproxyResult<(), error::Upstream> {
         let mut sv2_frame = received.map_err(TproxyError::fallback)?;
 
-        debug!("Upstream: received frame.");
         let header = sv2_frame.header();
 
         match protocol_message_type(header.ext_type(), header.msg_type()) {
             MessageType::Common => {
-                debug!(
-                    extension_type = header.ext_type(),
-                    message_type = header.msg_type(),
-                    "Handling common message from upstream"
-                );
                 self.handle_common_message_frame_from_server(None, header, sv2_frame.payload())
                     .await?;
             }
@@ -565,10 +553,6 @@ impl Upstream {
     ) -> TproxyResult<(), error::Upstream> {
         let sv2_frame = received.map_err(TproxyError::shutdown)?;
 
-        debug!(
-            "Upstream: sending sv2 frame from channel manager: {:?}",
-            sv2_frame
-        );
         self.upstream_io
             .upstream_sender
             .send(sv2_frame)
@@ -601,16 +585,10 @@ impl Upstream {
                     biased;
 
                     // Handle app shutdown signal
-                    _ = cancellation_token.cancelled() => {
-                        debug!("Upstream received shutdown signal");
-                        break;
-                    }
+                    _ = cancellation_token.cancelled() => break,
 
                     // Handle fallback trigger
-                    _ = fallback_token.cancelled() => {
-                        debug!("Upstream fallback triggered");
-                        break;
-                    }
+                    _ = fallback_token.cancelled() => break,
 
                     received = self.upstream_io.upstream_receiver.recv() => {
                         if let Err(e) = self.clone().handle_message_from_upstream(received).await {
@@ -640,7 +618,7 @@ impl Upstream {
             }
 
             self.upstream_io.close();
-            debug!("Upstream message loop exited");
+            debug!("SV2 server connection stopped");
         }));
 
         Ok(())

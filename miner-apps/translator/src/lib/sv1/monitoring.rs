@@ -16,7 +16,7 @@ use stratum_apps::{
     utils::types::DownstreamId,
 };
 use tokio_util::sync::CancellationToken;
-use tracing::debug;
+use tracing::{debug, info, trace};
 
 use crate::sv1::{Downstream, Sv1Server};
 
@@ -138,32 +138,20 @@ impl Sv1Server {
         let mut discovered_miners = Vec::new();
         let mut last_discovery = None::<Instant>;
 
-        debug!(
-            refresh_interval_secs = refresh_interval.as_secs(),
-            discovery_interval_secs = MINER_TELEMETRY_DISCOVERY_INTERVAL.as_secs(),
-            "Starting SV1 miner telemetry loop"
+        info!(
+            "Reading SV1 miner telemetry from {} every {} s",
+            discovery_cidrs.join(", "),
+            refresh_interval.as_secs()
         );
 
         loop {
             tokio::select! {
-                _ = cancellation_token.cancelled() => {
-                    debug!("SV1 miner telemetry loop received shutdown signal");
-                    break;
-                }
-                _ = fallback_token.cancelled() => {
-                    debug!("SV1 miner telemetry loop received fallback signal");
-                    break;
-                }
+                _ = cancellation_token.cancelled() => break,
+                _ = fallback_token.cancelled() => break,
                 _ = interval.tick() => {
                     tokio::select! {
-                        _ = cancellation_token.cancelled() => {
-                            debug!("SV1 miner telemetry loop received shutdown signal");
-                            break;
-                        }
-                        _ = fallback_token.cancelled() => {
-                            debug!("SV1 miner telemetry loop received fallback signal");
-                            break;
-                        }
+                        _ = cancellation_token.cancelled() => break,
+                        _ = fallback_token.cancelled() => break,
                         _ = async {
                             let should_discover = last_discovery
                                 .map(|last| last.elapsed() >= MINER_TELEMETRY_DISCOVERY_INTERVAL)
@@ -196,7 +184,7 @@ impl Sv1Server {
             .iter()
             .map(|(downstream_id, _)| *downstream_id)
             .collect::<HashSet<_>>();
-        debug!(
+        trace!(
             ?downstreams,
             ?discovered_miners,
             pool_port = self.config.downstream_port,
