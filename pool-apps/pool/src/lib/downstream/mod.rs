@@ -524,7 +524,7 @@ mod tests {
         downstream
             .start(
                 CancellationToken::new(),
-                Arc::new(TaskManager::new()),
+                Arc::new(TaskManager::default()),
                 |_| {},
             )
             .await;

@@ -227,7 +227,7 @@ mod tests {
         let (inbound_tx, _inbound_rx) = async_channel::unbounded();
         let cancellation_token = CancellationToken::new();
         spawn_io_tasks(
-            Arc::new(TaskManager::new()),
+            Arc::new(TaskManager::default()),
             reader,
             writer,
             outbound_rx,
@@ -249,7 +249,7 @@ mod tests {
         let (outbound_tx, outbound_rx) = async_channel::unbounded();
         let (inbound_tx, _inbound_rx) = async_channel::unbounded();
         spawn_io_tasks(
-            Arc::new(TaskManager::new()),
+            Arc::new(TaskManager::default()),
             reader,
             writer,
             outbound_rx,

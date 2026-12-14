@@ -700,7 +700,7 @@ mod tests {
                 "addr(tb1qa0sm0hxzj0x25rh8gw5xlzwlsfvvyz8u96w3p8)",
             )
             .unwrap(),
-            Arc::new(TaskManager::new()),
+            Arc::new(TaskManager::default()),
         )
         .await
         .unwrap()
@@ -1159,7 +1159,7 @@ mod tests {
         jd.downstream_clients.insert(0, Downstream::disconnected(0));
 
         let cancellation_token = CancellationToken::new();
-        let task_manager = Arc::new(TaskManager::new());
+        let task_manager = Arc::new(TaskManager::default());
         jd.clone()
             .start(cancellation_token.clone(), task_manager.clone())
             .await
@@ -1219,7 +1219,7 @@ mod tests {
         let jd = new_test_job_declarator(Arc::new(CountingEngine::default())).await;
         let cancellation_token = CancellationToken::new();
         jd.clone()
-            .start(cancellation_token.clone(), Arc::new(TaskManager::new()))
+            .start(cancellation_token.clone(), Arc::new(TaskManager::default()))
             .await
             .unwrap();
 
@@ -1249,7 +1249,7 @@ mod tests {
         jd.downstream_clients.insert(0, Downstream::disconnected(0));
         let token = jd.token_manager.allocate(0, "farm_01".to_string());
         jd.clone()
-            .start(CancellationToken::new(), Arc::new(TaskManager::new()))
+            .start(CancellationToken::new(), Arc::new(TaskManager::default()))
             .await
             .unwrap();
 

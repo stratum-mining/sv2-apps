@@ -483,7 +483,7 @@ mod tests {
         jd.start(
             CancellationToken::new(),
             FallbackCoordinator::new(),
-            Arc::new(TaskManager::new()),
+            Arc::new(TaskManager::default()),
         )
         .await;
 

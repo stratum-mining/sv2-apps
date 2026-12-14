@@ -1142,7 +1142,7 @@ mod tests {
             .insert(1, downstream_sender);
 
         let cancellation_token = CancellationToken::new();
-        let task_manager = Arc::new(TaskManager::new());
+        let task_manager = Arc::new(TaskManager::default());
         manager
             .clone()
             .start(

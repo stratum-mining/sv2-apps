@@ -392,7 +392,7 @@ mod tests {
     use super::*;
 
     fn token_manager() -> TokenManager {
-        TokenManager::new(CancellationToken::new(), Arc::new(TaskManager::new()))
+        TokenManager::new(CancellationToken::new(), Arc::new(TaskManager::default()))
     }
 
     #[tokio::test]

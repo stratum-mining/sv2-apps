@@ -1493,7 +1493,7 @@ mod tests {
         downstream.clone().start(
             CancellationToken::new(),
             FallbackCoordinator::new(),
-            Arc::new(TaskManager::new()),
+            Arc::new(TaskManager::default()),
             || async {},
         );
 

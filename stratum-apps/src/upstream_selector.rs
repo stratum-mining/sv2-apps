@@ -815,7 +815,7 @@ mod tests {
         let generation = FallbackCoordinator::new();
 
         selector.start_probe(
-            &TaskManager::new(),
+            &TaskManager::default(),
             CancellationToken::new(),
             &generation,
             |_, _| answers(true),
@@ -836,7 +836,7 @@ mod tests {
 
         let probe_closed = Arc::clone(&closed);
         selector.start_probe(
-            &TaskManager::new(),
+            &TaskManager::default(),
             CancellationToken::new(),
             &generation,
             move |_, coordinator: FallbackCoordinator| {

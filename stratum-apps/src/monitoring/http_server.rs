@@ -33,7 +33,6 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::net::TcpListener;
-use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 use utoipa::{IntoParams, OpenApi, ToSchema};
 use utoipa_swagger_ui::SwaggerUi;
@@ -341,14 +340,15 @@ impl BoundMonitoringServer {
         result.map_err(|e| e.into())
     }
 
-    /// Runs the server in a task of `task_manager` until `application`, the application's
-    /// shutdown signal, is cancelled. A server that fails cancels it: the application does not
-    /// go on without the API it was configured to serve.
-    pub fn spawn(self, task_manager: &TaskManager, application: CancellationToken) {
-        task_manager.spawn(async move {
-            if let Err(e) = self.run(application.clone().cancelled_owned()).await {
+    /// Runs the server in a task of `application`, the task manager of what lasts as long as the
+    /// application does, until that is told to stop. A server that fails stops it: the application
+    /// does not go on without the API it was configured to serve.
+    pub fn spawn(self, application: &TaskManager) {
+        let shutdown = application.token().clone();
+        application.spawn(async move {
+            if let Err(e) = self.run(shutdown.clone().cancelled_owned()).await {
                 error!("Monitoring server error: {e:?}");
-                application.cancel();
+                shutdown.cancel();
             }
             info!("Monitoring server task exited");
         });

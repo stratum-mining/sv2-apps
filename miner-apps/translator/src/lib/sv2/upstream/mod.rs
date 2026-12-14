@@ -730,7 +730,7 @@ mod tests {
             .run_upstream_task(
                 CancellationToken::new(),
                 FallbackCoordinator::new(),
-                Arc::new(TaskManager::new()),
+                Arc::new(TaskManager::default()),
             )
             .unwrap();
 

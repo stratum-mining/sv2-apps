@@ -168,9 +168,10 @@ impl PoolRuntime<Init> {
             .consensus_encode(&mut encoded_outputs)
             .map_err(|err| PoolErrorKind::Io(err.into()))?;
 
+        let task_manager = Arc::new(TaskManager::new(pool.cancellation_token.clone()));
         Ok(PoolRuntime {
             pool,
-            task_manager: Arc::new(TaskManager::new()),
+            task_manager,
             state: Init,
             jd: None,
             bitcoin_core_sv2: None,

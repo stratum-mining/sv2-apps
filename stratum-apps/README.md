@@ -14,6 +14,7 @@ This crate is organized into several main modules:
 - **`config_helpers`** - Configuration management helpers (from `config_helpers_sv2`)  
 - **`payout`** - Shared payout-mode parsing and coinbase-output distribution helpers
 - **`fallback_coordinator`** - Runtime fallback cancellation and acknowledgement helpers
+- **`mining_run`** - One run of mining, which a component's error ends without ending the application
 - **`upstream_selector`** - Upstream priority, failure backoff, connection walks and probes shared by
   the miner-side applications
 - **`upstream_channel`** - The hashrate and `max_target` a proxy asks its upstream for, the bound of

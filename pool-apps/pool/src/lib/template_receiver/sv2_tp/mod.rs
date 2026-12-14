@@ -435,7 +435,7 @@ mod tests {
             .start(
                 "127.0.0.1:1234".to_string(),
                 CancellationToken::new(),
-                Arc::new(TaskManager::new()),
+                Arc::new(TaskManager::default()),
             )
             .await
             .expect("the handshake succeeds");

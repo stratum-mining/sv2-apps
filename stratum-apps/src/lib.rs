@@ -72,6 +72,7 @@ pub mod utils;
 pub mod monitoring;
 
 // Task orchestrator used in SRI apps.
+#[cfg(feature = "tokio-util")]
 pub mod task_manager;
 /// Template provider type
 ///
@@ -88,6 +89,10 @@ pub mod payout;
 /// Fallback coordinator
 #[cfg(feature = "fallback-coordinator")]
 pub mod fallback_coordinator;
+
+/// One run of mining, which an application outlives and follows with the next
+#[cfg(feature = "tokio-util")]
+pub mod mining_run;
 
 /// Upstream selection shared by the miner-side applications
 #[cfg(feature = "fallback-coordinator")]

@@ -3965,7 +3965,7 @@ mod tests {
             .run_channel_manager_tasks(
                 CancellationToken::new(),
                 FallbackCoordinator::new(),
-                Arc::new(TaskManager::new()),
+                Arc::new(TaskManager::default()),
             )
             .await;
 

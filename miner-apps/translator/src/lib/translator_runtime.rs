@@ -182,7 +182,7 @@ impl TranslatorRuntime<Init> {
         Ok(TranslatorRuntime {
             tproxy_mode,
             fallback_coordinator: FallbackCoordinator::new(),
-            task_manager: Arc::new(TaskManager::new()),
+            task_manager: Arc::new(TaskManager::new(translator.cancellation_token.clone())),
             translator,
             upstreams,
             protocol_reconnect: SharedLock::new(ProtocolReconnect::default()),

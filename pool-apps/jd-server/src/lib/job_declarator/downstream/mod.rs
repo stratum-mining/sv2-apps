@@ -1032,7 +1032,9 @@ mod tests {
             )))
             .await
             .unwrap();
-        downstream.start(Arc::new(TaskManager::new()), |_| {}).await;
+        downstream
+            .start(Arc::new(TaskManager::default()), |_| {})
+            .await;
         downstream_outbox
             .recv()
             .await

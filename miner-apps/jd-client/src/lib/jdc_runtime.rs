@@ -348,7 +348,7 @@ impl JdcRuntime<Init> {
             miner_coinbase_outputs,
             mode,
             fallback_coordinator: FallbackCoordinator::new(),
-            task_manager: Arc::new(TaskManager::new()),
+            task_manager: Arc::new(TaskManager::new(jd_client.cancellation_token.clone())),
             bitcoin_core_sv2: None,
             jd_client,
             upstreams,
