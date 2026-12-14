@@ -89,6 +89,10 @@ pub mod payout;
 #[cfg(feature = "fallback-coordinator")]
 pub mod fallback_coordinator;
 
+/// One run of mining, which an application outlives and follows with the next
+#[cfg(feature = "tokio-util")]
+pub mod mining_run;
+
 /// Upstream selection shared by the miner-side applications
 #[cfg(feature = "fallback-coordinator")]
 pub mod upstream_selector;
