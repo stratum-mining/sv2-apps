@@ -79,6 +79,10 @@ pub mod task_manager;
 /// Provides the type of template provider that will be used.
 pub mod tp_type;
 
+/// The connection to Bitcoin Core over IPC that Pool and JDC take their templates from
+#[cfg(all(feature = "bitcoin-core-sv2", feature = "core", feature = "tokio-util"))]
+pub mod bitcoin_core_tdp;
+
 /// Creates a CoinbaseOutputConstraints message from a list of coinbase outputs
 pub mod coinbase_output_constraints;
 

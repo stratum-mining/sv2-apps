@@ -3,13 +3,13 @@
 //! Provides [`PoolRuntime`], a structured state-machine orchestrating the pool's
 //! initialization, bootstrap stages, background service loops, and graceful teardown.
 
-use std::{sync::Arc, thread::JoinHandle};
+use std::sync::Arc;
 use stratum_apps::stratum_core::parsers_sv2::{MiningOwned, TemplateDistributionOwned};
 
 use async_channel::{Receiver, Sender, unbounded};
 
 use stratum_apps::{
-    bitcoin_core_sv2::CancellationToken,
+    bitcoin_core_tdp::{BitcoinCoreSv2TDPConfig, connect_to_bitcoin_core},
     stratum_core::{
         bitcoin::{TxOut, consensus::Encodable},
         parsers_sv2::Tlv,
@@ -18,7 +18,7 @@ use stratum_apps::{
     tp_type::TemplateProviderType,
     utils::types::{DownstreamId, GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS},
 };
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 use jd_server_sv2::job_declarator::{
     JobDeclarator,
@@ -27,12 +27,7 @@ use jd_server_sv2::job_declarator::{
 
 use super::PoolSv2;
 use crate::{
-    channel_manager::ChannelManager,
-    error::PoolErrorKind,
-    template_receiver::{
-        bitcoin_core::{BitcoinCoreSv2TDPConfig, connect_to_bitcoin_core},
-        sv2_tp::Sv2Tp,
-    },
+    channel_manager::ChannelManager, error::PoolErrorKind, template_receiver::sv2_tp::Sv2Tp,
 };
 
 struct Io {
@@ -42,11 +37,6 @@ struct Io {
     channel_manager_to_tp_receiver: Receiver<TemplateDistributionOwned>,
     tp_to_channel_manager_sender: Sender<TemplateDistributionOwned>,
     tp_to_channel_manager_receiver: Receiver<TemplateDistributionOwned>,
-}
-
-struct BitcoinCoreSv2Handle {
-    join_handle: JoinHandle<()>,
-    cancellation_token: CancellationToken,
 }
 
 pub(super) struct Init;
@@ -102,7 +92,6 @@ pub(super) struct PoolRuntime<State> {
     task_manager: Arc<TaskManager>,
     state: State,
     jd: Option<JobDeclarator>,
-    bitcoin_core_sv2: Option<BitcoinCoreSv2Handle>,
     encoded_outputs: Vec<u8>,
     coinbase_outputs: Vec<TxOut>,
 }
@@ -114,7 +103,6 @@ impl<State> PoolRuntime<State> {
             task_manager: self.task_manager,
             state: Failed,
             jd: self.jd,
-            bitcoin_core_sv2: self.bitcoin_core_sv2,
             encoded_outputs: self.encoded_outputs,
             coinbase_outputs: self.coinbase_outputs,
         }
@@ -132,22 +120,11 @@ impl<State> PoolRuntime<State> {
             jd.shutdown();
         }
 
-        if let Some(bitcoin_core_sv2) = self.bitcoin_core_sv2.take() {
-            bitcoin_core_sv2.cancellation_token.cancel();
-
-            info!("Waiting for BitcoinCoreSv2TDP dedicated thread to shutdown...");
-            match bitcoin_core_sv2.join_handle.join() {
-                Ok(_) => info!("BitcoinCoreSv2TDP dedicated thread shutdown complete."),
-                Err(e) => error!("BitcoinCoreSv2TDP dedicated thread error: {e:?}"),
-            }
-        }
-
         warn!(
             "Graceful shutdown: waiting {} seconds for tasks to finish",
             GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS
         );
-        let timeout = std::time::Duration::from_secs(GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS);
-        if self.task_manager.join_or_abort(timeout).await {
+        if self.task_manager.finish().await {
             info!("All tasks joined cleanly");
         } else {
             warn!("Forced shutdown complete");
@@ -174,7 +151,6 @@ impl PoolRuntime<Init> {
             task_manager,
             state: Init,
             jd: None,
-            bitcoin_core_sv2: None,
             coinbase_outputs,
             encoded_outputs,
         })
@@ -201,7 +177,6 @@ impl PoolRuntime<Init> {
             pool: self.pool,
             task_manager: self.task_manager,
             jd: self.jd,
-            bitcoin_core_sv2: self.bitcoin_core_sv2,
             coinbase_outputs: self.coinbase_outputs,
             encoded_outputs: self.encoded_outputs,
             state: IoReady { io },
@@ -333,7 +308,6 @@ impl PoolRuntime<IoReady> {
             pool: self.pool,
             task_manager: self.task_manager,
             jd,
-            bitcoin_core_sv2: None,
             coinbase_outputs: self.coinbase_outputs,
             encoded_outputs: self.encoded_outputs,
             state: new_state,
@@ -346,7 +320,6 @@ impl PoolRuntime<JdsReady> {
         self,
     ) -> Result<PoolRuntime<TemplateProviderReady>, (PoolErrorKind, PoolRuntime<JdsReady>)> {
         let cancellation_token = self.pool.cancellation_token.clone();
-        let mut bitcoin_core_sv2: Option<BitcoinCoreSv2Handle> = None;
 
         match self.pool.config.template_provider_type().clone() {
             TemplateProviderType::Sv2Tp {
@@ -413,7 +386,6 @@ impl PoolRuntime<JdsReady> {
                 let incoming_tdp_receiver = self.state.io.channel_manager_to_tp_receiver.clone();
                 let outgoing_tdp_sender = self.state.io.tp_to_channel_manager_sender.clone();
 
-                let bitcoin_core_cancellation_token = CancellationToken::new();
                 let max_past_jobs = self.pool.config.max_past_jobs();
                 // One template per job a channel can still accept a share on: the active job
                 // plus the past ones it keeps, each built from its own template. A zero is not a
@@ -431,18 +403,20 @@ impl PoolRuntime<JdsReady> {
                     max_same_tip_templates,
                     incoming_tdp_receiver,
                     outgoing_tdp_sender,
-                    cancellation_token: bitcoin_core_cancellation_token.clone(),
                 };
 
-                bitcoin_core_sv2 = Some(BitcoinCoreSv2Handle {
-                    join_handle: connect_to_bitcoin_core(
-                        bitcoin_core_config,
-                        cancellation_token.clone(),
-                        self.task_manager.clone(),
-                    )
-                    .await,
-                    cancellation_token: bitcoin_core_cancellation_token,
-                });
+                // Mining starts once the connection is made, so that no downstream is accepted
+                // while Bitcoin Core cannot be reached. The connection runs on a task manager of
+                // its own, a child of the Pool's, which waits for it when the Pool shuts down.
+                if !connect_to_bitcoin_core(
+                    bitcoin_core_config,
+                    cancellation_token.clone(),
+                    self.task_manager.child(),
+                )
+                .await
+                {
+                    return Err((PoolErrorKind::CouldNotInitiateSystem, self));
+                }
             }
         }
 
@@ -452,7 +426,6 @@ impl PoolRuntime<JdsReady> {
             pool: self.pool,
             task_manager: self.task_manager,
             jd: self.jd,
-            bitcoin_core_sv2,
             coinbase_outputs: self.coinbase_outputs,
             encoded_outputs: self.encoded_outputs,
             state: new_state,
@@ -490,7 +463,6 @@ impl PoolRuntime<TemplateProviderReady> {
             pool: self.pool,
             task_manager: self.task_manager,
             jd: self.jd,
-            bitcoin_core_sv2: self.bitcoin_core_sv2,
             coinbase_outputs: self.coinbase_outputs,
             encoded_outputs: self.encoded_outputs,
             state: new_state,
@@ -546,7 +518,7 @@ impl PoolRuntime<ChannelManagerReady> {
                 let cancellation_token = cancellation_token.clone();
                 async move {
                     if let Err(e) = monitoring_server.run(shutdown_signal).await {
-                        error!("Monitoring server error: {}", e);
+                        tracing::error!("Monitoring server error: {}", e);
                         cancellation_token.cancel();
                     }
                 }
@@ -595,7 +567,6 @@ impl PoolRuntime<ChannelManagerReady> {
             pool: self.pool,
             task_manager: self.task_manager,
             jd: self.jd,
-            bitcoin_core_sv2: self.bitcoin_core_sv2,
             coinbase_outputs: self.coinbase_outputs,
             encoded_outputs: self.encoded_outputs,
             state: Running,

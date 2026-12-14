@@ -19,6 +19,8 @@ This crate is organized into several main modules:
   the miner-side applications
 - **`upstream_channel`** - The hashrate and `max_target` a proxy asks its upstream for, the bound of
   the upstream's `SetTarget`, and the target each downstream works at
+- **`bitcoin_core_tdp`** - The connection to Bitcoin Core over IPC that Pool and JDC take their
+  templates from (with the `bitcoin-core-sv2` and `core` features)
 
 The crate also re-exports `stratum-core`, the central hub for the Stratum V2 ecosystem that provides a cohesive API for all low-level protocol functionality.
 With the `bitcoin-core-sv2` feature enabled, it also re-exports `bitcoin_core_sv2` runtime APIs.

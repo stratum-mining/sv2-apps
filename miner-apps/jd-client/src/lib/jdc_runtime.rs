@@ -4,11 +4,12 @@
 //! Client's (JDC) initialization, bootstrap stages, background service loops, and graceful teardown
 //! or fallback.
 
-use std::{sync::Arc, thread::JoinHandle};
+use std::sync::Arc;
 
 use async_channel::{Receiver, Sender, unbounded};
 use stratum_apps::{
     bitcoin_core_sv2::CancellationToken,
+    bitcoin_core_tdp::{BitcoinCoreSv2TDPConfig, connect_to_bitcoin_core},
     fallback_coordinator::FallbackCoordinator,
     stratum_core::{
         bitcoin::TxOut,
@@ -28,10 +29,7 @@ use crate::{
     error::JDCErrorKind,
     jd_mode::JDMode,
     job_declarator::JobDeclarator,
-    template_receiver::{
-        bitcoin_core::{BitcoinCoreSv2TDPConfig, connect_to_bitcoin_core},
-        sv2_tp::Sv2Tp,
-    },
+    template_receiver::sv2_tp::Sv2Tp,
     upstream::Upstream,
     utils::{UpstreamEntry, UpstreamState},
 };
@@ -55,11 +53,6 @@ struct Io {
     tp_to_channel_manager_receiver: Receiver<TemplateDistributionOwned>,
 }
 
-struct BitcoinCoreSv2Handle {
-    join_handle: JoinHandle<()>,
-    cancellation_token: CancellationToken,
-}
-
 /// The core coordinator of the JDC runtime, parameterized by its current bootstrap `State`.
 ///
 /// It manages the lifecycle of essential sub-services and channels, ensuring resources
@@ -69,7 +62,6 @@ pub(super) struct JdcRuntime<State> {
     mode: JDMode,
     fallback_coordinator: FallbackCoordinator,
     task_manager: Arc<TaskManager>,
-    bitcoin_core_sv2: Option<BitcoinCoreSv2Handle>,
     jd_client: JobDeclaratorClient,
     upstreams: UpstreamSelector<UpstreamEntry>,
     state: State,
@@ -289,7 +281,6 @@ impl<State> JdcRuntime<State> {
             mode: self.mode,
             fallback_coordinator: self.fallback_coordinator,
             task_manager: self.task_manager,
-            bitcoin_core_sv2: self.bitcoin_core_sv2,
             jd_client: self.jd_client,
             upstreams: self.upstreams,
             state: Failed,
@@ -303,16 +294,6 @@ impl<State> JdcRuntime<State> {
     /// owning [`JobDeclaratorClient`] as stopped — callers do not need to do so themselves.
     pub(super) async fn shutdown(self) {
         self.jd_client.cancellation_token.cancel();
-
-        if let Some(bitcoin_core_sv2) = self.bitcoin_core_sv2 {
-            bitcoin_core_sv2.cancellation_token.cancel();
-
-            info!("Waiting for BitcoinCoreSv2TDP dedicated thread to shutdown...");
-            match bitcoin_core_sv2.join_handle.join() {
-                Ok(_) => info!("BitcoinCoreSv2TDP dedicated thread shutdown complete."),
-                Err(e) => error!("BitcoinCoreSv2TDP dedicated thread error: {e:?}"),
-            }
-        }
 
         warn!(
             "Graceful shutdown: waiting {} seconds for tasks to finish",
@@ -348,7 +329,6 @@ impl JdcRuntime<Init> {
             mode,
             fallback_coordinator: FallbackCoordinator::new(),
             task_manager: Arc::new(TaskManager::new(jd_client.cancellation_token.clone())),
-            bitcoin_core_sv2: None,
             jd_client,
             upstreams,
             state: Init,
@@ -388,7 +368,6 @@ impl JdcRuntime<Init> {
             mode: self.mode,
             fallback_coordinator: self.fallback_coordinator,
             task_manager: self.task_manager,
-            bitcoin_core_sv2: self.bitcoin_core_sv2,
             jd_client: self.jd_client,
             upstreams: self.upstreams,
             state: IoReady {
@@ -417,8 +396,6 @@ impl JdcRuntime<IoReady> {
     async fn bootstrap_template_provider(
         self,
     ) -> Result<JdcRuntime<TemplateProviderReady>, (JDCErrorKind, JdcRuntime<IoReady>)> {
-        let mut bitcoin_core_sv2: Option<BitcoinCoreSv2Handle> = None;
-
         match self.jd_client.config.template_provider_type().clone() {
             TemplateProviderType::Sv2Tp {
                 address,
@@ -479,7 +456,6 @@ impl JdcRuntime<IoReady> {
                 let incoming_tdp_receiver = self.state.io.channel_manager_to_tp_receiver.clone();
                 let outgoing_tdp_sender = self.state.io.tp_to_channel_manager_sender.clone();
 
-                let bitcoin_core_cancellation_token = CancellationToken::new();
                 let max_past_jobs = self.jd_client.config.max_past_jobs();
                 // One template per job a channel can still accept a share on: the active job
                 // plus the past ones it keeps, each built from its own template. A zero is not a
@@ -497,18 +473,19 @@ impl JdcRuntime<IoReady> {
                     max_same_tip_templates,
                     incoming_tdp_receiver,
                     outgoing_tdp_sender,
-                    cancellation_token: bitcoin_core_cancellation_token.clone(),
                 };
 
-                bitcoin_core_sv2 = Some(BitcoinCoreSv2Handle {
-                    join_handle: connect_to_bitcoin_core(
-                        bitcoin_core_config,
-                        self.jd_client.cancellation_token.clone(),
-                        self.task_manager.clone(),
-                    )
-                    .await,
-                    cancellation_token: bitcoin_core_cancellation_token,
-                });
+                // The connection runs on a task manager of its own, a child of JDC's, which waits
+                // for it when JDC shuts down.
+                if !connect_to_bitcoin_core(
+                    bitcoin_core_config,
+                    self.jd_client.cancellation_token.clone(),
+                    self.task_manager.child(),
+                )
+                .await
+                {
+                    return Err((JDCErrorKind::CouldNotInitiateSystem, self));
+                }
             }
         }
 
@@ -517,7 +494,6 @@ impl JdcRuntime<IoReady> {
             mode: self.mode,
             fallback_coordinator: self.fallback_coordinator,
             task_manager: self.task_manager,
-            bitcoin_core_sv2,
             jd_client: self.jd_client,
             upstreams: self.upstreams,
             state: TemplateProviderReady { io: self.state.io },
@@ -582,7 +558,6 @@ impl JdcRuntime<TemplateProviderReady> {
             mode: self.mode,
             fallback_coordinator: self.fallback_coordinator,
             task_manager: self.task_manager,
-            bitcoin_core_sv2: self.bitcoin_core_sv2,
             jd_client: self.jd_client,
             upstreams: self.upstreams,
             state: ChannelManagerReady {
@@ -636,7 +611,6 @@ impl JdcRuntime<ChannelManagerReady> {
                     mode: self.mode,
                     fallback_coordinator: self.fallback_coordinator,
                     task_manager: self.task_manager,
-                    bitcoin_core_sv2: self.bitcoin_core_sv2,
                     jd_client: self.jd_client,
                     upstreams: self.upstreams,
                     state: UpstreamReady {
@@ -661,7 +635,6 @@ impl JdcRuntime<ChannelManagerReady> {
             mode: self.mode,
             fallback_coordinator: self.fallback_coordinator,
             task_manager: self.task_manager,
-            bitcoin_core_sv2: self.bitcoin_core_sv2,
             jd_client: self.jd_client,
             upstreams: self.upstreams,
             state: SoloMiningReady {
@@ -817,7 +790,6 @@ impl JdcRuntime<UpstreamReady> {
             mode: self.mode,
             fallback_coordinator: self.fallback_coordinator,
             task_manager: self.task_manager,
-            bitcoin_core_sv2: self.bitcoin_core_sv2,
             jd_client: self.jd_client,
             upstreams: self.upstreams,
             state: Running { io: self.state.io },
@@ -843,7 +815,6 @@ impl JdcRuntime<SoloMiningReady> {
             mode: self.mode,
             fallback_coordinator: self.fallback_coordinator,
             task_manager: self.task_manager,
-            bitcoin_core_sv2: self.bitcoin_core_sv2,
             jd_client: self.jd_client,
             upstreams: self.upstreams,
             state: Running { io: self.state.io },
@@ -918,7 +889,6 @@ impl JdcRuntime<Running> {
             mode: self.mode,
             fallback_coordinator: FallbackCoordinator::new(),
             task_manager: self.task_manager,
-            bitcoin_core_sv2: self.bitcoin_core_sv2,
             jd_client: self.jd_client,
             upstreams: self.upstreams,
             state: TemplateProviderReady { io: new_io },
