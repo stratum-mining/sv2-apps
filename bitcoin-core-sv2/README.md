@@ -12,10 +12,10 @@ A Rust library that integrates [Bitcoin Core](https://bitcoin.org/en/bitcoin-cor
 - building Sv2 applications that act as a Server under the Job Declaration Protocol (e.g.: Pool or JDS) while validating declared jobs against a Bitcoin Core node.
 
 `bitcoin_core_sv2::runtime_api` is the main interface of the crate. Downstream implementations should use the factories:
-- `bitcoin_core_sv2::runtime_api::template_distribution_protocol::new(version: BitcoinCoreVersion, ...) -> Result<BitcoinCoreSv2TDP, BitcoinCoreSv2TDPError>`
-- `bitcoin_core_sv2::runtime_api::job_declaration_protocol::new(version: BitcoinCoreVersion, ...) -> Result<BitcoinCoreSv2JDP, BitcoinCoreSv2JDPError>`
+- `bitcoin_core_sv2::runtime_api::template_distribution_protocol::new(...) -> Result<BitcoinCoreSv2TDP, BitcoinCoreSv2TDPError>`
+- `bitcoin_core_sv2::runtime_api::job_declaration_protocol::new(...) -> Result<BitcoinCoreSv2JDP, BitcoinCoreSv2JDPError>`
 
-while selecting the desired version.
+Both work out the major version of the node behind the socket (v30.x, v31.x or v32.x) and select the matching backend. `bitcoin_core_sv2::runtime_api::detect_version` does that step alone. On v32.x the version comes from the `getnetworkinfo` RPC over IPC, made with an empty user name, so a node started with `-rpcwhitelist` has to allow it (`-rpcwhitelist=:getnetworkinfo`, plus `getblockheader` for the JDP runtime).
 
 ### Flavor naming rationale
 
@@ -28,7 +28,7 @@ example:
 - `bitcoin_core_sv2::tcp_capnp` (theoretical/future)
 - `bitcoin_core_sv2::http_json_rpc` (theoretical/future)
 
-Downstream applications should integrate through `bitcoin_core_sv2::runtime_api`, choose the Bitcoin Core major version at runtime, and build runtimes via `template_distribution_protocol::new` / `job_declaration_protocol::new`.
+Downstream applications should integrate through `bitcoin_core_sv2::runtime_api`, and build runtimes via `template_distribution_protocol::new` / `job_declaration_protocol::new`.
 
 ## Requirements
 
@@ -72,7 +72,7 @@ The `min_interval` parameter (in seconds) determines the minimum amount of time 
 
 ## Examples
 
-- `tdp_logger` - Template Distribution Protocol logger built through `bitcoin_core_sv2::runtime_api`, pinned to Bitcoin Core v32.x (change one line to target another supported version).
+- `tdp_logger` - Template Distribution Protocol logger built through `bitcoin_core_sv2::runtime_api`, which works with every supported Bitcoin Core version.
 
 ## License
 

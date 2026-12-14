@@ -3,7 +3,9 @@
 pub mod job_declaration_protocol;
 pub mod template_distribution_protocol;
 
-use std::fmt;
+use std::{fmt, path::PathBuf};
+
+pub use crate::unix_capnp::version::detect_version;
 
 /// Supported Bitcoin Core IPC schema families.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,8 +56,8 @@ impl BitcoinCoreSv2Protocol {
 
 /// Why a runtime constructor returned without a runtime.
 ///
-/// This is reported by [`job_declaration_protocol::new`] and
-/// [`template_distribution_protocol::new`] only. Once a runtime exists there is nothing left to
+/// This is reported by [`job_declaration_protocol::new`], [`template_distribution_protocol::new`]
+/// and [`detect_version`] only. Once a runtime exists there is nothing left to
 /// report this way: cancelling it ends `run()`, which returns nothing.
 #[derive(Debug)]
 pub enum BitcoinCoreSv2Error {
@@ -76,12 +78,27 @@ pub enum BitcoinCoreSv2Error {
         protocol: BitcoinCoreSv2Protocol,
         details: String,
     },
+    /// The cancellation token the caller passed in fired while the node's version was being
+    /// worked out. Like [`BitcoinCoreSv2Error::Cancelled`], it is not a failure.
+    VersionDetectionCancelled,
+    /// Connecting to the socket path failed, with the cause. A node that is not running, or not
+    /// listening for IPC, shows up here.
+    ///
+    /// `sv2-ui` recognises this failure by the variant's name in the applications' logs.
+    CannotConnectToUnixSocket(PathBuf, String),
+    /// The node's version could not be worked out. `details` describes the cause, for logging.
+    VersionDetection { details: String },
+    /// The node runs a Bitcoin Core major version this crate has no backend for.
+    UnsupportedVersion { major: u64 },
 }
 
 impl BitcoinCoreSv2Error {
     /// Whether construction stopped because the caller's cancellation token fired.
     pub fn is_cancelled(&self) -> bool {
-        matches!(self, Self::Cancelled { .. })
+        matches!(
+            self,
+            Self::Cancelled { .. } | Self::VersionDetectionCancelled
+        )
     }
 
     pub(crate) fn initialization<E>(
@@ -120,8 +137,45 @@ impl fmt::Display for BitcoinCoreSv2Error {
                 version.as_major(),
                 details
             ),
+            Self::VersionDetectionCancelled => {
+                write!(f, "Bitcoin Core version detection gave way to cancellation")
+            }
+            Self::CannotConnectToUnixSocket(path, cause) => write!(
+                f,
+                "cannot connect to the Bitcoin Core IPC socket at {}: {cause}",
+                path.display()
+            ),
+            Self::VersionDetection { details } => {
+                write!(f, "failed to detect the Bitcoin Core version: {details}")
+            }
+            Self::UnsupportedVersion { major } => {
+                write!(f, "Bitcoin Core v{major} is not supported")
+            }
         }
     }
 }
 
 impl std::error::Error for BitcoinCoreSv2Error {}
+
+#[cfg(test)]
+mod tests {
+    use super::BitcoinCoreVersion;
+
+    #[test]
+    fn only_majors_with_a_backend_are_a_version() {
+        assert_eq!(
+            BitcoinCoreVersion::try_from(30),
+            Ok(BitcoinCoreVersion::V30X)
+        );
+        assert_eq!(
+            BitcoinCoreVersion::try_from(31),
+            Ok(BitcoinCoreVersion::V31X)
+        );
+        assert_eq!(
+            BitcoinCoreVersion::try_from(32),
+            Ok(BitcoinCoreVersion::V32X)
+        );
+        assert_eq!(BitcoinCoreVersion::try_from(29), Err(29));
+        assert_eq!(BitcoinCoreVersion::try_from(33), Err(33));
+    }
+}

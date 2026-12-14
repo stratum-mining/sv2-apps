@@ -14,12 +14,9 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use stratum_apps::{
-    bitcoin_core_sv2::runtime_api::{
-        BitcoinCoreVersion,
-        job_declaration_protocol::{
-            self, CancellationToken,
-            io::{JdRequest, JdResponse, ValidationContext},
-        },
+    bitcoin_core_sv2::runtime_api::job_declaration_protocol::{
+        self, CancellationToken,
+        io::{JdRequest, JdResponse, ValidationContext},
     },
     stratum_core::{
         bitcoin::{
@@ -420,11 +417,8 @@ impl BitcoinCoreIPCEngine {
     /// Spawns a dedicated thread running BitcoinCoreSv2JDP in a LocalSet for handling
     /// the !Send Cap'n Proto client.
     ///
-    /// `version` selects the Bitcoin Core IPC schema family (v30.x, v31.x or v32.x).
-    ///
     /// Blocks until the JDP runtime has bootstrapped and is ready to process requests.
     pub async fn new(
-        version: BitcoinCoreVersion,
         network: BitcoinNetwork,
         data_dir: Option<PathBuf>,
         cancellation_token: CancellationToken,
@@ -482,7 +476,6 @@ impl BitcoinCoreIPCEngine {
                 local_set
                     .run_until(async {
                         let bitcoin_core_sv2_jdp = match job_declaration_protocol::new(
-                            version,
                             unix_socket_path,
                             request_receiver,
                             cancellation_token_clone.clone(),

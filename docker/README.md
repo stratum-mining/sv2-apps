@@ -76,8 +76,6 @@ In the same directory as `docker-compose.yml`, create a `docker_env` file:
 
 ```
 BITCOIN_SOCKET_PATH=/absolute/path/to/your/node.sock
-POOL__TEMPLATE_PROVIDER_TYPE__BITCOINCOREIPC__VERSION=32
-JDC__TEMPLATE_PROVIDER_TYPE__BITCOINCOREIPC__VERSION=32
 ```
 Make sure the path is correct, if there are spaces (like `Application Support`), keep the value unquoted.
 

@@ -60,7 +60,7 @@ pub fn sv2_tp_config(address: SocketAddr) -> TemplateProviderType {
     }
 }
 
-/// Helper to create BitcoinCoreIpc config with default thresholds and latest IPC version.
+/// Helper to create BitcoinCoreIpc config with default thresholds.
 pub fn ipc_config(
     data_dir: std::path::PathBuf,
     is_signet: bool,
@@ -73,10 +73,8 @@ pub fn ipc_config(
     } else {
         BitcoinNetwork::Regtest
     };
-    let version = BITCOIN_CORE_LATEST;
 
     TemplateProviderType::BitcoinCoreIpc {
-        version,
         network,
         data_dir: Some(data_dir),
         fee_threshold: 0,

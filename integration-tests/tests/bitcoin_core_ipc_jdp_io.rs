@@ -37,12 +37,13 @@ use stratum_apps::{
     bitcoin_core_sv2::{
         CancellationToken,
         runtime_api::{
-            BitcoinCoreVersion,
+            BitcoinCoreVersion, detect_version,
             job_declaration_protocol::{
                 self,
                 io::{JdRequest, JdResponse},
             },
         },
+        unix_capnp::{v30x, v31x, v32x},
     },
     stratum_core::{
         bitcoin::{
@@ -60,6 +61,11 @@ use stratum_apps::{
         },
     },
 };
+
+#[tokio::test]
+async fn jdp_version_detection_gives_way_to_cancellation() {
+    assert_jdp_bootstrap_gives_way_to_cancellation(None).await;
+}
 
 #[tokio::test]
 async fn jdp_io_integration_v30x() {
@@ -83,17 +89,17 @@ async fn jdp_push_solution_propagates_block_v32x() {
 
 #[tokio::test]
 async fn jdp_bootstrap_gives_way_to_cancellation_v30x() {
-    assert_jdp_bootstrap_gives_way_to_cancellation(BitcoinCoreVersion::V30X).await;
+    assert_jdp_bootstrap_gives_way_to_cancellation(Some(BitcoinCoreVersion::V30X)).await;
 }
 
 #[tokio::test]
 async fn jdp_bootstrap_gives_way_to_cancellation_v31x() {
-    assert_jdp_bootstrap_gives_way_to_cancellation(BitcoinCoreVersion::V31X).await;
+    assert_jdp_bootstrap_gives_way_to_cancellation(Some(BitcoinCoreVersion::V31X)).await;
 }
 
 #[tokio::test]
 async fn jdp_bootstrap_gives_way_to_cancellation_v32x() {
-    assert_jdp_bootstrap_gives_way_to_cancellation(BitcoinCoreVersion::V32X).await;
+    assert_jdp_bootstrap_gives_way_to_cancellation(Some(BitcoinCoreVersion::V32X)).await;
 }
 
 #[tokio::test]
@@ -551,8 +557,15 @@ async fn spawn_jdp_thread(
         let local_set = tokio::task::LocalSet::new();
 
         local_set.block_on(&runtime, async move {
+            // The runtime is built for whichever version it finds, so the node started for this
+            // scenario has to be found as what it is.
+            assert_eq!(
+                detect_version(&socket_path, &cancellation_token)
+                    .await
+                    .expect("failed to detect the Bitcoin Core version"),
+                version
+            );
             let jdp = job_declaration_protocol::new(
-                version,
                 socket_path,
                 incoming_receiver,
                 cancellation_token,
@@ -627,9 +640,14 @@ async fn assert_jdp_runtime_gives_way_to_cancellation(version: BitcoinCoreVersio
 ///
 /// No Bitcoin Core is involved: a bare Unix listener stands in for one that stalled, which is all
 /// bootstrap needs to be kept waiting.
-async fn assert_jdp_bootstrap_gives_way_to_cancellation(version: BitcoinCoreVersion) {
+///
+/// `None` drives the version-agnostic constructor, which the stalled peer holds while it works out
+/// the version. `Some` drives that version's backend directly, which is what the constructor moves
+/// on to once the version is known.
+async fn assert_jdp_bootstrap_gives_way_to_cancellation(version: Option<BitcoinCoreVersion>) {
+    let scenario = version.map_or("detection".to_string(), |version| format!("{version:?}"));
     let socket_path = std::env::temp_dir().join(format!(
-        "jdp-stalled-peer-{}-{version:?}.sock",
+        "jdp-stalled-peer-{}-{scenario}.sock",
         std::process::id()
     ));
     let _ = std::fs::remove_file(&socket_path);
@@ -655,26 +673,50 @@ async fn assert_jdp_bootstrap_gives_way_to_cancellation(version: BitcoinCoreVers
             let (_incoming_sender, incoming_receiver) = async_channel::unbounded::<JdRequest>();
             let (ready_tx, _ready_rx) = tokio::sync::oneshot::channel::<()>();
 
-            let bootstrap = tokio::time::timeout(
-                Duration::from_secs(10),
-                job_declaration_protocol::new(
-                    version,
-                    &socket_path,
-                    incoming_receiver,
-                    cancellation_token,
-                    ready_tx,
-                ),
-            )
-            .await
-            .expect("bootstrap must give way to cancellation rather than wait on a silent peer");
-
-            match bootstrap {
-                Ok(_) => panic!("a cancelled bootstrap must not produce a runtime"),
-                Err(error) => assert!(
-                    error.is_cancelled(),
-                    "bootstrap must fail because it was cancelled, got: {error}"
-                ),
-            }
+            // What the constructor returned, when that is anything but a cancellation.
+            let bootstrap = async {
+                macro_rules! backend_outcome {
+                    ($backend:ident) => {
+                        match $backend::job_declaration_protocol::BitcoinCoreSv2JDP::new(
+                                &socket_path,
+                                incoming_receiver,
+                                cancellation_token,
+                                ready_tx,
+                            )
+                            .await
+                        {
+                            Err($backend::job_declaration_protocol::error::BitcoinCoreSv2JDPError::BootstrapCancelled) => None,
+                            Err(error) => Some(format!("{error:?}")),
+                            Ok(_) => Some("a runtime".to_string()),
+                        }
+                    };
+                }
+                match version {
+                    None => job_declaration_protocol::new(
+                        &socket_path,
+                        incoming_receiver,
+                        cancellation_token,
+                        ready_tx,
+                    )
+                    .await
+                    .map_or_else(
+                        |error| (!error.is_cancelled()).then(|| error.to_string()),
+                        |_| Some("a runtime".to_string()),
+                    ),
+                    Some(BitcoinCoreVersion::V30X) => backend_outcome!(v30x),
+                    Some(BitcoinCoreVersion::V31X) => backend_outcome!(v31x),
+                    Some(BitcoinCoreVersion::V32X) => backend_outcome!(v32x),
+                }
+            };
+            let outcome = tokio::time::timeout(Duration::from_secs(10), bootstrap)
+                .await
+                .expect(
+                    "bootstrap must give way to cancellation rather than wait on a silent peer",
+                );
+            assert_eq!(
+                outcome, None,
+                "bootstrap must fail because it was cancelled"
+            );
             stalled_peer.abort();
         })
         .await;

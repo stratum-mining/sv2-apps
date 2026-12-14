@@ -16,6 +16,7 @@
 pub mod v30x;
 pub mod v31x;
 pub mod v32x;
+pub(crate) mod version;
 
 use tokio::net::UnixStream;
 use tracing::{info, warn};
