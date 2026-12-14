@@ -466,7 +466,7 @@ impl ChannelManager {
             Action::Shutdown => {
                 warn!(
                     error_kind = ?e.kind,
-                    "{context} requested shutdown"
+                    "{context} requested to stop mining"
                 );
                 cancellation_token.cancel();
                 LoopControl::Break
@@ -561,7 +561,8 @@ impl ChannelManager {
     /// and error reporting.
     ///
     /// # Arguments
-    /// * `cancellation_token` - Global application cancellation token
+    /// * `cancellation_token` - Stops the component: cancelled when the translator shuts down, and
+    ///   by any component that hits an error it cannot go on from
     /// * `fallback_coordinator` - Fallback coordinator
     /// * `task_manager` - Manager for tracking spawned tasks
     pub async fn run_channel_manager_tasks(

@@ -225,7 +225,7 @@ impl Upstream {
             Action::Shutdown => {
                 warn!(
                     error_kind = ?e.kind,
-                    "{context} requested shutdown"
+                    "{context} requested to stop mining"
                 );
                 cancellation_token.cancel();
                 LoopControl::Break
@@ -248,7 +248,8 @@ impl Upstream {
     /// * `upstream` - The upstream candidate currently being attempted.
     /// * `channel_manager_sender` - Channel to send messages to the channel manager
     /// * `channel_manager_receiver` - Channel to receive messages from the channel manager
-    /// * `cancellation_token` - Global application cancellation token
+    /// * `cancellation_token` - Stops the component: cancelled when the translator shuts down, and
+    ///   by any component that hits an error it cannot go on from
     /// * `fallback_coordinator` - Coordinator the connection's I/O ends with
     /// * `protocol_reconnect` - Where a reconnect requested by the upstream is handed to the
     ///   runtime

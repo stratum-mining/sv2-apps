@@ -335,7 +335,7 @@ pub struct Downstream {
     pub downstream_id: DownstreamId,
     pub downstream_data: SharedLock<DownstreamData>,
     pub downstream_io: DownstreamIo,
-    /// Per-connection cancellation token (child of the global token).
+    /// Per-connection cancellation token (child of the mining run's stop token).
     /// Cancelled when this downstream's task loop exits, causing
     /// the associated SV1 I/O task to shut down.
     downstream_cancellation_token: CancellationToken,
@@ -401,7 +401,7 @@ impl Downstream {
                 warn!(
                     downstream_id = self.downstream_id,
                     error_kind = ?e.kind,
-                    "{context} requested shutdown; cancelling global token"
+                    "{context} requested to stop mining"
                 );
                 cancellation_token.cancel();
                 LoopControl::Break
