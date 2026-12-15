@@ -2,7 +2,8 @@
 //! connects to a role under test.
 //!
 //! A test drives a mock through its methods. It sends messages and raw frames, asserts on the
-//! messages the mock has received, closes a connection and waits for the peer to close it.
+//! messages the mock has received, closes a connection and waits for the peer to close it. Once a
+//! connection has closed, the test is told why with a [`CloseReason`].
 //!
 //! `SetupConnection` is the only exchange a mock performs on its own, and only when its
 //! constructor is given one. Every other message is the test's to send: it waits for a message
@@ -26,8 +27,16 @@ use crate::{
     utils::{POLL_INTERVAL, try_message_from_frame},
 };
 use async_channel::{Receiver, Sender};
-use std::time::{Duration, Instant};
+use std::{
+    io::ErrorKind,
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
 use stratum_apps::{
+    network_helpers::{
+        Error as NetworkError,
+        noise_stream::{NoiseTcpReadHalf, NoiseTcpWriteHalf},
+    },
     stratum_core::{
         codec_sv2::SerializedFrame,
         parsers_sv2::{AnyMessageOwned, message_type_to_name},
@@ -35,6 +44,21 @@ use stratum_apps::{
     sync::SharedLock,
     utils::types::OutboundFrame,
 };
+use tokio_util::sync::CancellationToken;
+
+/// Why a connection of a mock closed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CloseReason {
+    /// The peer closed the connection. Every message it sent before closing is in the queue.
+    Peer,
+    /// The mock closed the connection: the test asked it to, or a [`MockServer`] closed it after
+    /// answering `SetupConnection` with `SetupConnection.Error`.
+    Local,
+    /// The connection broke, in the way described: the socket failed, on a read or on a write of
+    /// the mock, or what arrived on it couldn't be decoded into a frame. The peer may have sent
+    /// messages that were never received, so their absence from the queue proves nothing.
+    Transport(String),
+}
 
 // One Noise connection of a mock, and the messages received on it. Clones share the connection.
 #[derive(Clone)]
@@ -51,20 +75,23 @@ struct Connection {
 #[derive(Clone)]
 enum End {
     // The connection closed, and everything received on it is in `received`.
-    Closed,
+    Closed(CloseReason),
     // What went wrong on the connection inside a task of the mock. Those tasks don't panic, so
     // every method of the connection other than `close` panics with this instead.
     Failed(String),
 }
 
 impl Connection {
-    fn new(label: String, sender: Sender<OutboundFrame>) -> Self {
-        Self {
+    // A connection that isn't running yet, and the frames sent on it, for `run` to write out.
+    fn new(label: String) -> (Self, Receiver<OutboundFrame>) {
+        let (sender, outgoing) = async_channel::unbounded();
+        let connection = Self {
             label,
             sender,
             received: MessagesAggregator::new(),
             end: SharedLock::new(None),
-        }
+        };
+        (connection, outgoing)
     }
 
     // Parses `frame` and queues its message. A frame that can't be parsed fails the connection.
@@ -78,14 +105,71 @@ impl Connection {
         Some(message)
     }
 
-    // Queues every message arriving on `frames`, until the connection closes or fails.
-    async fn capture(&self, frames: Receiver<InboundFrame>) {
-        while let Ok(mut frame) = frames.recv().await {
-            if self.record(&mut frame).is_none() {
-                return;
+    // Writes out the frames of `outgoing` and queues every message read from `reader`, until the
+    // connection closes or fails, or `tasks` is cancelled. Only the reading ends the connection
+    // on what the peer does, so a peer's close is seen after everything the peer sent before it,
+    // and once the connection has ended no further message is queued.
+    async fn run(
+        &self,
+        mut reader: NoiseTcpReadHalf,
+        mut writer: NoiseTcpWriteHalf,
+        outgoing: Receiver<OutboundFrame>,
+        tasks: CancellationToken,
+    ) {
+        // A socket reports a failure only once, to the write or the read that meets it first, and
+        // the read after a write that took it sees nothing but a closed socket. A broken pipe is
+        // not such a failure: it only says the peer is gone, which the read reports by itself.
+        let write_failure = OnceLock::new();
+        // Ends once `close` was called and everything sent before it is written out, or with
+        // `None` on a frame that can't be encoded, which fails the connection.
+        let writing = async {
+            while let Ok(frame) = outgoing.recv().await {
+                match writer.write_frame(frame).await {
+                    Ok(()) => {}
+                    // The socket is gone, so the reading is about to end the connection, after
+                    // queuing whatever the peer sent first.
+                    Err(NetworkError::Io(error)) => {
+                        if error.kind() != ErrorKind::BrokenPipe {
+                            _ = write_failure.set(NetworkError::Io(error).to_string());
+                        }
+                        std::future::pending::<()>().await;
+                    }
+                    Err(error) => {
+                        self.fail(format!("a frame can't be written: {error}"));
+                        return None;
+                    }
+                }
             }
+            Some(CloseReason::Local)
+        };
+        // Ends with `None` on a frame that can't be parsed, which already failed the connection.
+        let reading = async {
+            loop {
+                match reader.read_frame().await {
+                    Ok(mut frame) => self.record(&mut frame)?,
+                    Err(NetworkError::SocketClosed) => {
+                        return Some(match write_failure.get() {
+                            Some(failure) => CloseReason::Transport(failure.clone()),
+                            None => CloseReason::Peer,
+                        });
+                    }
+                    Err(error) => return Some(CloseReason::Transport(error.to_string())),
+                };
+            }
+        };
+        let reason = tokio::select! {
+            _ = tasks.cancelled() => Some(CloseReason::Local),
+            reason = writing => reason,
+            reason = reading => reason,
+        };
+        // A connection that has ended accepts nothing more to send, and its socket is closed by
+        // the time the test is told.
+        self.sender.close();
+        drop((reader, writer));
+        if let Some(reason) = reason {
+            tracing::info!("{}: closed: {reason:?}", self.label);
+            self.end(End::Closed(reason));
         }
-        self.end(End::Closed);
     }
 
     fn end(&self, end: End) {
@@ -108,7 +192,7 @@ impl Connection {
     }
 
     fn closed(&self) -> bool {
-        matches!(self.end.get().ok().flatten(), Some(End::Closed))
+        matches!(self.end.get().ok().flatten(), Some(End::Closed(_)))
     }
 
     // Panics in the test's task if the connection failed inside a task of the mock.
@@ -211,10 +295,16 @@ impl Connection {
         self.sender.close();
     }
 
-    async fn wait_for_close(&self) {
+    // Waits until the connection has closed and queues no further message, and returns why it
+    // closed.
+    async fn wait_for_close(&self) -> CloseReason {
         let start = Instant::now();
-        while !self.sender.is_closed() {
-            self.panic_on_failure();
+        loop {
+            match self.end.get().ok().flatten() {
+                Some(End::Closed(reason)) => return reason,
+                Some(End::Failed(failure)) => panic!("{}: {failure}", self.label),
+                None => {}
+            }
             if start.elapsed() > DEFAULT_TIMEOUT {
                 panic!(
                     "{}: timeout while waiting for the connection to close",
@@ -223,7 +313,6 @@ impl Connection {
             }
             tokio::time::sleep(POLL_INTERVAL).await;
         }
-        self.panic_on_failure();
     }
 }
 
@@ -231,14 +320,19 @@ impl Connection {
 mod tests {
     use super::*;
     use crate::utils::get_available_address;
-    use stratum_apps::stratum_core::{
-        common_messages_sv2::{
-            MESSAGE_TYPE_SETUP_CONNECTION, MESSAGE_TYPE_SETUP_CONNECTION_ERROR,
-            MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS, Protocol, SetupConnectionSuccessOwned,
+    use std::io::Write;
+    use stratum_apps::{
+        network_helpers::connect_with_noise,
+        stratum_core::{
+            common_messages_sv2::{
+                MESSAGE_TYPE_SETUP_CONNECTION, MESSAGE_TYPE_SETUP_CONNECTION_ERROR,
+                MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS, Protocol, SetupConnectionSuccessOwned,
+            },
+            mining_sv2::MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL,
+            parsers_sv2::CommonMessagesOwned,
         },
-        mining_sv2::MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL,
-        parsers_sv2::CommonMessagesOwned,
     };
+    use tokio::net::TcpStream;
 
     fn mining() -> Option<ServerSetupConnection> {
         Some(ServerSetupConnection::new([(Protocol::MiningProtocol, 0)]))
@@ -305,12 +399,48 @@ mod tests {
         )
         .await;
 
+        // The answer sent right before the close is in the queue once the close is seen.
         for client in [wrong_protocol, wrong_version] {
-            client
-                .wait_for_message_type(MESSAGE_TYPE_SETUP_CONNECTION_ERROR)
-                .await;
-            client.wait_for_close().await;
+            assert_eq!(client.wait_for_close().await, CloseReason::Peer);
+            assert!(client.has_message_type(MESSAGE_TYPE_SETUP_CONNECTION_ERROR));
         }
+    }
+
+    // A peer that closes without sending anything leaves a queue that is known to be empty.
+    #[tokio::test]
+    async fn a_peer_close_without_a_message_leaves_an_empty_queue() {
+        let address = get_available_address();
+        let server = MockServer::new(address, None).await;
+        let client = MockClient::new(address, None).await;
+
+        server.close(0).await;
+
+        assert_eq!(client.wait_for_close().await, CloseReason::Peer);
+        assert!(client.next_message().is_none());
+    }
+
+    // A peer that closes in the middle of a frame didn't send that frame, and didn't just close
+    // either: what it was sending is unknown.
+    #[tokio::test]
+    async fn a_connection_cut_in_the_middle_of_a_frame_is_a_transport_error() {
+        let address = get_available_address();
+        let server = MockServer::new(address, None).await;
+        let stream = TcpStream::connect(address).await.unwrap();
+        // A second handle on the socket, to write to it past the Noise encryption.
+        let stream = stream.into_std().unwrap();
+        let mut raw = stream.try_clone().unwrap();
+        let noise = connect_with_noise(
+            TcpStream::from_std(stream).unwrap(),
+            crate::TEST_AUTHORITY_PUBLIC_KEY.parse().unwrap(),
+        )
+        .await
+        .unwrap();
+
+        raw.write_all(&[0; 5]).unwrap();
+        drop((noise, raw));
+
+        let reason = server.wait_for_close(0).await;
+        assert!(matches!(reason, CloseReason::Transport(_)), "{reason:?}");
     }
 
     // A peer that closes its connection without sending `SetupConnection` still takes its place
@@ -554,6 +684,92 @@ mod tests {
         assert!(!absent);
     }
 
+    // A socket hands a reset to the write or the read that meets it first, and the read after a
+    // write that took it sees a closed socket. Either way the connection broke.
+    //
+    // Only on Linux: how a socket reports a reset, and a write after its peer closed, differs
+    // from one system to another.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_reset_met_by_a_write_is_a_transport_error() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        let success = || {
+            AnyMessageOwned::Common(CommonMessagesOwned::SetupConnectionSuccess(
+                SetupConnectionSuccessOwned {
+                    used_version: 2,
+                    flags: 0,
+                },
+            ))
+        };
+        let address = get_available_address();
+        let server = MockServer::new(address, None).await;
+        // Whether the write or the read goes first is random, so one round proves little.
+        for connection in 0..8 {
+            let stream = TcpStream::connect(address).await.unwrap();
+            let stream = stream.into_std().unwrap();
+            let fd = stream.as_raw_fd();
+            // A second handle on the socket, to see when the server's message has arrived on it.
+            let arrivals = TcpStream::from_std(stream.try_clone().unwrap()).unwrap();
+            let noise = connect_with_noise(
+                TcpStream::from_std(stream).unwrap(),
+                crate::TEST_AUTHORITY_PUBLIC_KEY.parse().unwrap(),
+            )
+            .await
+            .unwrap();
+            server.send(connection, success()).await;
+            arrivals.peek(&mut [0]).await.unwrap();
+
+            // A socket closed with data it never read, and without shutting down its writing
+            // side first, resets the connection. Dropping the Noise stream would shut it down,
+            // so the stream is leaked and its handle on the socket is closed in its place.
+            std::mem::forget(noise);
+            // SAFETY: `fd` is the open socket of the leaked stream, which nothing uses again.
+            drop(unsafe { OwnedFd::from_raw_fd(fd) });
+            drop(arrivals);
+            server.send(connection, success()).await;
+            server.send(connection, success()).await;
+
+            let reason = server.wait_for_close(connection).await;
+            assert!(matches!(reason, CloseReason::Transport(_)), "{reason:?}");
+        }
+    }
+
+    // A peer that closed stays a peer that closed, whatever the mock goes on to write to it.
+    //
+    // Only on Linux: how a socket reports a reset, and a write after its peer closed, differs
+    // from one system to another.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_peer_close_met_by_writes_is_still_a_peer_close() {
+        let success = || {
+            AnyMessageOwned::Common(CommonMessagesOwned::SetupConnectionSuccess(
+                SetupConnectionSuccessOwned {
+                    used_version: 2,
+                    flags: 0,
+                },
+            ))
+        };
+        let address = get_available_address();
+        let server = MockServer::new(address, None).await;
+        // Whether the write or the read goes first is random, so one round proves little.
+        for connection in 0..8 {
+            let noise = connect_with_noise(
+                TcpStream::connect(address).await.unwrap(),
+                crate::TEST_AUTHORITY_PUBLIC_KEY.parse().unwrap(),
+            )
+            .await
+            .unwrap();
+            server.wait_for_connection(connection).await;
+
+            drop(noise);
+            server.send(connection, success()).await;
+            server.send(connection, success()).await;
+
+            assert_eq!(server.wait_for_close(connection).await, CloseReason::Peer);
+        }
+    }
+
     #[tokio::test]
     async fn closing_a_connection_is_seen_by_the_peer() {
         let address = get_available_address();
@@ -563,10 +779,12 @@ mod tests {
         let second = MockClient::new(address, None).await;
 
         server.close(0).await;
-        first.wait_for_close().await;
+        assert_eq!(first.wait_for_close().await, CloseReason::Peer);
+        assert_eq!(server.wait_for_close(0).await, CloseReason::Local);
 
         second.close();
-        server.wait_for_close(1).await;
+        assert_eq!(server.wait_for_close(1).await, CloseReason::Peer);
+        assert_eq!(second.wait_for_close().await, CloseReason::Local);
     }
 
     #[tokio::test]

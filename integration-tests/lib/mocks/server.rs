@@ -1,9 +1,5 @@
-use super::Connection;
-use crate::{
-    message_aggregator::DEFAULT_TIMEOUT,
-    types::MsgType,
-    utils::{POLL_INTERVAL, handshake_as_server},
-};
+use super::{CloseReason, Connection};
+use crate::{message_aggregator::DEFAULT_TIMEOUT, types::MsgType, utils::POLL_INTERVAL};
 use std::{
     net::SocketAddr,
     sync::{
@@ -13,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 use stratum_apps::{
+    network_helpers::{Error as NetworkError, accept_noise_connection},
     stratum_core::{
         codec_sv2::SerializedFrame,
         common_messages_sv2::{
@@ -240,10 +237,10 @@ impl MockServer {
         self.connection(connection).await.close();
     }
 
-    /// Waits until `connection` is closed: by the peer, by [`MockServer::close`], or by the server
-    /// after it answered the connection's `SetupConnection` with `SetupConnection.Error`.
-    pub async fn wait_for_close(&self, connection: ConnectionId) {
-        self.connection(connection).await.wait_for_close().await;
+    /// Waits until `connection` is closed, and returns why it closed. From then on its queue
+    /// receives no further message.
+    pub async fn wait_for_close(&self, connection: ConnectionId) -> CloseReason {
+        self.connection(connection).await.wait_for_close().await
     }
 
     /// Waits for a connection the peer keeps: the first one, from `first` on, that stays open for
@@ -341,22 +338,29 @@ async fn serve_connection(
     failed_handshakes: Arc<AtomicUsize>,
     tasks: CancellationToken,
 ) {
+    // The server presents what the servers under test present.
+    let credentials = crate::test_responder_credentials();
     let handshake = tokio::select! {
         _ = tasks.cancelled() => return,
-        handshake = handshake_as_server(stream, tasks.clone()) => handshake,
+        handshake = accept_noise_connection(stream, &credentials) => handshake,
     };
-    let Some((frames, sender)) = handshake else {
+    let Ok(stream) = handshake else {
         tracing::warn!("MockServer {address}: a Noise handshake failed");
         failed_handshakes.fetch_add(1, Ordering::Relaxed);
         return;
     };
+    let (mut reader, writer) = stream.into_split();
     // Only a connection that completed the handshake takes an ID, so a bare TCP probe of the
     // address doesn't shift the IDs of the connections after it.
     let id = next_id.fetch_add(1, Ordering::Relaxed);
-    let connection = Connection::new(format!("MockServer {address} connection {id}"), sender);
+    let (connection, outgoing) = Connection::new(format!("MockServer {address} connection {id}"));
 
     if let Some(setup_connection) = setup_connection {
-        match frames.recv().await {
+        let first = tokio::select! {
+            _ = tasks.cancelled() => return,
+            first = reader.read_frame() => first,
+        };
+        match first {
             Ok(mut frame) => match connection.record(&mut frame) {
                 Some(AnyMessageOwned::Common(CommonMessagesOwned::SetupConnection(request))) => {
                     let answer = setup_connection.answer(&request);
@@ -364,10 +368,7 @@ async fn serve_connection(
                         answer,
                         AnyMessageOwned::Common(CommonMessagesOwned::SetupConnectionError(_))
                     );
-                    // A peer that is already gone closed the connection, which isn't a failure.
-                    if let Err(reason) = connection.try_send(answer).await
-                        && !connection.sender.is_closed()
-                    {
+                    if let Err(reason) = connection.try_send(answer).await {
                         connection.fail(reason);
                     }
                     // A server closes the connection after `SetupConnection.Error`.
@@ -381,14 +382,17 @@ async fn serve_connection(
                 // The frame couldn't be parsed, which already failed the connection.
                 None => {}
             },
-            Err(_) => connection
+            Err(NetworkError::SocketClosed) => connection
                 .fail("the peer closed the connection before sending SetupConnection".to_string()),
+            Err(error) => connection.fail(format!(
+                "the connection broke before SetupConnection arrived: {error}"
+            )),
         }
     }
 
     connections.insert(id, connection.clone());
     // A connection that failed stops queuing messages.
     if connection.failure().is_none() {
-        connection.capture(frames).await;
+        connection.run(reader, writer, outgoing, tasks).await;
     }
 }
