@@ -40,8 +40,11 @@ pub enum Error {
     RecvError,
     /// Error sending to async channel
     SendError,
-    /// Socket was closed, likely by the peer
+    /// The peer closed the socket, between two frames or during the handshake
     SocketClosed,
+    /// The socket failed while it was being read, written or shut down, or the peer closed it in
+    /// the middle of a frame
+    Io(std::io::Error),
     /// Handshake timeout
     HandshakeTimeout,
     /// The server's static key and certificate are misconfigured, unreadable, or do not match
@@ -64,7 +67,9 @@ impl fmt::Display for Error {
 
             Error::SendError => write!(f, "Error sending to async channel"),
 
-            Error::SocketClosed => write!(f, "Socket was closed (likely by the peer)"),
+            Error::SocketClosed => write!(f, "Socket was closed by the peer"),
+
+            Error::Io(e) => write!(f, "Socket error: {e}"),
 
             Error::HandshakeTimeout => write!(f, "Handshake timeout"),
 
