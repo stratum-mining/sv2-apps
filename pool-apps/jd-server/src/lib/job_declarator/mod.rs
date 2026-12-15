@@ -140,8 +140,7 @@ impl JobDeclarator {
             downstream_client_senders: SharedMap::new(),
         });
 
-        let token_manager =
-            TokenManager::new(cancellation_token.clone(), Arc::clone(&task_manager));
+        let token_manager = TokenManager::new(cancellation_token, Arc::clone(&task_manager));
 
         Ok(Self {
             token_manager,
