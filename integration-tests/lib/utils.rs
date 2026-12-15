@@ -34,14 +34,10 @@ use tokio_util::sync::CancellationToken;
 /// after `kill -9`), so stale lockfiles are harmless.
 static HELD_LOCKS: Lazy<Mutex<Vec<std::fs::File>>> = Lazy::new(|| Mutex::new(Vec::new()));
 
-fn lockfile_for(port: u16) -> std::path::PathBuf {
-    std::env::temp_dir()
-        .join("sv2-it-ports")
-        .join(format!("{port}.lock"))
-}
-
 fn try_lock_port(port: u16) -> io::Result<std::fs::File> {
-    let path = lockfile_for(port);
+    let path = std::env::temp_dir()
+        .join("sv2-it-ports")
+        .join(format!("{port}.lock"));
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }

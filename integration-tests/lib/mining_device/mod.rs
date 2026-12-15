@@ -73,7 +73,7 @@ pub fn set_cores(n: u32) {
 
 /// Resolve effective worker count: if override is 0, use max(1, logical_cpus-1).
 #[inline]
-fn worker_count() -> u32 {
+pub fn worker_count() -> u32 {
     let total_cpus = available_parallelism().map(|p| p.get()).unwrap_or(1) as u32;
     let auto = total_cpus.saturating_sub(1).max(1);
     let override_n = WORKER_OVERRIDE.load(Ordering::Relaxed);
@@ -83,12 +83,6 @@ fn worker_count() -> u32 {
         // Clamp to [1, total_cpus] to avoid oversubscription or zero
         override_n.clamp(1, total_cpus)
     }
-}
-
-/// Public helper: current effective worker threads (after considering override and auto mode)
-#[inline]
-pub fn effective_worker_count() -> u32 {
-    worker_count()
 }
 
 /// Public helper: total logical CPUs detected
@@ -620,11 +614,6 @@ impl Miner {
         self.target = Some(U256::from_little_endian(target.as_slice()));
     }
 
-    // Same as new_target but without logging (useful for internal probes)
-    fn new_target_silent(&mut self, target: Vec<u8>) {
-        self.target = Some(U256::from_little_endian(target.as_slice()));
-    }
-
     fn new_header(&mut self, set_new_prev_hash: &SetNewPrevHashOwned, new_job: &NewMiningJobOwned) {
         self.job_id = Some(new_job.job_id);
         self.version = Some(new_job.version);
@@ -903,9 +892,9 @@ fn measure_hashrate(duration_secs: u64, handicap: u32) -> f64 {
         let barrier = barrier.clone();
         // Each thread gets its own miner and header copy
         let mut miner = Miner::new(handicap);
-        // Set target to zero (silently) so we never trigger share submits; we're only counting
-        // hashes
-        miner.new_target_silent(vec![0_u8; 32]);
+        // Set target to zero (without logging) so we never trigger share submits; we're only
+        // counting hashes
+        miner.target = Some(U256::zero());
         miner.header = Some(header_template);
         if let Some(h) = miner.header.as_ref() {
             miner.fast_hasher = Some(FastSha256d::from_header_static(h));
