@@ -23,6 +23,7 @@ use tracing::{error, info, warn};
 
 use crate::{
     TranslatorSv2,
+    config::TranslatorConfig,
     error::{TproxyError, TproxyErrorKind},
     sv1::Sv1Server,
     sv2::{ChannelManager, ProtocolReconnect, Upstream},
@@ -137,25 +138,19 @@ impl<State> TranslatorRuntime<State> {
         self.translator.mark_stopped();
         info!("TranslatorSv2 shutdown complete.");
     }
+}
 
-    fn payout_mode(&self, user_identity: &str) -> Result<Option<PayoutMode>, TproxyErrorKind> {
-        let expected_payout_distribution = self
-            .translator
-            .config
-            .expected_payout_distribution(user_identity)
-            .map_err(|e| {
-                TproxyErrorKind::InvalidUserIdentity(format!(
-                    "invalid payout user_identity `{user_identity}`: {e}"
-                ))
-            })?;
-        if let Some(distribution) = &expected_payout_distribution {
-            info!(
-                "Payout verification enabled for configured user_identity: {}",
-                distribution
-            );
-        }
-        Ok(expected_payout_distribution)
-    }
+fn payout_mode(
+    config: &TranslatorConfig,
+    user_identity: &str,
+) -> Result<Option<PayoutMode>, TproxyErrorKind> {
+    config
+        .expected_payout_distribution(user_identity)
+        .map_err(|e| {
+            TproxyErrorKind::InvalidUserIdentity(format!(
+                "invalid payout user_identity `{user_identity}`: {e}"
+            ))
+        })
 }
 
 impl TranslatorRuntime<Init> {
@@ -353,7 +348,6 @@ impl TranslatorRuntime<Sv1ServerReady> {
                 warn!("Could not reconnect to {upstream}; trying the configured upstreams");
                 self.try_upstream().await
             }
-            Some(Attempt::Abort(kind)) => Err(BootstrapError::from((kind, self))),
             None => {
                 self.shutdown().await;
                 Ok(None)
@@ -381,7 +375,7 @@ impl TranslatorRuntime<Sv1ServerReady> {
     ///
     /// While none does, the SV1 server stays down, so miners cannot connect, and the upstreams are
     /// walked again whenever one of them may be tried again. Only a shutdown, which returns
-    /// `None`, or an error that calls for one ends this without a connection.
+    /// `None`, ends this without a connection.
     async fn initialize_upstream(&self) -> Result<Option<()>, TproxyErrorKind> {
         if self.upstreams.is_empty() {
             error!("No upstream is configured");
@@ -396,16 +390,15 @@ impl TranslatorRuntime<Sv1ServerReady> {
                     })
                     .await
                 {
-                    Attempt::Connected(()) => return Ok(()),
+                    Attempt::Connected(()) => return,
                     Attempt::Failed => {
                         warn!("No upstream is reachable; SV1 miners cannot connect until one is");
                         self.upstreams.next_ready().await;
                     }
-                    Attempt::Abort(kind) => return Err(kind),
                 }
             }
         };
-        self.unless_shutdown(connect).await.transpose()
+        Ok(self.unless_shutdown(connect).await)
     }
 
     /// Runs `connect` unless the translator shuts down first, which aborts it and returns `None`.
@@ -423,27 +416,37 @@ impl TranslatorRuntime<Sv1ServerReady> {
     /// Makes one attempt at `upstream` and, once connected, configures the channel manager and
     /// SV1 server for it. The connection itself is tied to `attempt`, the coordinator of this
     /// attempt.
+    ///
+    /// Whatever goes wrong is a failure of this upstream and nothing more: the others are still
+    /// tried, and so is this one once it has backed off.
     async fn connect_once(
         &self,
         upstream: UpstreamEntry,
         attempt: FallbackCoordinator,
-    ) -> Attempt<(), TproxyErrorKind> {
+    ) -> Attempt<()> {
+        // Worked out before connecting, so that an upstream that cannot be used is left alone.
+        let payout_mode = match payout_mode(&self.translator.config, &upstream.user_identity) {
+            Ok(payout_mode) => payout_mode,
+            Err(kind) => {
+                error!("Cannot use {upstream}: {kind}");
+                return Attempt::Failed;
+            }
+        };
+
         if let Err(e) = self
             .try_initialize_upstream_single(&upstream, attempt)
             .await
         {
-            if e.action.is_shutdown() {
-                error!("Fatal shutdown signal during upstream setup: {:?}", e.kind);
-                return Attempt::Abort(e.kind);
-            }
             warn!("Could not connect to {upstream}: {}", e.kind);
             return Attempt::Failed;
         }
 
-        let payout_mode = match self.payout_mode(&upstream.user_identity) {
-            Ok(payout_mode) => payout_mode,
-            Err(kind) => return Attempt::Abort(kind),
-        };
+        if let Some(distribution) = &payout_mode {
+            info!(
+                "Payout verification enabled for configured user_identity: {}",
+                distribution
+            );
+        }
         self.state
             .channel_manager
             .set_expected_payout_distribution(payout_mode);
@@ -587,6 +590,7 @@ impl TranslatorRuntime<UpstreamReady> {
         let cancellation_token = self.translator.cancellation_token.clone();
         let task_manager = self.task_manager.clone();
         let required_extensions = self.translator.config.required_extensions.clone();
+        let config = self.translator.config.clone();
 
         self.upstreams.start_probe(
             &self.task_manager,
@@ -596,7 +600,10 @@ impl TranslatorRuntime<UpstreamReady> {
                 let cancellation_token = cancellation_token.clone();
                 let task_manager = task_manager.clone();
                 let required_extensions = required_extensions.clone();
+                // An upstream that a walk leaves alone is not one to switch to.
+                let usable = payout_mode(&config, &upstream.user_identity);
                 async move {
+                    usable?;
                     // Channels connected to nothing: a probed upstream is never started.
                     Upstream::new(
                         &upstream,

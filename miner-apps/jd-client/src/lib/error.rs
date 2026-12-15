@@ -64,9 +64,6 @@ pub struct Upstream;
 pub struct Downstream;
 
 #[derive(Debug)]
-pub struct JobDeclaratorClient;
-
-#[derive(Debug)]
 pub struct JDCError<Owner> {
     pub kind: JDCErrorKind,
     pub action: Action,
@@ -81,12 +78,6 @@ pub enum Action {
     Shutdown,
 }
 
-impl Action {
-    pub fn is_shutdown(self) -> bool {
-        matches!(self, Self::Shutdown)
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoopControl {
     Continue,
@@ -99,14 +90,12 @@ impl CanDisconnect for ChannelManager {}
 impl CanFallback for Upstream {}
 impl CanFallback for JobDeclarator {}
 impl CanFallback for ChannelManager {}
-impl CanFallback for JobDeclaratorClient {}
 
 impl CanShutdown for ChannelManager {}
 impl CanShutdown for TemplateProvider {}
 impl CanShutdown for Downstream {}
 impl CanShutdown for Upstream {}
 impl CanShutdown for JobDeclarator {}
-impl CanShutdown for JobDeclaratorClient {}
 
 impl<O> JDCError<O> {
     pub fn log<E: Into<JDCErrorKind>>(kind: E) -> Self {

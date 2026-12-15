@@ -50,14 +50,12 @@ const JITTER: f64 = 0.2;
 
 /// The outcome of a connection attempt, and of a whole walk.
 #[derive(Debug)]
-pub enum Attempt<T, X> {
+pub enum Attempt<T> {
     /// Connected; carries whatever the application's connect step produced.
     Connected(T),
     /// Not connected. For one attempt the walk tries again or moves on; for a walk, no upstream
     /// could be connected.
     Failed,
-    /// An error that ends the walk at once, such as a shutdown.
-    Abort(X),
 }
 
 /// The upstreams of an application in priority order, with the state that decides which of them
@@ -225,14 +223,14 @@ impl<E: Clone + Display> UpstreamSelector<E> {
     /// [`ATTEMPTS_PER_UPSTREAM`] attempts with `connect`, as [`attempts`] does. Returns the first
     /// connection made, with that upstream active, or [`Attempt::Failed`] once every upstream
     /// failed or was skipped.
-    pub async fn walk<T, X, F, Fut>(
+    pub async fn walk<T, F, Fut>(
         &self,
         generation: &FallbackCoordinator,
         mut connect: F,
-    ) -> Attempt<T, X>
+    ) -> Attempt<T>
     where
         F: FnMut(E, FallbackCoordinator) -> Fut,
-        Fut: Future<Output = Attempt<T, X>>,
+        Fut: Future<Output = Attempt<T>>,
     {
         let count = self.lock().slots.len();
         for rank in 0..count {
@@ -259,7 +257,6 @@ impl<E: Clone + Display> UpstreamSelector<E> {
                     return Attempt::Connected(connection);
                 }
                 Attempt::Failed => self.lock().fail(rank, Instant::now()),
-                Attempt::Abort(error) => return Attempt::Abort(error),
             }
         }
         Attempt::Failed
@@ -363,15 +360,15 @@ impl<E: Clone + Display> UpstreamSelector<E> {
 /// [`FallbackCoordinator::child`] of `generation` made for that attempt. Fallback is triggered
 /// and awaited on it when the attempt fails, so a failed attempt leaves nothing running, and
 /// `generation`'s fallback reaches the connection of the attempt that did not.
-pub async fn attempts<E, T, X, F, Fut>(
+pub async fn attempts<E, T, F, Fut>(
     entry: &E,
     generation: &FallbackCoordinator,
     connect: &mut F,
-) -> Attempt<T, X>
+) -> Attempt<T>
 where
     E: Clone + Display,
     F: FnMut(E, FallbackCoordinator) -> Fut,
-    Fut: Future<Output = Attempt<T, X>>,
+    Fut: Future<Output = Attempt<T>>,
 {
     for attempt in 1..=ATTEMPTS_PER_UPSTREAM {
         tokio::time::sleep(PAUSE_BEFORE_ATTEMPT).await;
@@ -379,7 +376,7 @@ where
         let coordinator = generation.child();
         match connect(entry.clone(), coordinator.clone()).await {
             Attempt::Failed => coordinator.trigger_fallback_and_wait().await,
-            done => return done,
+            connected => return connected,
         }
     }
     Attempt::Failed
@@ -409,8 +406,7 @@ mod tests {
     fn reachable<'a>(
         up: &'a [&'a str],
         calls: &'a AtomicUsize,
-    ) -> impl FnMut(String, FallbackCoordinator) -> std::future::Ready<Attempt<String, ()>> + 'a
-    {
+    ) -> impl FnMut(String, FallbackCoordinator) -> std::future::Ready<Attempt<String>> + 'a {
         move |entry, _| {
             calls.fetch_add(1, Ordering::Relaxed);
             std::future::ready(if up.contains(&entry.as_str()) {
@@ -599,22 +595,6 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn walk_stops_at_an_abort() {
-        let selector = selector(2);
-        let calls = AtomicUsize::new(0);
-
-        let outcome: Attempt<(), &str> = selector
-            .walk(&FallbackCoordinator::new(), |_, _| {
-                calls.fetch_add(1, Ordering::Relaxed);
-                std::future::ready(Attempt::Abort("shutdown"))
-            })
-            .await;
-
-        assert!(matches!(outcome, Attempt::Abort("shutdown")));
-        assert_eq!(calls.load(Ordering::Relaxed), 1);
-    }
-
     // An upstream that connected once stays eligible: the only upstream connects, drops after a
     // stable connection, cannot be reached for a while and comes back.
     #[tokio::test(start_paused = true)]
@@ -710,7 +690,7 @@ mod tests {
         let generation = FallbackCoordinator::new();
         let mut connections = Vec::new();
 
-        let outcome: Attempt<(), ()> = attempts(
+        let outcome: Attempt<()> = attempts(
             &"upstream-0".to_string(),
             &generation,
             &mut |_, coordinator| {

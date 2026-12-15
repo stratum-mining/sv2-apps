@@ -25,7 +25,7 @@ use crate::{
     JobDeclaratorClient,
     channel_manager::ChannelManager,
     config::ConfigJDCMode,
-    error::{Action, JDCError, JDCErrorKind, JDCResult},
+    error::JDCErrorKind,
     jd_mode::JDMode,
     job_declarator::JobDeclarator,
     template_receiver::{
@@ -277,7 +277,6 @@ impl<State> JdcRuntime<State> {
                         )
                         .await
                         .map(|_| ())
-                        .map_err(|e| e.kind)
                 }
             },
         );
@@ -685,9 +684,8 @@ impl JdcRuntime<ChannelManagerReady> {
                     Ok((upstream, job_declarator)) => {
                         Attempt::Connected((upstream, job_declarator, upstream_entry.user_identity))
                     }
-                    Err(e) if e.action.is_shutdown() => Attempt::Abort(e.kind),
-                    Err(e) => {
-                        warn!("Could not connect to {upstream_entry}: {}", e.kind);
+                    Err(kind) => {
+                        warn!("Could not connect to {upstream_entry}: {kind}");
                         Attempt::Failed
                     }
                 }
@@ -704,7 +702,6 @@ impl JdcRuntime<ChannelManagerReady> {
             outcome = walk => match outcome {
                 Attempt::Connected(connected) => Ok(connected),
                 Attempt::Failed => Err(JDCErrorKind::CouldNotInitiateSystem),
-                Attempt::Abort(kind) => Err(kind),
             },
         }
     }
@@ -765,7 +762,7 @@ impl PairConnector {
         upstream_entry: &UpstreamEntry,
         channels: PairChannels,
         fallback_coordinator: FallbackCoordinator,
-    ) -> JDCResult<(Upstream, JobDeclarator), super::error::JobDeclaratorClient> {
+    ) -> Result<(Upstream, JobDeclarator), JDCErrorKind> {
         let mut upstream = Upstream::new(
             upstream_entry,
             channels.upstream_to_channel_manager,
@@ -776,11 +773,11 @@ impl PairConnector {
             self.required_extensions.clone(),
         )
         .await
-        .map_err(Self::failed_attempt)?;
+        .map_err(|e| e.kind)?;
         upstream
             .setup_connection(self.min_version, self.max_version)
             .await
-            .map_err(Self::failed_attempt)?;
+            .map_err(|e| e.kind)?;
 
         let mut job_declarator = JobDeclarator::new(
             upstream_entry,
@@ -792,22 +789,13 @@ impl PairConnector {
             self.task_manager.clone(),
         )
         .await
-        .map_err(Self::failed_attempt)?;
+        .map_err(|e| e.kind)?;
         job_declarator
             .setup_connection()
             .await
-            .map_err(Self::failed_attempt)?;
+            .map_err(|e| e.kind)?;
 
         Ok((upstream, job_declarator))
-    }
-
-    // The error of a failed step in an attempt at a Pool/JDS pair: one asking for a shutdown still
-    // shuts JDC down, and any other fails the attempt, so JDC retries the pair or moves on.
-    fn failed_attempt<O>(err: JDCError<O>) -> JDCError<super::error::JobDeclaratorClient> {
-        match err.action {
-            Action::Shutdown => JDCError::shutdown(err.kind),
-            _ => JDCError::fallback(err.kind),
-        }
     }
 }
 
