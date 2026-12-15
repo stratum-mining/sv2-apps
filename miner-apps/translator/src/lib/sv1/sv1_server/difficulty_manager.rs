@@ -19,6 +19,7 @@ use stratum_apps::{
         },
         mining_sv2::SetTargetOwned,
     },
+    upstream_channel::{downstream_target, upstream_channel_update},
     utils::types::{ChannelId, DownstreamId, Hashrate},
 };
 use tracing::{debug, error, info, trace, warn};
@@ -265,8 +266,7 @@ impl Sv1Server {
     /// Returns aggregate difficulty state for downstreams with an opened mining channel.
     #[allow(clippy::result_large_err)]
     fn aggregated_downstream_snapshot(&self) -> TproxyResult<AggregatedSnapshot, error::Sv1Server> {
-        let mut total_hashrate: Hashrate = 0.0;
-        let mut min_target: Option<Target> = None;
+        let mut channels = Vec::new();
         let mut has_open_downstream = false;
         let shares_per_minute = self.shares_per_minute as f64;
 
@@ -303,28 +303,21 @@ impl Sv1Server {
                 }
             };
 
-            total_hashrate += hashrate;
-            min_target = Some(match min_target {
-                Some(current) => current.min(target),
-                None => target,
-            });
+            channels.push((hashrate, target));
             Ok::<(), TproxyError<error::Sv1Server>>(())
         })?;
 
         if !has_open_downstream {
             return Ok(AggregatedSnapshot::NoOpenChannels);
         }
+        if channels.is_empty() {
+            return Ok(AggregatedSnapshot::NoValidTargets);
+        }
 
-        // Each downstream hashrate is finite, but their sum can leave the f32 range, and a
-        // non-finite hashrate cannot go out in the upstream `UpdateChannel`.
-        let total_hashrate = total_hashrate.min(Hashrate::MAX);
-
-        Ok(match min_target {
-            Some(min_target) => AggregatedSnapshot::Active {
-                total_hashrate,
-                min_target,
-            },
-            None => AggregatedSnapshot::NoValidTargets,
+        let (total_hashrate, min_target) = upstream_channel_update(channels);
+        Ok(AggregatedSnapshot::Active {
+            total_hashrate,
+            min_target,
         })
     }
 
@@ -406,12 +399,9 @@ impl Sv1Server {
 
     /// Queues the difficulty a downstream should now be advertised, if it changed.
     ///
-    /// The miner is advertised the easier of the target vardiff wants for it and the target of
-    /// its upstream channel, or just the upstream target when vardiff is disabled. A larger
-    /// target is easier, so the miner never works at a difficulty harder than the upstream
-    /// channel's and never discards a share the upstream would credit, and it works at the
-    /// difficulty vardiff wants as far as the upstream allows. Shares that miss the upstream
-    /// target are not forwarded.
+    /// The miner is advertised the [`downstream_target`] of the target vardiff wants for it and
+    /// the target of its upstream channel, or just the upstream target when vardiff is disabled.
+    /// Shares that miss the upstream target are not forwarded.
     ///
     /// Called whenever either target changes. Returns an error asking to disconnect the
     /// downstream if its notification channel is closed.
@@ -435,9 +425,9 @@ impl Sv1Server {
                     else {
                         return None;
                     };
-                    let target = data
-                        .desired_target
-                        .map_or(upstream_target, |desired| desired.max(upstream_target));
+                    let target = data.desired_target.map_or(upstream_target, |desired| {
+                        downstream_target(desired, upstream_target)
+                    });
                     let difficulty = match sv1_difficulty(target) {
                         Ok(difficulty) => difficulty,
                         Err(e) => {

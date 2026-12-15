@@ -32,6 +32,7 @@ use stratum_apps::{
         },
         template_distribution_sv2::SubmitSolutionOwned,
     },
+    upstream_channel::upstream_channel_update,
     utils::{types::OutboundFrame, user_identity::user_identity_from_tlvs},
 };
 use tracing::{debug, error, info, warn};
@@ -41,7 +42,7 @@ use crate::{
         ChannelManager, ChannelManagerIo, SOLO_FULL_EXTRANONCE_SIZE, SharesOrderedByDiff,
     },
     error::{self, JDCError, JDCErrorKind},
-    utils::{add_share_to_cache, create_close_channel_msg, upstream_channel_update},
+    utils::{add_share_to_cache, create_close_channel_msg},
 };
 
 fn extranonce_allocation_error_code(
