@@ -4681,7 +4681,6 @@ dependencies = [
  "dirs",
  "futures",
  "http-body-util",
- "hyper",
  "miniscript",
  "prometheus",
  "rand 0.8.6",
