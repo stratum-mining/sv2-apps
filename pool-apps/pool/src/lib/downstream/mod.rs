@@ -211,8 +211,13 @@ impl Downstream {
         let (_, downstream_receiver) = unbounded();
         Downstream {
             group_channel: SharedLock::new(
-                GroupChannel::new_for_pool(1, 32, true, "test-pool".to_string())
-                    .expect("valid group channel"),
+                GroupChannel::new_for_pool(
+                    1,
+                    crate::channel_manager::FULL_EXTRANONCE_SIZE as usize,
+                    true,
+                    "test-pool".to_string(),
+                )
+                .expect("valid group channel"),
             ),
             extended_channels: SharedMap::new(),
             standard_channels: SharedMap::new(),

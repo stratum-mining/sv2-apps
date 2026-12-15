@@ -23,7 +23,10 @@ use stratum_apps::{
         channels_sv2::{
             Vardiff, VardiffState,
             extranonce_manager::{ExtranonceAllocator, bytes_needed},
-            server::{extended::ExtendedChannel, group::GroupChannel, standard::StandardChannel},
+            server::{
+                error::GroupChannelError, extended::ExtendedChannel, group::GroupChannel,
+                standard::StandardChannel,
+            },
         },
         handlers_sv2::{
             HandleMiningMessagesFromClientOwnedAsync,
@@ -144,7 +147,7 @@ impl ChannelManager {
             Action::Disconnect(downstream_id) => {
                 warn!(
                     downstream_id,
-                    error_kind = ?e.kind,
+                    error_kind = %e.kind,
                     "{context} requested downstream disconnect"
                 );
                 self.remove_downstream(downstream_id);
@@ -214,15 +217,18 @@ impl ChannelManager {
         Ok(channel_manager)
     }
 
-    // Bootstraps a group channel with the given parameters.
-    // Returns a `GroupChannel` if successful, otherwise returns `None`.
+    // Bootstraps the group channel of a new downstream from the cached template and prev-hash.
+    //
+    // Returns a disconnect error if the two do not belong together, and a shutdown error for any
+    // other failure.
     //
     // To be called before calling Downstream::new.
     #[allow(clippy::result_large_err)]
     fn bootstrap_group_channel(
         &self,
         channel_id: ChannelId,
-    ) -> PoolResult<Option<GroupChannel>, error::ChannelManager> {
+        downstream_id: DownstreamId,
+    ) -> PoolResult<GroupChannel, error::ChannelManager> {
         let last_future_template = self
             .last_future_template
             .get()
@@ -235,36 +241,33 @@ impl ChannelManager {
             .map_err(PoolError::shutdown)?
             .expect("No new prevhash found after readiness check");
 
-        let mut group_channel = match GroupChannel::new_for_pool(
+        let mut group_channel = GroupChannel::new_for_pool(
             channel_id,
             FULL_EXTRANONCE_SIZE as usize,
             // the extended channels importing the group's jobs are opened with rolling allowed
             true,
             self.pool_tag_string.clone(),
-        ) {
-            Ok(channel) => channel,
-            Err(e) => {
-                error!(error = ?e, "Failed to bootstrap group channel");
-                return Ok(None);
-            }
-        };
+        )
+        .map_err(PoolError::shutdown)?;
 
         let coinbase_output = TxOut {
             value: Amount::from_sat(last_future_template.coinbase_tx_value_remaining),
             script_pubkey: self.coinbase_reward_script.script_pubkey(),
         };
 
-        if let Err(e) = group_channel.on_new_template(last_future_template, vec![coinbase_output]) {
-            error!(error = ?e, "Failed to add template to group channel");
-            return Ok(None);
-        }
+        group_channel
+            .on_new_template(last_future_template, vec![coinbase_output])
+            .map_err(PoolError::shutdown)?;
 
-        if let Err(e) = group_channel.on_set_new_prev_hash(last_set_new_prev_hash) {
-            error!(error = ?e, "Failed to set new prevhash for group channel");
-            return Ok(None);
-        }
+        group_channel
+            .on_set_new_prev_hash(last_set_new_prev_hash)
+            .map_err(|e| match e {
+                // the cached prev-hash does not belong to the cached template yet
+                GroupChannelError::TemplateIdNotFound => PoolError::disconnect(e, downstream_id),
+                _ => PoolError::shutdown(e),
+            })?;
 
-        Ok(Some(group_channel))
+        Ok(group_channel)
     }
 
     /// Starts the downstream server, and accepts new connection request.
@@ -381,17 +384,18 @@ impl ChannelManager {
                                     let channel_id_factory = AtomicU32::new(1);
                                     let group_channel_id = channel_id_factory.fetch_add(1, Ordering::SeqCst);
 
-                                    let Ok(group_channel) = this.bootstrap_group_channel(group_channel_id) else {
-                                        error!("Failed to bootstrap group channel - disconnecting downstream {downstream_id}");
-                                        cancellation_token_clone.cancel();
-                                        return;
-                                    };
-
-                                    let group_channel = match group_channel {
-                                        Some(group_channel) => group_channel,
-                                        None => {
-                                            error!("Failed to bootstrap group channel - disconnecting downstream {downstream_id}");
-                                            cancellation_token_clone.cancel();
+                                    let group_channel = match this
+                                        .bootstrap_group_channel(group_channel_id, downstream_id)
+                                    {
+                                        Ok(group_channel) => group_channel,
+                                        Err(e) => {
+                                            // Returning drops the connection, which is not
+                                            // registered yet.
+                                            _ = this.handle_error_action(
+                                                "ChannelManager::bootstrap_group_channel",
+                                                &e,
+                                                &cancellation_token_clone,
+                                            );
                                             return;
                                         }
                                     };
@@ -838,7 +842,10 @@ mod tests {
         network_helpers::ResponderCredentials,
         stratum_core::{
             bitcoin::{Amount, ScriptBuf, consensus::Encodable},
-            mining_sv2::{CloseChannelOwned, SetCustomMiningJobOwned},
+            mining_sv2::{
+                CloseChannelOwned, OpenExtendedMiningChannelOwned, OpenStandardMiningChannelOwned,
+                SetCustomMiningJobOwned,
+            },
             template_distribution_sv2::NewTemplateOwned,
         },
         tp_type::TemplateProviderType,
@@ -858,11 +865,9 @@ mod tests {
         sent_to_downstream: Receiver<DownstreamMessage>,
     }
 
-    // Starts a channel manager with no JDS that has taken a SetCustomMiningJob from downstream 1
-    // off its queue, and waits to answer it because the downstream's queue is full.
-    async fn channel_manager_waiting_to_answer() -> Running {
+    fn test_config() -> PoolConfig {
         let key = "9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72";
-        let config = PoolConfig::new(
+        PoolConfig::new(
             ConnectionConfig::new("127.0.0.1:0".parse().unwrap(), "test-pool".to_string()),
             TemplateProviderType::Sv2Tp {
                 address: "127.0.0.1:0".to_string(),
@@ -882,7 +887,156 @@ mod tests {
             None,
             None,
             None,
-        );
+        )
+    }
+
+    fn future_template(template_id: u64) -> NewTemplateOwned {
+        NewTemplateOwned {
+            template_id,
+            future_template: true,
+            version: 536_870_912,
+            coinbase_tx_version: 2,
+            coinbase_prefix: vec![82, 0].try_into().unwrap(),
+            coinbase_tx_input_sequence: u32::MAX,
+            coinbase_tx_value_remaining: 5_000_000_000,
+            coinbase_tx_outputs_count: 0,
+            coinbase_tx_outputs: vec![].try_into().unwrap(),
+            coinbase_tx_locktime: 0,
+            merkle_path: vec![].try_into().unwrap(),
+        }
+    }
+
+    // A channel manager with downstream 1 registered, whose cached template and prev-hash carry
+    // the given template IDs.
+    async fn channel_manager_with_cached(
+        template: NewTemplateOwned,
+        prev_hash_template_id: u64,
+    ) -> ChannelManager {
+        let (tp_sender, _) = unbounded();
+        let (_, tp_receiver) = unbounded();
+        let (_, downstream_receiver) = unbounded();
+        let manager = ChannelManager::new(
+            test_config(),
+            tp_sender,
+            tp_receiver,
+            downstream_receiver,
+            vec![],
+            None,
+        )
+        .await
+        .unwrap();
+        manager.last_future_template.set(Some(template)).unwrap();
+        manager
+            .last_new_prev_hash
+            .set(Some(SetNewPrevHashOwned {
+                template_id: prev_hash_template_id,
+                prev_hash: [0; 32].into(),
+                ntime_start: 1,
+                n_bits: 0x207f_ffff,
+                target: [0xff; 32].into(),
+            }))
+            .unwrap();
+        manager.downstreams.insert(1, Downstream::for_test(1));
+        manager
+    }
+
+    fn open_standard_channel() -> OpenStandardMiningChannelOwned {
+        OpenStandardMiningChannelOwned {
+            request_id: 1,
+            user_identity: "miner".to_string().try_into().unwrap(),
+            nominal_hash_rate: 1_000.0,
+            max_target: [0xff; 32].into(),
+        }
+    }
+
+    fn open_extended_channel() -> OpenExtendedMiningChannelOwned {
+        OpenExtendedMiningChannelOwned {
+            request_id: 1,
+            user_identity: "miner".to_string().try_into().unwrap(),
+            nominal_hash_rate: 1_000.0,
+            max_target: [0xff; 32].into(),
+            min_extranonce_size: 4,
+        }
+    }
+
+    // Until the prev-hash of the latest template arrives, a new connection is dropped.
+    #[tokio::test]
+    async fn connecting_between_template_and_prev_hash_disconnects() {
+        let manager = channel_manager_with_cached(future_template(2), 1).await;
+
+        let error = manager.bootstrap_group_channel(1, 1).unwrap_err();
+        assert!(matches!(error.action, Action::Disconnect(1)), "{error}");
+    }
+
+    // Until the prev-hash of the latest template arrives, opening a channel is refused, and the
+    // downstream stays connected.
+    #[tokio::test]
+    async fn opening_between_template_and_prev_hash_is_refused() {
+        let mut manager = channel_manager_with_cached(future_template(2), 1).await;
+        let (to_downstream, sent_to_downstream) = unbounded();
+        manager
+            .channel_manager_io
+            .downstream_sender
+            .insert(1, to_downstream);
+
+        manager
+            .handle_open_standard_mining_channel(Some(1), open_standard_channel(), None)
+            .await
+            .unwrap();
+        assert_refused(&sent_to_downstream);
+
+        manager
+            .handle_open_extended_mining_channel(Some(1), open_extended_channel(), None)
+            .await
+            .unwrap();
+        assert_refused(&sent_to_downstream);
+
+        let open_channels = manager.downstreams.with(&1, |downstream| {
+            downstream.standard_channels.len() + downstream.extended_channels.len()
+        });
+        assert_eq!(open_channels, Some(0));
+    }
+
+    // Asserts that the refusal is the only message the downstream was sent.
+    fn assert_refused(sent_to_downstream: &Receiver<DownstreamMessage>) {
+        let (message, _) = sent_to_downstream.try_recv().unwrap();
+        let MiningOwned::OpenMiningChannelError(refusal) = message else {
+            panic!("expected OpenMiningChannel.Error, got {message}");
+        };
+        assert_eq!(refusal.request_id, 1);
+        assert_eq!(refusal.error_code.as_str(), "template-not-ready");
+        assert!(sent_to_downstream.is_empty());
+    }
+
+    #[tokio::test]
+    async fn setup_succeeds_when_template_and_prev_hash_match() {
+        let mut manager = channel_manager_with_cached(future_template(2), 2).await;
+
+        manager.bootstrap_group_channel(1, 1).unwrap();
+        manager
+            .handle_open_standard_mining_channel(Some(1), open_standard_channel(), None)
+            .await
+            .unwrap();
+        manager
+            .handle_open_extended_mining_channel(Some(1), open_extended_channel(), None)
+            .await
+            .unwrap();
+    }
+
+    // A template no channel can be built from would fail every downstream alike.
+    #[tokio::test]
+    async fn unusable_template_shuts_down() {
+        let mut template = future_template(2);
+        template.coinbase_prefix = vec![0; 100].try_into().unwrap();
+        let manager = channel_manager_with_cached(template, 2).await;
+
+        let error = manager.bootstrap_group_channel(1, 1).unwrap_err();
+        assert!(matches!(error.action, Action::Shutdown), "{error}");
+    }
+
+    // Starts a channel manager with no JDS that has taken a SetCustomMiningJob from downstream 1
+    // off its queue, and waits to answer it because the downstream's queue is full.
+    async fn channel_manager_waiting_to_answer() -> Running {
         let coinbase_outputs = vec![TxOut {
             value: Amount::ZERO,
             script_pubkey: ScriptBuf::new(),
@@ -895,7 +1049,7 @@ mod tests {
         let (from_template_provider, tp_receiver) = unbounded();
         let (from_downstreams, downstream_receiver) = unbounded();
         let manager = ChannelManager::new(
-            config,
+            test_config(),
             tp_sender,
             tp_receiver,
             downstream_receiver,
@@ -999,19 +1153,7 @@ mod tests {
     #[tokio::test]
     async fn loop_finishes_a_waiting_handler_when_the_other_channel_is_ready() {
         let running = channel_manager_waiting_to_answer().await;
-        let template = NewTemplateOwned {
-            template_id: 3,
-            future_template: true,
-            version: 536_870_912,
-            coinbase_tx_version: 2,
-            coinbase_prefix: vec![82, 0].try_into().unwrap(),
-            coinbase_tx_input_sequence: u32::MAX,
-            coinbase_tx_value_remaining: 5_000_000_000,
-            coinbase_tx_outputs_count: 0,
-            coinbase_tx_outputs: vec![].try_into().unwrap(),
-            coinbase_tx_locktime: 0,
-            merkle_path: vec![].try_into().unwrap(),
-        };
+        let template = future_template(3);
         running
             .from_template_provider
             .send(TemplateDistributionOwned::NewTemplate(template))

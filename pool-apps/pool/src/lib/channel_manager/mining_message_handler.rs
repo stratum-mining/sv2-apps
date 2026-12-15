@@ -39,7 +39,8 @@ use crate::{
     channel_manager::{CLIENT_SEARCH_SPACE_BYTES, ChannelManager, RouteMessageTo},
     error::{self, PoolError, PoolErrorKind},
     utils::{
-        ERROR_CODE_OPEN_MINING_CHANNEL_INCOMPATIBLE_PAYOUT_MODE, PayoutMode, PayoutModeError,
+        ERROR_CODE_OPEN_MINING_CHANNEL_INCOMPATIBLE_PAYOUT_MODE,
+        ERROR_CODE_OPEN_MINING_CHANNEL_TEMPLATE_NOT_READY, PayoutMode, PayoutModeError,
         create_close_channel_msg,
     },
 };
@@ -342,9 +343,30 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                     nbits: n_bits,
                 };
 
-                standard_channel
-                    .on_set_new_prev_hash(last_set_new_prev_hash_tdp)
-                    .map_err(PoolError::shutdown)?;
+                match standard_channel.on_set_new_prev_hash(last_set_new_prev_hash_tdp) {
+                    Ok(()) => {}
+                    // the cached prev-hash does not belong to the cached template yet
+                    Err(StandardChannelError::TemplateIdNotFound) => {
+                        warn!(
+                            downstream_id,
+                            request_id,
+                            "Rejecting standard channel: no prev-hash for the latest template yet"
+                        );
+                        let open_standard_mining_channel_error = OpenMiningChannelErrorOwned {
+                            request_id,
+                            error_code: ERROR_CODE_OPEN_MINING_CHANNEL_TEMPLATE_NOT_READY
+                                .to_string()
+                                .try_into()
+                                .expect("error code must be valid string"),
+                        };
+                        return Ok(vec![(
+                            downstream_id,
+                            MiningOwned::OpenMiningChannelError(open_standard_mining_channel_error),
+                        )
+                            .into()]);
+                    }
+                    Err(e) => return Err(PoolError::shutdown(e)),
+                }
 
                 messages.push(
                     (
@@ -572,13 +594,12 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                     group_channel_id,
                 }
                 ;
-                info!("Sending OpenExtendedMiningChannel.Success (downstream_id: {downstream_id}): {open_extended_mining_channel_success}");
 
                 messages.push(
                     (
                         downstream_id,
                         MiningOwned::OpenExtendedMiningChannelSuccess(
-                            open_extended_mining_channel_success,
+                            open_extended_mining_channel_success.clone(),
                         ),
                     )
                         .into(),
@@ -657,9 +678,30 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                         nbits: n_bits,
                     };
 
-                    extended_channel
-                        .on_set_new_prev_hash(last_set_new_prev_hash_tdp)
-                        .map_err(PoolError::shutdown)?;
+                    match extended_channel.on_set_new_prev_hash(last_set_new_prev_hash_tdp) {
+                        Ok(()) => {}
+                        // the cached prev-hash does not belong to the cached template yet
+                        Err(ExtendedChannelError::TemplateIdNotFound) => {
+                            warn!(
+                                downstream_id,
+                                request_id,
+                                "Rejecting extended channel: no prev-hash for the latest template yet"
+                            );
+                            let open_extended_mining_channel_error = OpenMiningChannelErrorOwned {
+                                request_id,
+                                error_code: ERROR_CODE_OPEN_MINING_CHANNEL_TEMPLATE_NOT_READY
+                                    .to_string()
+                                    .try_into()
+                                    .expect("error code must be valid string"),
+                            };
+                            return Ok(vec![(
+                                downstream_id,
+                                MiningOwned::OpenMiningChannelError(open_extended_mining_channel_error),
+                            )
+                                .into()]);
+                        }
+                        Err(e) => return Err(PoolError::shutdown(e)),
+                    }
 
                     messages.push(
                         (
@@ -691,6 +733,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                 self.vardiff
                     .insert((downstream_id, channel_id).into(), vardiff);
 
+                info!("Sending OpenExtendedMiningChannel.Success (downstream_id: {downstream_id}): {open_extended_mining_channel_success}");
                 Ok(messages)
             })?;
 

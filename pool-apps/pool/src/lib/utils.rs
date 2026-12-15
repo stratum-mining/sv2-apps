@@ -18,6 +18,8 @@ pub(crate) type DownstreamMessage = (MiningOwned, Option<Vec<Tlv>>);
 pub(crate) const ERROR_CODE_OPEN_MINING_CHANNEL_INCOMPATIBLE_PAYOUT_MODE: &str =
     "incompatible-payout-mode";
 
+pub(crate) const ERROR_CODE_OPEN_MINING_CHANNEL_TEMPLATE_NOT_READY: &str = "template-not-ready";
+
 /// Constructs a `SetupConnection` message for the Template Provider (TP).
 #[allow(clippy::result_large_err)]
 pub fn get_setup_connection_message_tp(
