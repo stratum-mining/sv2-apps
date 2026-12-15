@@ -52,6 +52,7 @@ use stratum_apps::{
     },
     sync::{SharedLock, SharedMap},
     task_manager::TaskManager,
+    upstream_channel::upstream_channel_update,
     utils::{
         protocol_message_type::{MessageType, protocol_message_type},
         types::{
@@ -72,7 +73,7 @@ use crate::{
     jd_mode::JDMode,
     utils::{
         AtomicUpstreamState, DownstreamChannelJobId, DownstreamMessage, PendingChannelRequest,
-        SharesOrderedByDiff, UpstreamState, upstream_channel_update,
+        SharesOrderedByDiff, UpstreamState,
     },
 };
 #[cfg(feature = "monitoring")]

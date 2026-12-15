@@ -1,5 +1,4 @@
 mod extensions_message_handler;
-mod max_target;
 mod mining_message_handler;
 
 use crate::{
@@ -11,7 +10,6 @@ use crate::{
     },
 };
 use async_channel::{Receiver, RecvError, Sender};
-use max_target::{MAX_TARGET_GRACE_PERIOD, UpstreamMaxTarget};
 use std::{
     sync::{
         Arc, OnceLock,
@@ -47,6 +45,7 @@ use stratum_apps::{
     },
     sync::{SharedLock, SharedMap},
     task_manager::TaskManager,
+    upstream_channel::{MAX_TARGET_GRACE_PERIOD, UpstreamMaxTarget},
     utils::{
         protocol_message_type::{MessageType, protocol_message_type},
         types::{ChannelId, Hashrate, InboundFrame, OutboundFrame, RequestId},
