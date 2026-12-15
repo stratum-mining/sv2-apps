@@ -342,8 +342,8 @@ impl JobDeclarator {
     /// Graceful shutdown helper.
     ///
     /// Closes internal fan-in/fan-out channels and clears downstream maps so spawned
-    /// JDS tasks can drain quickly. We intentionally avoid `token_manager.clear()` here
-    /// because it can contend with concurrent downstream cleanup during shutdown.
+    /// JDS tasks can drain quickly. The token manager is intentionally left untouched here,
+    /// because clearing it can contend with concurrent downstream cleanup during shutdown.
     pub fn shutdown(&self) {
         info!("JobDeclarator: shutting down");
 
