@@ -176,8 +176,6 @@ pub enum TproxyErrorKind {
     NetworkHelpersError(stratum_apps::network_helpers::Error),
     /// Error from roles logic parser library
     ParserError(ParserError),
-    /// Errors on bad CLI argument input.
-    BadCliArgs,
     /// Errors on bad `serde_json` serialize/deserialize.
     BadSerdeJson(serde_json::Error),
     /// Errors on bad `config` TOML deserialize.
@@ -210,8 +208,6 @@ pub enum TproxyErrorKind {
     UnexpectedMessage(ExtensionType, MessageType),
     /// Invalid user identity
     InvalidUserIdentity(String),
-    /// Job not found during share validation
-    JobNotFound,
     /// Invalid merkle root during share validation
     InvalidMerkleRoot,
     /// Pending channel not found for the given request ID
@@ -234,8 +230,6 @@ pub enum TproxyErrorKind {
     OpenMiningChannelError,
     /// Could not initiate subsystem
     CouldNotInitiateSystem,
-    /// Channel not found
-    DownstreamNotFoundWithChannelId(ChannelId),
     /// Channel not found
     ChannelNotFound,
     /// An upstream identifier is already used by a different live channel scope.
@@ -287,7 +281,6 @@ impl fmt::Display for TproxyErrorKind {
         use TproxyErrorKind::*;
         match self {
             General(e) => write!(f, "{e}"),
-            BadCliArgs => write!(f, "Bad CLI arg input"),
             BadSerdeJson(e) => write!(f, "Bad serde json: `{e:?}`"),
             BadConfigDeserialize(e) => write!(f, "Bad `config` TOML deserialize: `{e:?}`"),
             BinarySv2(e) => write!(f, "Binary SV2 error: `{e:?}`"),
@@ -315,7 +308,6 @@ impl fmt::Display for TproxyErrorKind {
             InvalidUserIdentity(user_identity) => {
                 write!(f, "Invalid user identity: {user_identity}")
             }
-            JobNotFound => write!(f, "Job not found during share validation"),
             InvalidMerkleRoot => write!(f, "Invalid merkle root during share validation"),
             PendingChannelNotFound(request_id) => {
                 write!(f, "No pending channel found for request_id: {request_id}")
@@ -344,9 +336,6 @@ impl fmt::Display for TproxyErrorKind {
             OpenMiningChannelError => write!(f, "failed to open mining channel"),
             SetupConnectionError => write!(f, "failed to setup connection with upstream"),
             CouldNotInitiateSystem => write!(f, "Could not initiate subsystem"),
-            DownstreamNotFoundWithChannelId(channel_id) => {
-                write!(f, "Downstream not found with channel id: {channel_id}")
-            }
             ChannelNotFound => write!(f, "Channel not found"),
             ChannelIdAlreadyInUse(channel_id) => {
                 write!(f, "Channel ID is already in use: {channel_id}")
