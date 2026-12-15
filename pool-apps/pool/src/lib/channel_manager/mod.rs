@@ -23,7 +23,10 @@ use stratum_apps::{
         channels_sv2::{
             Vardiff, VardiffState,
             extranonce_manager::{ExtranonceAllocator, bytes_needed},
-            server::{extended::ExtendedChannel, group::GroupChannel, standard::StandardChannel},
+            server::{
+                error::GroupChannelError, extended::ExtendedChannel, group::GroupChannel,
+                standard::StandardChannel,
+            },
         },
         handlers_sv2::{
             HandleMiningMessagesFromClientOwnedAsync,
@@ -144,7 +147,7 @@ impl ChannelManager {
             Action::Disconnect(downstream_id) => {
                 warn!(
                     downstream_id,
-                    error_kind = ?e.kind,
+                    error_kind = %e.kind,
                     "{context} requested downstream disconnect"
                 );
                 self.remove_downstream(downstream_id);
@@ -214,15 +217,18 @@ impl ChannelManager {
         Ok(channel_manager)
     }
 
-    // Bootstraps a group channel with the given parameters.
-    // Returns a `GroupChannel` if successful, otherwise returns `None`.
+    // Bootstraps the group channel of a new downstream from the cached template and prev-hash.
+    //
+    // Returns a disconnect error if the two do not belong together, and a shutdown error for any
+    // other failure.
     //
     // To be called before calling Downstream::new.
     #[allow(clippy::result_large_err)]
     fn bootstrap_group_channel(
         &self,
         channel_id: ChannelId,
-    ) -> PoolResult<Option<GroupChannel>, error::ChannelManager> {
+        downstream_id: DownstreamId,
+    ) -> PoolResult<GroupChannel, error::ChannelManager> {
         let last_future_template = self
             .last_future_template
             .get()
@@ -235,36 +241,33 @@ impl ChannelManager {
             .map_err(PoolError::shutdown)?
             .expect("No new prevhash found after readiness check");
 
-        let mut group_channel = match GroupChannel::new_for_pool(
+        let mut group_channel = GroupChannel::new_for_pool(
             channel_id,
             FULL_EXTRANONCE_SIZE as usize,
             // the extended channels importing the group's jobs are opened with rolling allowed
             true,
             self.pool_tag_string.clone(),
-        ) {
-            Ok(channel) => channel,
-            Err(e) => {
-                error!(error = ?e, "Failed to bootstrap group channel");
-                return Ok(None);
-            }
-        };
+        )
+        .map_err(PoolError::shutdown)?;
 
         let coinbase_output = TxOut {
             value: Amount::from_sat(last_future_template.coinbase_tx_value_remaining),
             script_pubkey: self.coinbase_reward_script.script_pubkey(),
         };
 
-        if let Err(e) = group_channel.on_new_template(last_future_template, vec![coinbase_output]) {
-            error!(error = ?e, "Failed to add template to group channel");
-            return Ok(None);
-        }
+        group_channel
+            .on_new_template(last_future_template, vec![coinbase_output])
+            .map_err(PoolError::shutdown)?;
 
-        if let Err(e) = group_channel.on_set_new_prev_hash(last_set_new_prev_hash) {
-            error!(error = ?e, "Failed to set new prevhash for group channel");
-            return Ok(None);
-        }
+        group_channel
+            .on_set_new_prev_hash(last_set_new_prev_hash)
+            .map_err(|e| match e {
+                // the cached prev-hash does not belong to the cached template yet
+                GroupChannelError::TemplateIdNotFound => PoolError::disconnect(e, downstream_id),
+                _ => PoolError::shutdown(e),
+            })?;
 
-        Ok(Some(group_channel))
+        Ok(group_channel)
     }
 
     /// Starts the downstream server, and accepts new connection request.
@@ -381,17 +384,18 @@ impl ChannelManager {
                                     let channel_id_factory = AtomicU32::new(1);
                                     let group_channel_id = channel_id_factory.fetch_add(1, Ordering::SeqCst);
 
-                                    let Ok(group_channel) = this.bootstrap_group_channel(group_channel_id) else {
-                                        error!("Failed to bootstrap group channel - disconnecting downstream {downstream_id}");
-                                        cancellation_token_clone.cancel();
-                                        return;
-                                    };
-
-                                    let group_channel = match group_channel {
-                                        Some(group_channel) => group_channel,
-                                        None => {
-                                            error!("Failed to bootstrap group channel - disconnecting downstream {downstream_id}");
-                                            cancellation_token_clone.cancel();
+                                    let group_channel = match this
+                                        .bootstrap_group_channel(group_channel_id, downstream_id)
+                                    {
+                                        Ok(group_channel) => group_channel,
+                                        Err(e) => {
+                                            // Returning drops the connection, which is not
+                                            // registered yet.
+                                            _ = this.handle_error_action(
+                                                "ChannelManager::bootstrap_group_channel",
+                                                &e,
+                                                &cancellation_token_clone,
+                                            );
                                             return;
                                         }
                                     };
