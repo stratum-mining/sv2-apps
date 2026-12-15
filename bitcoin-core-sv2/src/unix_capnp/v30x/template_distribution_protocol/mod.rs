@@ -708,7 +708,7 @@ impl BitcoinCoreSv2TDP {
         let mut wait_next_request = template_ipc_client.wait_next_request();
 
         match wait_next_request.get().get_context() {
-            Ok(mut context) => context.set_thread(thread_ipc_client.clone()),
+            Ok(mut context) => context.set_thread(thread_ipc_client),
             Err(e) => {
                 error!("Failed to set thread: {}", e);
                 return Err(BitcoinCoreSv2TDPError::FailedToSetThread);

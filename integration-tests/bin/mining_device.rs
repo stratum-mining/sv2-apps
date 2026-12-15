@@ -68,7 +68,7 @@ async fn main() {
         mining_device::set_cores(n);
     }
 
-    let used = mining_device::effective_worker_count();
+    let used = mining_device::worker_count();
     let total = mining_device::total_logical_cpus();
     info!(
         "Using {} worker threads out of {} logical CPUs",

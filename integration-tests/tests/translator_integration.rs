@@ -1214,11 +1214,11 @@ async fn non_aggregated_translator_correctly_deals_with_group_channels() {
                 |msg| match msg {
                     sv1_api::Message::Request(notif) => {
                         let Ok(sv1_api::ServerToClient::Notify(notify)) =
-                            sv1_api::ServerToClient::try_from(notif.clone())
+                            sv1_api::ServerToClient::try_from(notif)
                         else {
                             panic!("Failed to parse mining.notify");
                         };
-                        prevhash_before_chain_tip_update = Some(notify.prev_hash.clone());
+                        prevhash_before_chain_tip_update = Some(notify.prev_hash);
                     }
                     _ => panic!("Expected Notification for mining.notify"),
                 },
@@ -1301,11 +1301,11 @@ async fn non_aggregated_translator_correctly_deals_with_group_channels() {
                 |msg| match msg {
                     sv1_api::Message::Request(notif) => {
                         let Ok(sv1_api::ServerToClient::Notify(notify)) =
-                            sv1_api::ServerToClient::try_from(notif.clone())
+                            sv1_api::ServerToClient::try_from(notif)
                         else {
                             panic!("Failed to parse mining.notify");
                         };
-                        let prevhash_after_chain_tip_update = notify.prev_hash.clone();
+                        let prevhash_after_chain_tip_update = notify.prev_hash;
 
                         // assert that the prevhash changed after the chain tip update
                         assert_ne!(

@@ -133,12 +133,6 @@ impl PoolConfig {
         self.share_batch_size
     }
 
-    /// Sets the coinbase output.
-    pub fn set_coinbase_reward_script(&mut self, coinbase_output: CoinbaseRewardScript) {
-        self.coinbase_reward_script = coinbase_output;
-    }
-
-    /// Returns the shares per minute.
     /// Past jobs retained per channel, or `None` to use the `channels_sv2` default.
     pub fn max_past_jobs(&self) -> Option<usize> {
         self.max_past_jobs
@@ -150,6 +144,7 @@ impl PoolConfig {
         self.max_past_jobs = max_past_jobs;
     }
 
+    /// Returns the shares per minute.
     pub fn shares_per_minute(&self) -> f32 {
         self.shares_per_minute
     }

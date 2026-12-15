@@ -192,13 +192,6 @@ pub enum ReconnectRequest {
 }
 
 impl ReconnectRequest {
-    /// The endpoint to connect to.
-    pub fn upstream(&self) -> &UpstreamEntry {
-        match self {
-            Self::Redirect(upstream) | Self::EndpointChanged { upstream, .. } => upstream,
-        }
-    }
-
     /// Consumes the request and returns the endpoint to connect to.
     pub fn into_upstream(self) -> UpstreamEntry {
         match self {
@@ -262,20 +255,6 @@ impl TproxyMode {
     pub(crate) fn is_non_aggregated(self) -> bool {
         TproxyMode::NonAggregated == self
     }
-}
-
-/// Messages sent from downstream handling logic to the SV1 server.
-///
-/// This enum defines the types of messages that downstream connections can send
-/// to the central SV1 server for processing and forwarding to upstream.
-#[derive(Debug)]
-pub enum DownstreamMessages {
-    /// Represents a submitted share from a downstream miner,
-    /// wrapped with the relevant channel ID.
-    SubmitShares(SubmitShareWithChannelId),
-    /// Request to open an extended mining channel for a downstream that just sent its first
-    /// message.
-    OpenChannel(DownstreamId), // downstream_id
 }
 
 /// A wrapper around a `mining.submit` message with additional channel information.

@@ -182,12 +182,6 @@ impl TokenManager {
         mapped
     }
 
-    /// Clears all allocated and active tokens.
-    pub fn clear(&self) {
-        self.allocated_tokens.clear();
-        self.active_tokens.clear();
-    }
-
     /// Removes allocated tokens belonging to a given downstream.
     /// Also removes active tokens that were activated by the same downstream.
     pub fn remove_downstream(&self, downstream_id: DownstreamId) {

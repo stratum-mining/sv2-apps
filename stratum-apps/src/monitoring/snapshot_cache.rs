@@ -642,11 +642,6 @@ mod tests {
             let _guard = self.business_lock.lock().unwrap();
             std::thread::sleep(self.lock_hold_duration);
         }
-
-        fn get_monitoring_acquisitions(&self) -> u64 {
-            self.monitoring_lock_acquisitions
-                .load(std::sync::atomic::Ordering::SeqCst)
-        }
     }
 
     impl Sv2ClientsMonitoring for ContendedMonitoring {
@@ -726,7 +721,9 @@ mod tests {
             .map(|h| h.join().unwrap())
             .sum();
 
-        let real_lock_acquisitions = real_monitoring.get_monitoring_acquisitions();
+        let real_lock_acquisitions = real_monitoring
+            .monitoring_lock_acquisitions
+            .load(std::sync::atomic::Ordering::SeqCst);
 
         // Cache should only acquire lock during refresh (1-2 times), not per request
         assert!(

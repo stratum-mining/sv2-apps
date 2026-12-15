@@ -1048,8 +1048,8 @@ impl ChannelManager {
             full_extranonce_size,
             // the extended channels importing the group's jobs are opened with rolling allowed
             true,
-            pool_tag_string.clone(),
-            miner_tag_string.clone(),
+            pool_tag_string,
+            miner_tag_string,
         ) {
             Ok(channel) => channel,
             Err(e) => {
@@ -1066,9 +1066,7 @@ impl ChannelManager {
             }
         };
 
-        if let Err(e) =
-            group_channel.on_new_template(last_future_template, coinbase_outputs.clone())
-        {
+        if let Err(e) = group_channel.on_new_template(last_future_template, coinbase_outputs) {
             error!(error = ?e, "Failed to add template to group channel");
             return None;
         }
@@ -1874,21 +1872,13 @@ impl ChannelManager {
         &self,
         template: &NewTemplateOwned,
     ) -> JDCResult<Option<AllocateMiningJobTokenSuccessOwned>, error::ChannelManager> {
-        let outputs = self.serialized_outputs_of(template)?;
+        // Serialized as a token answer carries them.
+        let outputs = self
+            .output_sets
+            .with(|output_sets| output_sets.of(template.template_id).serialized.clone())
+            .map_err(JDCError::shutdown)?;
         self.mining_job_tokens
             .with(|tokens| tokens.peek_for(&outputs).cloned())
-            .map_err(JDCError::shutdown)
-    }
-
-    // The outputs JDC put in `template`'s downstream jobs, serialized as a token answer carries
-    // them.
-    #[allow(clippy::result_large_err)]
-    fn serialized_outputs_of(
-        &self,
-        template: &NewTemplateOwned,
-    ) -> JDCResult<Vec<u8>, error::ChannelManager> {
-        self.output_sets
-            .with(|output_sets| output_sets.of(template.template_id).serialized.clone())
             .map_err(JDCError::shutdown)
     }
 

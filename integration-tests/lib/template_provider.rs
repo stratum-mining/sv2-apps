@@ -166,7 +166,7 @@ impl BitcoinCore {
                 conf.network = "signet";
 
                 // Create signet datadir
-                let signet_datadir = data_dir.join(staticdir.clone()).join("signet");
+                let signet_datadir = data_dir.join(staticdir).join("signet");
                 create_dir_all(signet_datadir.clone()).expect("Failed to create signet directory");
 
                 // Download and cache high difficulty chain if not exists.

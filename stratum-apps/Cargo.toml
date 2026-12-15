@@ -91,7 +91,6 @@ mining_device = ["config"]
 tokio = { version = "1.44.1", features = ["full", "test-util"] }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
-hyper = "1.1.0"
 
 [[bin]]
 name = "generate-openapi"

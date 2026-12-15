@@ -39,8 +39,7 @@ use stratum_apps::{
         parsers_sv2::ParserError,
     },
     utils::types::{
-        CanDisconnect, CanFallback, CanShutdown, DownstreamId, ExtensionType, JobId, MessageType,
-        VardiffKey,
+        CanDisconnect, CanFallback, CanShutdown, DownstreamId, ExtensionType, MessageType,
     },
 };
 use tokio::time::error::Elapsed;
@@ -170,8 +169,6 @@ pub enum ChannelSv2Error {
 
 #[derive(Debug)]
 pub enum JDCErrorKind {
-    /// Errors on bad CLI argument input.
-    BadCliArgs,
     /// Errors on bad `config` TOML deserialize.
     BadConfigDeserialize(ConfigError),
     /// Errors from `binary_sv2` crate.
@@ -195,28 +192,20 @@ pub enum JDCErrorKind {
     NetworkHelpersError(network_helpers::Error),
     /// Unexpected message
     UnexpectedMessage(ExtensionType, MessageType),
-    /// Invalid user identity
-    InvalidUserIdentity(String),
     /// Bitcoin encode error
     BitcoinEncodeError(bitcoin::consensus::encode::Error),
     /// Invalid socket address
     InvalidSocketAddress(String),
     /// Timeout error
     Timeout,
-    /// No active job with job id
-    ActiveJobNotFound(JobId),
     /// Downstream not found with downstream ID
     DownstreamNotFound(DownstreamId),
     /// Future template not present
     FutureTemplateNotPresent,
     /// Last new prevhash not found
     LastNewPrevhashNotFound,
-    /// Vardiff not found
-    VardiffNotFound(VardiffKey),
     /// Tx data error
     TxDataError,
-    /// Frame conversion error
-    FrameConversionError,
     /// Failed to create custom Job
     FailedToCreateCustomJob,
     /// Failed to build a job declaration
@@ -237,12 +226,8 @@ pub enum JDCErrorKind {
     ExtranonceSizeTooSmall,
     /// An upstream opened a channel with a target easier than the requested `max_target`.
     InitialTargetAboveMaxTarget,
-    /// Could not create group channel
-    FailedToCreateGroupChannel(GroupChannelError),
     ///Channel Errors
     ChannelSv2(ChannelSv2Error),
-    /// Extranonce prefix error
-    ExtranoncePrefixFactoryError(ExtranonceAllocatorError),
     /// Invalid unsupported extensions sequence (exceeds maximum length)
     InvalidUnsupportedExtensionsSequence,
     /// Invalid required extensions sequence (exceeds maximum length)
@@ -255,18 +240,8 @@ pub enum JDCErrorKind {
     ServerRequiresUnsupportedExtensions(Vec<u16>),
     /// Client does not support required extensions
     ClientDoesNotSupportRequiredExtensions(Vec<u16>),
-    /// BitcoinCoreSv2TDP cancellation token activated
-    BitcoinCoreSv2TDPCancellationTokenActivated,
-    /// Failed to create BitcoinCoreSv2TDP tokio runtime
-    FailedToCreateBitcoinCoreTokioRuntime,
-    /// Failed to send CoinbaseOutputConstraints message
-    FailedToSendCoinbaseOutputConstraints,
     /// Setup Connection Error
     SetupConnectionError,
-    /// Endpoint changed
-    ChangeEndpoint,
-    /// Received upstream message during solo mining
-    UpstreamMessageDuringSoloMining,
     /// Declare mining job error
     DeclareMiningJobError,
     /// Channel opening error
@@ -285,8 +260,6 @@ pub enum JDCErrorKind {
     InvalidBitcoinDataDir,
     /// No upstream specified for pooled mining
     NoUpstreamConfig(ConfigJDCMode),
-    /// Invalid coinbase output in config
-    InvalidCoinbaseOutput,
     /// Cannot initialize monitoring tasks
     MonitoringServerError(String),
 }
@@ -297,7 +270,6 @@ impl fmt::Display for JDCErrorKind {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         use JDCErrorKind::*;
         match self {
-            BadCliArgs => write!(f, "Bad CLI arg input"),
             BadConfigDeserialize(e) => write!(f, "Bad `config` TOML deserialize: `{e:?}`"),
             BinarySv2(e) => write!(f, "Binary SV2 error: `{e:?}`"),
             CodecNoise(e) => write!(f, "Noise error: `{e:?}"),
@@ -312,13 +284,9 @@ impl fmt::Display for JDCErrorKind {
             UnexpectedMessage(extension_type, message_type) => {
                 write!(f, "Unexpected Message: {extension_type} {message_type}")
             }
-            InvalidUserIdentity(_) => write!(f, "User ID is invalid"),
             BitcoinEncodeError(_) => write!(f, "Error generated during encoding"),
             InvalidSocketAddress(s) => write!(f, "Invalid socket address: {s}"),
             Timeout => write!(f, "Time out error"),
-            ActiveJobNotFound(request_id) => {
-                write!(f, "Active Job not found for request_id: {request_id}")
-            }
             DownstreamNotFound(downstream_id) => {
                 write!(
                     f,
@@ -331,14 +299,8 @@ impl fmt::Display for JDCErrorKind {
             LastNewPrevhashNotFound => {
                 write!(f, "Last new prevhash not found")
             }
-            VardiffNotFound(vardiff_key) => {
-                write!(f, "Vardiff not found for vardiff key: {vardiff_key:?}")
-            }
             TxDataError => {
                 write!(f, "Transaction data error")
-            }
-            FrameConversionError => {
-                write!(f, "Could not convert message to frame")
             }
             FailedToCreateCustomJob => {
                 write!(f, "failed to create custom job")
@@ -381,12 +343,6 @@ impl fmt::Display for JDCErrorKind {
                 f,
                 "upstream opened a channel with a target easier than the requested max_target"
             ),
-            FailedToCreateGroupChannel(e) => {
-                write!(f, "Failed to create group channel: {e:?}")
-            }
-            ExtranoncePrefixFactoryError(e) => {
-                write!(f, "Failed to create ExtranoncePrefixFactory: {e:?}")
-            }
             ChannelSv2(channel_error) => {
                 write!(f, "Channel error: {channel_error:?}")
             }
@@ -426,27 +382,12 @@ impl fmt::Display for JDCErrorKind {
                     "Client does not support required extensions: {extensions:?}"
                 )
             }
-            BitcoinCoreSv2TDPCancellationTokenActivated => {
-                write!(f, "BitcoinCoreSv2TDP cancellation token activated")
-            }
-            FailedToCreateBitcoinCoreTokioRuntime => {
-                write!(f, "Failed to create BitcoinCoreSv2TDP tokio runtime")
-            }
-            FailedToSendCoinbaseOutputConstraints => {
-                write!(f, "Failed to send CoinbaseOutputConstraints message")
-            }
             SetupConnectionError => {
                 write!(f, "Failed to Setup connection")
-            }
-            ChangeEndpoint => {
-                write!(f, "Change endpoint")
             }
             OpenMiningChannelError => write!(f, "failed to open mining channel"),
             OpenStandardMiningChannelError => write!(f, "failed to open standard mining channel"),
             DeclareMiningJobError => write!(f, "job declaration rejected by server"),
-            UpstreamMessageDuringSoloMining => {
-                write!(f, "received upstream message during solo mining mode")
-            }
             CloseChannel => write!(f, "channel closed by upstream"),
             CustomJobError => write!(f, "Custom job not acknowledged"),
             CouldNotInitiateSystem => write!(f, "Could not initiate subsystem"),
@@ -459,7 +400,6 @@ impl fmt::Display for JDCErrorKind {
                 f,
                 "No upstreams configured for {mode:?} mode - at least one upstream is required"
             ),
-            InvalidCoinbaseOutput => write!(f, "Invalid coinbase output in config"),
             MonitoringServerError(e) => write!(f, "Failed to initialize monitoring tasks: `{e:?}`"),
         }
     }

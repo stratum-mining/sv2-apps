@@ -51,7 +51,6 @@ impl JobDeclaratorIo {
 }
 
 /// Manages the lifecycle and communication with a Job Declarator (JDS)
-#[allow(warnings)]
 #[derive(Clone)]
 pub struct JobDeclarator {
     /// Messaging channels to/from the channel manager and JD.

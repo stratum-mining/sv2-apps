@@ -71,7 +71,6 @@ pub fn spawn_io_tasks(
     }
 
     {
-        let cancellation_token = cancellation_token.clone();
         task_manager.spawn(
             async move {
                 trace!("Writer task started");

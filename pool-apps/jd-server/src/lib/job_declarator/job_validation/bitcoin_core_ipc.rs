@@ -160,13 +160,6 @@ impl DownstreamState {
 
         expired
     }
-
-    /// Looks up the ValidationContext for a given RequestId.
-    fn validation_context_for_request(&self, request_id: RequestId) -> Option<ValidationContext> {
-        self.declared_custom_jobs
-            .get(&request_id)
-            .map(|job| job.validation_context)
-    }
 }
 
 #[cfg_attr(not(test), hotpath::measure_all)]
@@ -725,7 +718,10 @@ impl JobValidationEngine for BitcoinCoreIPCEngine {
             provide_missing_transactions_success.as_ref().and_then(|_| {
                 self.downstream_states
                     .with(&downstream_id, |state| {
-                        state.validation_context_for_request(declare_mining_job.request_id)
+                        state
+                            .declared_custom_jobs
+                            .get(&declare_mining_job.request_id)
+                            .map(|job| job.validation_context)
                     })
                     .flatten()
             });
