@@ -160,7 +160,14 @@ impl Sv1Server {
             .iter()
             .map(|(downstream_id, ..)| *downstream_id)
             .collect();
-        self.send_update_channel_messages(updates).await?;
+        // Always sent, to keep upstream informed about target changes.
+        if self.mode.is_aggregated() {
+            // Single UpdateChannel with minimum target and total hashrate of ALL downstreams
+            self.send_aggregated_update_channel(updates).await?;
+        } else {
+            // Individual UpdateChannel for each downstream
+            self.send_non_aggregated_update_channels(updates).await?;
+        }
 
         for downstream_id in updated_downstreams {
             if let Err(e) = self.update_difficulty(downstream_id) {
@@ -177,29 +184,6 @@ impl Sv1Server {
         }
 
         Ok(())
-    }
-
-    /// Sends UpdateChannel messages for all target updates.
-    ///
-    /// Always sends UpdateChannel to keep upstream informed about target changes.
-    /// Handles both aggregated and non-aggregated modes:
-    /// - Aggregated: Send single UpdateChannel with minimum target and sum of hashrates
-    /// - Non-aggregated: Send individual UpdateChannel for each downstream
-    async fn send_update_channel_messages(
-        &self,
-        all_updates: Vec<(DownstreamId, ChannelId, Target, Hashrate)>, /* (downstream_id,
-                                                                        * channel_id,
-                                                                        * new_target,
-                                                                        * new_hashrate) */
-    ) -> TproxyResult<(), error::Sv1Server> {
-        if self.mode.is_aggregated() {
-            // Aggregated mode: Send single UpdateChannel with minimum target and total hashrate of
-            // ALL downstreams
-            self.send_aggregated_update_channel(all_updates).await
-        } else {
-            // Non-aggregated mode: Send individual UpdateChannel for each downstream
-            self.send_non_aggregated_update_channels(all_updates).await
-        }
     }
 
     pub(super) async fn send_aggregated_update_channel(
