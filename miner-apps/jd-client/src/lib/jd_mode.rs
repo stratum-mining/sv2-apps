@@ -72,8 +72,4 @@ impl JDMode {
     pub fn is_config_full_template(&self) -> bool {
         self.config_mode == ConfigJDCMode::FullTemplate
     }
-
-    pub fn is_config_coinbase_only(&self) -> bool {
-        self.config_mode == ConfigJDCMode::CoinbaseOnly
-    }
 }
