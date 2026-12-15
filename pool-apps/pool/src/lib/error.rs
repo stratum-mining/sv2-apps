@@ -23,9 +23,7 @@ use stratum_apps::{
         noise_sv2,
         parsers_sv2::ParserError,
     },
-    utils::types::{
-        CanDisconnect, CanShutdown, ChannelId, DownstreamId, ExtensionType, MessageType,
-    },
+    utils::types::{CanDisconnect, CanShutdown, DownstreamId, ExtensionType, MessageType},
 };
 use tokio::time::error::Elapsed;
 
@@ -140,8 +138,6 @@ pub enum PoolErrorKind {
     Framing(framing_sv2::Error),
     /// Error due to a poisoned lock, typically from a failed mutex operation.
     PoisonLock(String),
-    /// Error indicating that a component has shut down unexpectedly.
-    ComponentShutdown(String),
     /// Custom error message.
     Custom(String),
     /// Error related to the SV2 protocol, including an error code and a `Mining` message.
@@ -158,36 +154,16 @@ pub enum PoolErrorKind {
     InvalidSocketAddress(String),
     /// Bitcoin Encode Error
     BitcoinEncodeError(bitcoin::consensus::encode::Error),
-    /// Downstream not found for the channel
-    DownstreamNotFoundWithChannelId(ChannelId),
     /// Downstream not found
     DownstreamNotFound(usize),
-    /// Downstream Id not found
-    DownstreamIdNotFound,
     /// Future template not present
     FutureTemplateNotPresent,
     /// Last new prevhash not found
     LastNewPrevhashNotFound,
-    /// Vardiff associated to channel not found
-    VardiffNotFound(ChannelId),
-    /// Errors on bad `String` to `int` conversion.
-    ParseInt(std::num::ParseIntError),
-    /// Invalid unsupported extensions sequence
-    InvalidUnsupportedExtensionsSequence(binary_sv2::Error),
-    /// Invalid required extensions sequence
-    InvalidRequiredExtensionsSequence(binary_sv2::Error),
-    /// Invalid supported extensions sequence
-    InvalidSupportedExtensionsSequence(binary_sv2::Error),
     /// Client does not support required extensions
     ClientDoesNotSupportRequiredExtensions(Vec<u16>),
-    /// Failed to create BitcoinCore tokio runtime
-    FailedToCreateBitcoinCoreTokioRuntime,
-    /// Failed to send CoinbaseOutputConstraints message
-    FailedToSendCoinbaseOutputConstraints,
     /// Coinbase outputs need more room than `CoinbaseOutputConstraints` can reserve.
     CoinbaseOutputConstraints(CoinbaseOutputConstraintsError),
-    /// BitcoinCoreSv2TDP cancellation token activated
-    BitcoinCoreSv2TDPCancellationTokenActivated,
     /// Unsupported Protocol
     UnsupportedProtocol,
     /// Setup connection error
@@ -223,7 +199,6 @@ impl std::fmt::Display for PoolErrorKind {
             Framing(e) => write!(f, "Framing SV2 error: `{e:?}`"),
             Noise(e) => write!(f, "Noise SV2 error: `{e:?}"),
             PoisonLock(e) => write!(f, "Poison lock: {e:?}"),
-            ComponentShutdown(e) => write!(f, "Component shutdown: {e:?}"),
             Custom(e) => write!(f, "Custom SV2 error: `{e:?}`"),
             Sv2ProtocolError(e) => {
                 write!(f, "Received Sv2 Protocol Error from upstream: `{e:?}`")
@@ -239,32 +214,14 @@ impl std::fmt::Display for PoolErrorKind {
             ChannelErrorSender => write!(f, "Channel sender error"),
             InvalidSocketAddress(address) => write!(f, "Invalid socket address: {address:?}"),
             BitcoinEncodeError(_) => write!(f, "Error generated during encoding"),
-            DownstreamNotFoundWithChannelId(channel_id) => {
-                write!(f, "Downstream not found for channel id: {channel_id}")
-            }
             DownstreamNotFound(downstream_id) => write!(
                 f,
                 "Downstream not found with downstream id: {downstream_id}"
             ),
-            DownstreamIdNotFound => write!(f, "Downstream id not found"),
             FutureTemplateNotPresent => write!(f, "future template not present"),
             LastNewPrevhashNotFound => write!(f, "last prev hash not present"),
-            VardiffNotFound(downstream_id) => write!(
-                f,
-                "Vardiff not found available for downstream id: {downstream_id}"
-            ),
-            ParseInt(e) => write!(f, "Conversion error: {e:?}"),
             ChannelSv2(channel_error) => {
                 write!(f, "Channel error: {channel_error:?}")
-            }
-            InvalidUnsupportedExtensionsSequence(e) => {
-                write!(f, "Invalid unsupported extensions sequence: {e:?}")
-            }
-            InvalidRequiredExtensionsSequence(e) => {
-                write!(f, "Invalid required extensions sequence: {e:?}")
-            }
-            InvalidSupportedExtensionsSequence(e) => {
-                write!(f, "Invalid supported extensions sequence: {e:?}")
             }
             ClientDoesNotSupportRequiredExtensions(extensions) => {
                 write!(
@@ -272,16 +229,7 @@ impl std::fmt::Display for PoolErrorKind {
                     "Client does not support required extensions: {extensions:?}"
                 )
             }
-            FailedToCreateBitcoinCoreTokioRuntime => {
-                write!(f, "Failed to create BitcoinCore tokio runtime")
-            }
-            FailedToSendCoinbaseOutputConstraints => {
-                write!(f, "Failed to send CoinbaseOutputConstraints message")
-            }
             CoinbaseOutputConstraints(e) => write!(f, "{e}"),
-            BitcoinCoreSv2TDPCancellationTokenActivated => {
-                write!(f, "BitcoinCoreSv2TDP cancellation token activated")
-            }
             UnsupportedProtocol => write!(f, "Protocol not supported"),
             SetupConnectionError => {
                 write!(f, "Failed to Setup connection")
