@@ -438,23 +438,6 @@ impl MinerdProcess {
         }
     }
 
-    /// Checks if the minerd process is still running
-    pub fn is_running(&self) -> Result<bool, MinerdError> {
-        let mut process_guard = self
-            .process
-            .lock()
-            .map_err(|_| MinerdError::MutexPoisoned)?;
-        if let Some(ref mut process) = *process_guard {
-            match process.try_wait() {
-                Ok(Some(_)) => Ok(false), // Process has exited
-                Ok(None) => Ok(true),     // Process is still running
-                Err(_) => Ok(false),      // Error checking process status
-            }
-        } else {
-            Ok(false)
-        }
-    }
-
     /// Measures the hashrate of the local minerd binary in benchmark mode
     /// Returns the hashrate in hashes per second
     pub async fn measure_hashrate(&self) -> Result<f64, MinerdError> {

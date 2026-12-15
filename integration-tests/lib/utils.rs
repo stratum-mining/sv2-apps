@@ -430,11 +430,6 @@ pub async fn recv_from_up_send_to_down(
     Err(SnifferError::UpstreamClosed)
 }
 
-pub fn message_from_frame(frame: &mut InboundFrame) -> (MsgType, AnyMessageOwned) {
-    let (msg_type, msg, _) = message_from_frame_with_tlvs(frame, &[]);
-    (msg_type, msg)
-}
-
 pub fn message_from_frame_with_tlvs(
     frame: &mut InboundFrame,
     negotiated_extensions: &[u16],

@@ -289,8 +289,6 @@ pub struct Device {
     #[allow(dead_code)]
     receiver: Receiver<ReceivedFrame>,
     sender: Sender<StdFrame>,
-    #[allow(dead_code)]
-    channel_opened: bool,
     channel_id: Option<u32>,
     miner: SharedLock<Miner>,
     jobs: Vec<NewMiningJobOwned>,
@@ -354,7 +352,6 @@ impl Device {
         let miner = SharedLock::new(Miner::new(handicap));
         let (notify_changes_to_mining_thread, update_miners) = async_channel::unbounded();
         let self_ = Self {
-            channel_opened: false,
             receiver: receiver.clone(),
             sender: sender.clone(),
             miner: miner.clone(),
@@ -492,7 +489,6 @@ impl Device {
         &mut self,
         m: OpenStandardMiningChannelSuccessOwned,
     ) {
-        self.channel_opened = true;
         self.channel_id = Some(m.channel_id);
         let req_id = m.request_id;
         info!(
