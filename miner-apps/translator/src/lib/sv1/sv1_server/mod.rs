@@ -2156,7 +2156,7 @@ mod tests {
         };
 
         let share = server.validate_submit(7, submit).unwrap().unwrap();
-        assert_eq!(share.extranonce, Vec::<u8>::from(old_extranonce.clone()));
+        assert_eq!(share.extranonce, Vec::<u8>::from(old_extranonce));
         assert_eq!(share.extranonce2_len, 16);
         assert_eq!(share.job_version, Some(old_job.version.0));
         assert_ne!(share.job_version, Some(current_job.version.0));
@@ -2204,10 +2204,7 @@ mod tests {
 
         assert!(server.validate_submit(7, submit.clone()).unwrap().is_ok());
         assert_eq!(
-            server
-                .validate_submit(7, submit.clone())
-                .unwrap()
-                .unwrap_err(),
+            server.validate_submit(7, submit).unwrap().unwrap_err(),
             SubmitError::DuplicateShare
         );
         server
@@ -2394,10 +2391,7 @@ mod tests {
         submit.job_id = job.job_id;
 
         assert_eq!(
-            server
-                .validate_submit(7, submit.clone())
-                .unwrap()
-                .unwrap_err(),
+            server.validate_submit(7, submit).unwrap().unwrap_err(),
             SubmitError::LowDifficultyShare
         );
     }
