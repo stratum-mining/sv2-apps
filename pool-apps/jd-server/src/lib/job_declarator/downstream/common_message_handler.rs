@@ -26,7 +26,9 @@ impl HandleCommonMessagesFromClientOwnedAsync for Downstream {
         &self,
         _client_id: Option<usize>,
     ) -> Result<Vec<u16>, Self::Error> {
-        self.negotiated_extensions.get().map_err(JDSError::shutdown)
+        self.negotiated_extensions
+            .get()
+            .map_err(JDSError::stop_mining)
     }
 
     async fn handle_setup_connection(
@@ -54,7 +56,7 @@ impl HandleCommonMessagesFromClientOwnedAsync for Downstream {
                     .expect("error code must be valid string"),
             };
             let frame = OutboundFrame::from_message(AnyMessageOwned::Common(response.into()))
-                .map_err(JDSError::shutdown)?;
+                .map_err(JDSError::stop_mining)?;
             self.downstream_io
                 .to_downstream_sender
                 .send(frame)
@@ -79,10 +81,10 @@ impl HandleCommonMessagesFromClientOwnedAsync for Downstream {
                 error_code: ERROR_CODE_SETUP_CONNECTION_PROTOCOL_VERSION_MISMATCH
                     .to_string()
                     .try_into()
-                    .map_err(JDSError::shutdown)?,
+                    .map_err(JDSError::stop_mining)?,
             };
             let frame = OutboundFrame::from_message(AnyMessageOwned::Common(response.into()))
-                .map_err(JDSError::shutdown)?;
+                .map_err(JDSError::stop_mining)?;
             self.downstream_io
                 .to_downstream_sender
                 .send(frame)
@@ -115,7 +117,7 @@ impl HandleCommonMessagesFromClientOwnedAsync for Downstream {
                     .expect("error code must be valid string"),
             };
             let frame = OutboundFrame::from_message(AnyMessageOwned::Common(response.into()))
-                .map_err(JDSError::shutdown)?;
+                .map_err(JDSError::stop_mining)?;
             self.downstream_io
                 .to_downstream_sender
                 .send(frame)
@@ -133,7 +135,7 @@ impl HandleCommonMessagesFromClientOwnedAsync for Downstream {
             flags: 0,
         };
         let frame = OutboundFrame::from_message(AnyMessageOwned::Common(response.into()))
-            .map_err(JDSError::shutdown)?;
+            .map_err(JDSError::stop_mining)?;
         self.downstream_io
             .to_downstream_sender
             .send(frame)

@@ -7,10 +7,10 @@
 //! |---|---|
 //! | [`Action::Log`] | Non-fatal — log and continue. |
 //! | [`Action::Disconnect`] | A specific downstream misbehaved or disconnected — clean it up. |
-//! | [`Action::Shutdown`] | Unrecoverable — shut down the whole server. |
+//! | [`Action::StopMining`] | Unrecoverable — stop the server, and with it the mining run of the Pool. From a [`Downstream`] it only ends that client's connection. |
 //!
 //! The `Owner` type parameter is a zero-sized marker (e.g. [`JobDeclarator`], [`Downstream`])
-//! that controls which constructors (`shutdown`, `disconnect`) are available at the type level.
+//! that controls which constructors (`stop_mining`, `disconnect`) are available at the type level.
 
 use std::{fmt::Debug, marker::PhantomData, sync::PoisonError};
 
@@ -21,7 +21,7 @@ use stratum_apps::{
         parsers_sv2::ParserError,
     },
     utils::types::{
-        CanDisconnect, CanShutdown, DownstreamId, ExtensionType, MessageType, RequestId,
+        CanDisconnect, CanStopMining, DownstreamId, ExtensionType, MessageType, RequestId,
     },
 };
 
@@ -45,8 +45,8 @@ pub enum Action {
     Log,
     /// A single downstream client should be cleaned up.
     Disconnect(DownstreamId),
-    /// Unrecoverable — the server must shut down.
-    Shutdown,
+    /// Unrecoverable — the server must stop, and with it the mining run of the Pool it is part of.
+    StopMining,
 }
 
 /// Loop control signal for message-processing loops.
@@ -60,18 +60,18 @@ pub enum LoopControl {
 #[derive(Debug)]
 pub struct JobDeclarator;
 
-impl CanShutdown for JobDeclarator {}
+impl CanStopMining for JobDeclarator {}
 impl CanDisconnect for JobDeclarator {}
 
 impl<O> JDSError<O>
 where
-    O: CanShutdown,
+    O: CanStopMining,
 {
-    /// Constructs a [`JDSError`] with [`Action::Shutdown`].
-    pub fn shutdown<E: Into<JDSErrorKind>>(kind: E) -> Self {
+    /// Constructs a [`JDSError`] with [`Action::StopMining`].
+    pub fn stop_mining<E: Into<JDSErrorKind>>(kind: E) -> Self {
         Self {
             kind: kind.into(),
-            action: Action::Shutdown,
+            action: Action::StopMining,
             _owner: PhantomData,
         }
     }
@@ -82,7 +82,7 @@ where
 pub struct Downstream;
 
 impl CanDisconnect for Downstream {}
-impl CanShutdown for Downstream {}
+impl CanStopMining for Downstream {}
 
 impl<O> JDSError<O>
 where

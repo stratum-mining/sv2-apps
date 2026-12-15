@@ -34,7 +34,7 @@ pub fn spawn_io_tasks(
                 tokio::select! {
                     biased;
                     _ = cancellation_token_clone.cancelled() => {
-                        trace!("Received app shutdown signal");
+                        trace!("Received stop signal");
                         inbound_tx.close();
                         break;
                     }
@@ -84,7 +84,7 @@ pub fn spawn_io_tasks(
                 tokio::select! {
                     biased;
                     _ = cancellation_token.cancelled() => {
-                        trace!("Received app shutdown signal");
+                        trace!("Received stop signal");
                         inbound_tx_clone.close();
                         break;
                     }

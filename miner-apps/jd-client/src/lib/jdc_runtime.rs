@@ -146,7 +146,7 @@ impl<State> JdcRuntime<State> {
         let shutdown_signal = async move {
             tokio::select! {
                 _ = cancellation_token_clone.cancelled() => {
-                    info!("Monitoring server: received shutdown signal.");
+                    info!("Monitoring server: received stop signal.");
                 }
                 _ = fallback_coordinator_token.cancelled() => {
                     info!("Monitoring server: fallback triggered.");

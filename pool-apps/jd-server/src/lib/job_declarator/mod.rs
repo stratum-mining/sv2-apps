@@ -182,7 +182,7 @@ impl JobDeclarator {
 
 /// Generic implementation for all [`JobValidationEngine`] types.
 impl JobDeclarator {
-    // Acts on an error of the message loop. An error that asks for shutdown cancels
+    // Acts on an error of the message loop. An error that asks to stop mining cancels
     // `cancellation_token`, the one the loop was started with, so the whole server stops with
     // the loop.
     fn handle_error_action(
@@ -205,8 +205,8 @@ impl JobDeclarator {
                 self.cleanup_downstream(downstream_id);
                 LoopControl::Continue
             }
-            error::Action::Shutdown => {
-                warn!(error_kind = ?e.kind, "{context} requested shutdown");
+            error::Action::StopMining => {
+                warn!(error_kind = ?e.kind, "{context} requested to stop mining");
                 cancellation_token.cancel();
                 LoopControl::Break
             }
@@ -227,7 +227,7 @@ impl JobDeclarator {
     ) -> JDSResult<(), error::JobDeclarator> {
         info!("Starting downstream server at {listening_address}");
         let (static_public_key, certificate) =
-            credentials.check().await.map_err(JDSError::shutdown)?;
+            credentials.check().await.map_err(JDSError::stop_mining)?;
         info!(
             static_public_key = %static_public_key,
             not_valid_after = certificate.not_valid_after(),
@@ -239,7 +239,7 @@ impl JobDeclarator {
                 error!(error = ?e, "Failed to bind downstream server at {listening_address}");
                 e
             })
-            .map_err(JDSError::shutdown)?;
+            .map_err(JDSError::stop_mining)?;
 
         let task_manager_clone = task_manager.clone();
         let cancellation_token_clone = cancellation_token.clone();
@@ -274,7 +274,7 @@ impl JobDeclarator {
                                             }
                                         }
                                         _ = cancellation_token_inner.cancelled() => {
-                                            info!("Shutdown received during handshake, dropping connection");
+                                            info!("Stop signal received during handshake, dropping connection");
                                             return;
                                         }
                                     };
@@ -347,7 +347,7 @@ impl JobDeclarator {
     /// is gone. A disconnect is taken ahead of the messages waiting, and the ones the
     /// client still has among them are dropped when their turn comes.
     ///
-    /// An error that asks for shutdown cancels `cancellation_token`, so the loop takes with it
+    /// An error that asks to stop mining cancels `cancellation_token`, so the loop takes with it
     /// whatever else runs on that token.
     pub async fn start(
         mut self,
@@ -390,8 +390,8 @@ impl JobDeclarator {
     ///
     /// Closes internal fan-in/fan-out channels and clears downstream maps so spawned
     /// JDS tasks can drain quickly. A message loop that is still running takes its closed
-    /// channel for an error that asks for shutdown, and cancels its token. The token manager is
-    /// intentionally left untouched here, because clearing it can contend with concurrent
+    /// channel for an error that asks to stop mining, and cancels its token. The token manager
+    /// is intentionally left untouched here, because clearing it can contend with concurrent
     /// downstream cleanup during shutdown.
     pub fn shutdown(&self) {
         info!("JobDeclarator: shutting down");
@@ -440,7 +440,7 @@ impl JobDeclarator {
         debug!(downstream_id, removed_sender, "Downstream cleanup complete");
     }
 
-    /// Dispatches what the fan-in channel delivered: a single JDP message, or a shutdown error
+    /// Dispatches what the fan-in channel delivered: a single JDP message, or a stop-mining error
     /// once the channel is closed.
     async fn handle_message_from_downstream(
         &mut self,
@@ -450,7 +450,7 @@ impl JobDeclarator {
             Ok(msg) => msg,
             Err(e) => {
                 error!("Error receiving message: {:?}", e);
-                return Err(error::JDSError::shutdown(e));
+                return Err(error::JDSError::stop_mining(e));
             }
         };
         // A message its client left behind when it was torn down. No handler runs for it,
@@ -1212,10 +1212,10 @@ mod tests {
         assert!(client_inbox.is_empty());
     }
 
-    // An error that asks for shutdown stops the whole server, not just the message loop: here
+    // An error that asks to stop mining stops the whole server, not just the message loop: here
     // the loop's own channel is closed under it.
     #[tokio::test]
-    async fn an_error_that_asks_for_shutdown_cancels_the_server() {
+    async fn an_error_that_asks_to_stop_mining_cancels_the_server() {
         let jd = new_test_job_declarator(Arc::new(CountingEngine::default())).await;
         let cancellation_token = CancellationToken::new();
         jd.clone()

@@ -274,7 +274,7 @@ impl Sv1Server {
         if cancellation_token.is_cancelled() {
             debug!(
                 error_kind = ?e.kind,
-                "{context} returned an error after shutdown was requested"
+                "{context} returned an error after it was told to stop"
             );
             return LoopControl::Continue;
         }
@@ -301,7 +301,7 @@ impl Sv1Server {
                     error_kind = ?e.kind,
                     "{context} requested disconnect; cancelling downstream token"
                 );
-                // Cleanup only ever fails with `Shutdown` (poisoned lock), so honour it.
+                // Cleanup only ever fails with `StopMining` (poisoned lock), so honour it.
                 match self.handle_downstream_disconnect(downstream_id).await {
                     Ok(()) => LoopControl::Continue,
                     Err(cleanup_error) => {
@@ -324,7 +324,7 @@ impl Sv1Server {
                 fallback_token.cancel();
                 LoopControl::Break
             }
-            Action::Shutdown => {
+            Action::StopMining => {
                 warn!(
                     error_kind = ?e.kind,
                     "{context} requested to stop mining"
@@ -487,7 +487,7 @@ impl Sv1Server {
     ///   - Messages from downstream miners (submit shares)
     ///   - Messages from upstream SV2 channel manager
     ///
-    /// The server will continue running until a shutdown signal is received.
+    /// The server will continue running until a stop signal is received.
     ///
     /// # Arguments
     /// * `cancellation_token` - Stops the component: cancelled when the translator shuts down, and
@@ -521,7 +521,7 @@ impl Sv1Server {
 
         let listener = TcpListener::bind(self.listener_addr).await.map_err(|e| {
             error!("Failed to bind to {}: {}", self.listener_addr, e);
-            TproxyError::shutdown(e)
+            TproxyError::stop_mining(e)
         })?;
 
         info!("Translator Proxy: listening on {}", self.listener_addr);
@@ -548,9 +548,9 @@ impl Sv1Server {
                 // mining run, so whatever a handler awaits has to be bounded.
                 tokio::select! {
                     biased;
-                    // Handle app shutdown signal
+                    // Handle stop signal
                     _ = cancellation_token.cancelled() => {
-                        debug!("SV1 Server: received shutdown signal. Exiting.");
+                        debug!("SV1 Server: received stop signal. Exiting.");
                         self.cleanup();
                         break;
                     }
@@ -603,7 +603,7 @@ impl Sv1Server {
                                     fallback_coordinator.clone(),
                                     task_manager.clone(),
                                     move || async move {
-                                        // Cleanup only ever fails with `Shutdown` (poisoned
+                                        // Cleanup only ever fails with `StopMining` (poisoned
                                         // lock), so honour it.
                                         if let Err(e) = sv1_server
                                             .handle_downstream_disconnect(downstream_id)
@@ -656,7 +656,7 @@ impl Sv1Server {
                         }
                     }
                     // Safe to poll `&mut` on a future that may complete: this loop only
-                    // fails with a shutdown error, which breaks out of the select loop,
+                    // fails with a stop-mining error, which breaks out of the select loop,
                     // so it is never polled again.
                     res = &mut vardiff_future, if vardiff_enabled => {
                         if let Err(e) = res {
@@ -672,7 +672,7 @@ impl Sv1Server {
                         }
                     }
                     // Safe to poll `&mut` on a future that may complete: this loop only
-                    // fails with a shutdown error, which breaks out of the select loop,
+                    // fails with a stop-mining error, which breaks out of the select loop,
                     // so it is never polled again.
                     res = &mut keepalive_future, if keepalive_enabled => {
                         if let Err(e) = res {
@@ -722,7 +722,7 @@ impl Sv1Server {
     /// Handles what the `downstream_to_sv1_server_receiver` channel delivered from downstream SV1
     /// miners.
     ///
-    /// A closed channel is a shutdown error. Share submissions from miners are processed by:
+    /// A closed channel is a stop-mining error. Share submissions from miners are processed by:
     /// - Updating variable difficulty counters
     /// - Extracting and validating share data
     /// - Converting SV1 share format to SV2 SubmitSharesExtended
@@ -735,7 +735,7 @@ impl Sv1Server {
         &self,
         received: Result<(DownstreamId, json_rpc::Message), RecvError>,
     ) -> TproxyResult<(), error::Sv1Server> {
-        let (downstream_id, downstream_message) = received.map_err(TproxyError::shutdown)?;
+        let (downstream_id, downstream_message) = received.map_err(TproxyError::stop_mining)?;
 
         let (channel_id, subscribed, opening) =
             match self.with_registered_downstream(downstream_id, |downstream| {
@@ -748,7 +748,7 @@ impl Sv1Server {
                             !data.queued_sv1_handshake_messages.is_empty(),
                         )
                     })
-                    .map_err(TproxyError::shutdown)
+                    .map_err(TproxyError::stop_mining)
             }) {
                 Ok(state) => state,
                 Err(e) if matches!(e.kind, TproxyErrorKind::DownstreamNotPresent(_)) => {
@@ -809,7 +809,7 @@ impl Sv1Server {
                         data.queued_sv1_handshake_messages.push(request);
                         Ok(())
                     })
-                    .map_err(TproxyError::shutdown)?
+                    .map_err(TproxyError::stop_mining)?
             })?;
             if !opening {
                 self.handle_open_channel_request(downstream_id).await?;
@@ -869,7 +869,7 @@ impl Sv1Server {
                 downstream
                     .downstream_data
                     .with(|data| data.session_state.record_response(setup_request))
-                    .map_err(TproxyError::shutdown)
+                    .map_err(TproxyError::stop_mining)
             })?;
         if !setup_just_completed {
             return Ok(());
@@ -942,7 +942,7 @@ impl Sv1Server {
             job_version,
             message.version_rolling_mask,
         )
-        .map_err(TproxyError::shutdown)?;
+        .map_err(TproxyError::stop_mining)?;
 
         let worker_name = match self.with_registered_downstream(
             message.downstream_id,
@@ -950,7 +950,7 @@ impl Sv1Server {
                 downstream
                     .downstream_data
                     .with(|data| data.sv1_worker_name.clone())
-                    .map_err(TproxyError::shutdown)
+                    .map_err(TproxyError::stop_mining)
             },
         ) {
             Ok(worker_name) => worker_name,
@@ -972,7 +972,7 @@ impl Sv1Server {
                 sv1_worker_name,
             ))
             .await
-            .map_err(|_| TproxyError::shutdown(TproxyErrorKind::ChannelErrorSender))?;
+            .map_err(|_| TproxyError::stop_mining(TproxyErrorKind::ChannelErrorSender))?;
 
         Ok(())
     }
@@ -1027,7 +1027,7 @@ impl Sv1Server {
     /// Handles what the `channel_manager_receiver` channel delivered from the upstream SV2 server
     /// via the channel manager.
     ///
-    /// A closed channel is a shutdown error. The SV2 messages processed include:
+    /// A closed channel is a stop-mining error. The SV2 messages processed include:
     /// - OpenExtendedMiningChannelSuccess: Sets up downstream connections
     /// - NewExtendedMiningJob: Converts to SV1 notify messages
     /// - SetNewPrevHash: Updates block template information
@@ -1045,7 +1045,7 @@ impl Sv1Server {
         received: Result<MiningOwned, RecvError>,
         first_target: Target,
     ) -> TproxyResult<(), error::Sv1Server> {
-        let message = received.map_err(TproxyError::shutdown)?;
+        let message = received.map_err(TproxyError::stop_mining)?;
 
         match message {
             MiningOwned::OpenExtendedMiningChannelSuccess(m) => {
@@ -1074,7 +1074,7 @@ impl Sv1Server {
                             ))
                             .await
                             .map_err(|_| {
-                                TproxyError::shutdown(TproxyErrorKind::ChannelErrorSender)
+                                TproxyError::stop_mining(TproxyErrorKind::ChannelErrorSender)
                             })?;
                     }
                     return Err(TproxyError::log(TproxyErrorKind::RequestIdNotFound(
@@ -1113,12 +1113,12 @@ impl Sv1Server {
                                     d.hashrate = Some(hashrate);
                                 }
                             })
-                            .map_err(TproxyError::shutdown)?;
+                            .map_err(TproxyError::stop_mining)?;
 
                         let queued_messages = downstream
                             .downstream_data
                             .with(|d| std::mem::take(&mut d.queued_sv1_handshake_messages))
-                            .map_err(TproxyError::shutdown)?;
+                            .map_err(TproxyError::stop_mining)?;
                         self.channels.with_mut_or_default(m.channel_id, |channel| {
                             channel.owner = Some(downstream_id)
                         });
@@ -1180,7 +1180,7 @@ impl Sv1Server {
                                 ))
                                 .await
                                 .map_err(|_| {
-                                    TproxyError::shutdown(TproxyErrorKind::ChannelErrorSender)
+                                    TproxyError::stop_mining(TproxyErrorKind::ChannelErrorSender)
                                 })?;
                         } else {
                             return Err(e);
@@ -1225,7 +1225,7 @@ impl Sv1Server {
                 {
                     let clean_jobs = m.job_id == prevhash.job_id;
                     let notify = build_sv1_notify_from_sv2(prevhash, m.clone(), clean_jobs)
-                        .map_err(TproxyError::shutdown)?;
+                        .map_err(TproxyError::stop_mining)?;
 
                     // A late joiner starts from the current shared work, including any rolled
                     // nTime. Its bootstrap initializes only that miner's view, without mutating
@@ -1265,7 +1265,7 @@ impl Sv1Server {
                                     *last_mutation = Some(Instant::now());
                                     stored
                                 })
-                                .map_err(TproxyError::shutdown)?
+                                .map_err(TproxyError::stop_mining)?
                         } else {
                             store_notify()
                         };
@@ -1341,7 +1341,7 @@ impl Sv1Server {
                         data.channel_id = None;
                     }
                 })
-                .map_err(TproxyError::shutdown)?;
+                .map_err(TproxyError::stop_mining)?;
             downstream.disconnect();
             Ok(())
         }) else {
@@ -1385,7 +1385,7 @@ impl Sv1Server {
         let extranonce2_len = downstream
             .downstream_data
             .with(|data| data.extranonce2_len)
-            .map_err(TproxyError::shutdown)?;
+            .map_err(TproxyError::stop_mining)?;
 
         let extranonce1: Extranonce = message
             .extranonce_prefix
@@ -1405,7 +1405,7 @@ impl Sv1Server {
                 }
                 notify_miner
             })
-            .map_err(TproxyError::shutdown)?;
+            .map_err(TproxyError::stop_mining)?;
 
         let notification = SetExtranonce {
             extranonce1,
@@ -1504,7 +1504,7 @@ impl Sv1Server {
             max_target,
             min_extranonce_size,
         )
-        .map_err(TproxyError::shutdown)?;
+        .map_err(TproxyError::stop_mining)?;
 
         self.sv1_server_io
             .channel_manager_sender
@@ -1513,7 +1513,7 @@ impl Sv1Server {
                 None,
             ))
             .await
-            .map_err(|_| TproxyError::shutdown(TproxyErrorKind::ChannelErrorSender))?;
+            .map_err(|_| TproxyError::stop_mining(TproxyErrorKind::ChannelErrorSender))?;
 
         Ok(())
     }
@@ -1564,7 +1564,7 @@ impl Sv1Server {
             let channel_id = downstream
                 .downstream_data
                 .with(|d| d.channel_id)
-                .map_err(TproxyError::shutdown)?;
+                .map_err(TproxyError::stop_mining)?;
             if let Some(channel_id) = channel_id {
                 // The channel is the downstream's own: dropping its entry releases its job
                 // state in non-aggregated mode, and never touches the shared aggregated channel.
@@ -1648,7 +1648,7 @@ impl Sv1Server {
                     // `None` never reaches the keepalive layer.
                     Some((downstream_id, d.channel_id?))
                 })
-                .map_err(TproxyError::shutdown)?;
+                .map_err(TproxyError::stop_mining)?;
             if let Some(keepalive_target) = keepalive_target {
                 keepalive_targets.push(keepalive_target);
             }
@@ -1679,7 +1679,7 @@ impl Sv1Server {
                     *last_mutation = Some(Instant::now());
                     Some(notify)
                 })
-                .map_err(TproxyError::shutdown)?;
+                .map_err(TproxyError::stop_mining)?;
             let Some(notify) = notify else {
                 return Ok(());
             };
@@ -1789,7 +1789,7 @@ impl Sv1Server {
             downstream
                 .downstream_data
                 .with(|data| data.keepalive_timer_anchor = Some(Instant::now()))
-                .map_err(TproxyError::shutdown)
+                .map_err(TproxyError::stop_mining)
         }) && !matches!(e.kind, TproxyErrorKind::DownstreamNotPresent(_))
         {
             return Err(e);
@@ -3017,7 +3017,7 @@ mod tests {
                     downstream
                         .downstream_data
                         .with(|data| data.queued_sv1_handshake_messages.len())
-                        .map_err(TproxyError::shutdown)
+                        .map_err(TproxyError::stop_mining)
                 })
                 .unwrap(),
             MAX_QUEUED_SV1_HANDSHAKE_MESSAGES
@@ -3732,7 +3732,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn closed_downstream_does_not_shutdown_on_non_aggregated_set_target() {
+    async fn closed_downstream_does_not_stop_mining_on_non_aggregated_set_target() {
         let mut config = create_test_config();
         config.downstream_difficulty_config.enable_vardiff = false;
         config.aggregate_channels = false;

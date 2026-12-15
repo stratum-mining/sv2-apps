@@ -314,11 +314,11 @@ impl Downstream {
                 );
                 LoopControl::Break
             }
-            error::Action::Shutdown => {
+            error::Action::StopMining => {
                 warn!(
                     downstream_id = self.downstream_id,
                     error_kind = ?e.kind,
-                    "{context} requested shutdown"
+                    "{context} requested to stop mining"
                 );
                 LoopControl::Break
             }
@@ -588,7 +588,7 @@ impl Downstream {
                 let negotiated_extensions = self
                     .negotiated_extensions
                     .get()
-                    .map_err(error::JDSError::shutdown)?;
+                    .map_err(error::JDSError::stop_mining)?;
                 let (any_message, tlv_fields) = parse_message_frame_with_tlvs(
                     header,
                     sv2_frame.payload(),
@@ -619,7 +619,7 @@ impl Downstream {
                     .to_job_declarator_sender
                     .send((self.downstream_id, jd_message, tlv_fields, Instant::now()))
                     .await
-                    .map_err(error::JDSError::shutdown)?;
+                    .map_err(error::JDSError::stop_mining)?;
             }
             MessageType::Extensions => {
                 // todo
