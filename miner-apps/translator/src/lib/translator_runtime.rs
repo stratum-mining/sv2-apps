@@ -128,25 +128,11 @@ impl<State> TranslatorRuntime<State> {
             "Graceful shutdown: waiting {} seconds for tasks to finish",
             GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS
         );
-        match tokio::time::timeout(
-            Duration::from_secs(GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS),
-            self.task_manager.join_all(),
-        )
-        .await
-        {
-            Ok(_) => {
-                info!("All tasks joined cleanly");
-            }
-            Err(_) => {
-                warn!(
-                    "Tasks did not finish within {} seconds, aborting",
-                    GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS
-                );
-                self.task_manager.abort_all().await;
-                info!("Joining aborted tasks...");
-                self.task_manager.join_all().await;
-                warn!("Forced shutdown complete");
-            }
+        let timeout = Duration::from_secs(GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS);
+        if self.task_manager.join_or_abort(timeout).await {
+            info!("All tasks joined cleanly");
+        } else {
+            warn!("Forced shutdown complete");
         }
         self.translator.mark_stopped();
         info!("TranslatorSv2 shutdown complete.");
