@@ -1,6 +1,6 @@
 mod args;
 use stratum_apps::{config_helpers::logging::init_logging, utils::shutdown::ShutdownListener};
-pub use translator_sv2::{TranslatorSv2, config, error, sv1, sv2};
+use translator_sv2::TranslatorSv2;
 
 use crate::args::process_cli_args;
 
