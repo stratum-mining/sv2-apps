@@ -373,16 +373,8 @@ fn parse_private_ipv4_cidr(value: &str) -> Option<Ipv4Cidr> {
         return None;
     }
 
-    let network = Ipv4Addr::from(u32::from(addr) & ipv4_mask(prefix));
+    let network = Ipv4Addr::from(u32::from(addr) & (u32::MAX << (32 - prefix)));
     Some(Ipv4Cidr { network, prefix })
-}
-
-fn ipv4_mask(prefix: u8) -> u32 {
-    if prefix == 0 {
-        0
-    } else {
-        u32::MAX << (32 - prefix)
-    }
 }
 
 impl Ipv4Cidr {
