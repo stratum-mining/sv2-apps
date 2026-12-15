@@ -1205,9 +1205,10 @@ mod tests {
             answer,
             JobDeclarationOwned::DeclareMiningJobSuccess(m) if m.request_id == 7
         ));
-        tokio::time::timeout(wait, task_manager.join_all())
-            .await
-            .expect("the loop did not exit after shutdown");
+        assert!(
+            task_manager.join_or_abort(wait).await,
+            "the loop did not exit after shutdown"
+        );
         assert!(client_inbox.is_empty());
     }
 

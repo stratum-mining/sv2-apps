@@ -1296,8 +1296,9 @@ mod tests {
             answer,
             MiningOwned::SetCustomMiningJobError(m) if m.request_id == 7
         ));
-        tokio::time::timeout(WAIT, running.task_manager.join_all())
-            .await
-            .expect("the loop did not exit after shutdown");
+        assert!(
+            running.task_manager.join_or_abort(WAIT).await,
+            "the loop did not exit after shutdown"
+        );
     }
 }
