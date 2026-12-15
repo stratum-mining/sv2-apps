@@ -716,19 +716,21 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
             client_id.expect("client_id must be present for downstream_id extraction");
 
         let channel_id = msg.channel_id;
+        let build_error = |code: &str| {
+            error!(
+                "SubmitSharesError: downstream_id: {}, channel_id: {}, sequence_number: {}, error_code: {} ❌",
+                downstream_id, channel_id, msg.sequence_number, code
+            );
+            MiningOwned::SubmitSharesError(SubmitSharesErrorOwned {
+                channel_id,
+                sequence_number: msg.sequence_number,
+                error_code: code.try_into().expect("valid error code"),
+            })
+        };
         let vardiff_key = (downstream_id, channel_id).into();
         let messages = self.with_registered_downstream(downstream_id, |downstream| {
                 let messages = if !downstream.standard_channels.contains_key(&channel_id) {
-                    let error = SubmitSharesErrorOwned {
-                        channel_id,
-                        sequence_number: msg.sequence_number,
-                        error_code: ERROR_CODE_SUBMIT_SHARES_INVALID_CHANNEL_ID
-                            .to_string()
-                            .try_into()
-                            .expect("error code must be valid string"),
-                    };
-                    error!("SubmitSharesError: downstream_id: {}, channel_id: {}, sequence_number: {}, error_code: {} ❌", downstream_id, channel_id, msg.sequence_number, ERROR_CODE_SUBMIT_SHARES_INVALID_CHANNEL_ID);
-                    vec![(downstream_id, MiningOwned::SubmitSharesError(error)).into()]
+                    vec![(downstream_id, build_error(ERROR_CODE_SUBMIT_SHARES_INVALID_CHANNEL_ID)).into()]
                 } else if !self.vardiff.contains_key(&vardiff_key) {
                     vec![(
                         downstream_id,
@@ -811,90 +813,15 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                                                 .into(),
                                         );
                                     }
-                                    Err(ShareValidationError::Invalid(code)) => {
-                                        error!("SubmitSharesError: downstream_id: {}, channel_id: {}, sequence_number: {}, error_code: {} ❌", downstream_id, channel_id, msg.sequence_number, code);
-                                        let error = SubmitSharesErrorOwned {
-                                            channel_id: msg.channel_id,
-                                            sequence_number: msg.sequence_number,
-                                            error_code: code
-                                                .to_string()
-                                                .try_into()
-                                                .expect("error code must be valid string"),
-                                        };
-
-                                        messages.push(
-                                            (downstream_id, MiningOwned::SubmitSharesError(error)).into(),
-                                        );
-                                    }
-                                    Err(ShareValidationError::Stale(code)) => {
-                                        error!("SubmitSharesError: downstream_id: {}, channel_id: {}, sequence_number: {}, error_code: {} ❌", downstream_id, channel_id, msg.sequence_number, code);
-                                        let error = SubmitSharesErrorOwned {
-                                            channel_id: msg.channel_id,
-                                            sequence_number: msg.sequence_number,
-                                            error_code: code
-                                                .to_string()
-                                                .try_into()
-                                                .expect("error code must be valid string"),
-                                        };
-                                        messages.push(
-                                            (downstream_id, MiningOwned::SubmitSharesError(error)).into(),
-                                        );
-                                    }
-                                    Err(ShareValidationError::InvalidJobId(code)) => {
-                                        error!("SubmitSharesError: downstream_id: {}, channel_id: {}, sequence_number: {}, error_code: {} ❌", downstream_id, channel_id, msg.sequence_number, code);
-                                        let error = SubmitSharesErrorOwned {
-                                            channel_id: msg.channel_id,
-                                            sequence_number: msg.sequence_number,
-                                            error_code: code
-                                                .to_string()
-                                                .try_into()
-                                                .expect("error code must be valid string"),
-                                        };
-                                        messages.push(
-                                            (downstream_id, MiningOwned::SubmitSharesError(error)).into(),
-                                        );
-                                    }
-                                    Err(ShareValidationError::DoesNotMeetTarget(code)) => {
-                                        error!("SubmitSharesError: downstream_id: {}, channel_id: {}, sequence_number: {}, error_code: {} ❌", downstream_id, channel_id, msg.sequence_number, code);
-                                        let error = SubmitSharesErrorOwned {
-                                            channel_id: msg.channel_id,
-                                            sequence_number: msg.sequence_number,
-                                            error_code: code
-                                                .to_string()
-                                                .try_into()
-                                                .expect("error code must be valid string"),
-                                        };
-                                        messages.push(
-                                            (downstream_id, MiningOwned::SubmitSharesError(error)).into(),
-                                        );
-                                    }
-                                    Err(ShareValidationError::DuplicateShare(code)) => {
-                                        error!("SubmitSharesError: downstream_id: {}, channel_id: {}, sequence_number: {}, error_code: {} ❌", downstream_id, channel_id, msg.sequence_number, code);
-                                        let error = SubmitSharesErrorOwned {
-                                            channel_id: msg.channel_id,
-                                            sequence_number: msg.sequence_number,
-                                            error_code: code
-                                                .to_string()
-                                                .try_into()
-                                                .expect("error code must be valid string"),
-                                        };
-                                        messages.push(
-                                            (downstream_id, MiningOwned::SubmitSharesError(error)).into(),
-                                        );
-                                    }
-                                    Err(ShareValidationError::VersionRollingNotAllowed(code)) => {
-                                        error!("SubmitSharesError: downstream_id: {}, channel_id: {}, sequence_number: {}, error_code: {} ❌", downstream_id, channel_id, msg.sequence_number, code);
-                                        let error = SubmitSharesErrorOwned {
-                                            channel_id: msg.channel_id,
-                                            sequence_number: msg.sequence_number,
-                                            error_code: code
-                                                .to_string()
-                                                .try_into()
-                                                .expect("error code must be valid string"),
-                                        };
-                                        messages.push(
-                                            (downstream_id, MiningOwned::SubmitSharesError(error)).into(),
-                                        );
+                                    Err(
+                                        ShareValidationError::Invalid(code)
+                                        | ShareValidationError::Stale(code)
+                                        | ShareValidationError::InvalidJobId(code)
+                                        | ShareValidationError::DoesNotMeetTarget(code)
+                                        | ShareValidationError::DuplicateShare(code)
+                                        | ShareValidationError::VersionRollingNotAllowed(code),
+                                    ) => {
+                                        messages.push((downstream_id, build_error(code)).into());
                                     }
                                     Err(ShareValidationError::SeenSharesBudgetExhausted) => {
                                         // share rate far outran the channel's configured
@@ -921,20 +848,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                             validation?
                         }
                         None => {
-                            let submit_shares_error = SubmitSharesErrorOwned {
-                                channel_id,
-                                sequence_number: msg.sequence_number,
-                                error_code: ERROR_CODE_SUBMIT_SHARES_INVALID_CHANNEL_ID
-                                    .to_string()
-                                    .try_into()
-                                    .expect("error code must be valid string"),
-                            };
-                            error!("SubmitSharesError: downstream_id: {}, channel_id: {}, sequence_number: {}, error_code: {} ❌", downstream_id, channel_id, msg.sequence_number, ERROR_CODE_SUBMIT_SHARES_INVALID_CHANNEL_ID);
-                            vec![(
-                                downstream_id,
-                                MiningOwned::SubmitSharesError(submit_shares_error),
-                            )
-                                .into()]
+                            vec![(downstream_id, build_error(ERROR_CODE_SUBMIT_SHARES_INVALID_CHANNEL_ID)).into()]
                         }
                     }
                 };
@@ -978,19 +892,21 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
         };
 
         let channel_id = msg.channel_id;
+        let build_error = |code: &str| {
+            error!(
+                "SubmitSharesError: downstream_id: {}, channel_id: {}, sequence_number: {}, error_code: {} ❌",
+                downstream_id, channel_id, msg.sequence_number, code
+            );
+            MiningOwned::SubmitSharesError(SubmitSharesErrorOwned {
+                channel_id,
+                sequence_number: msg.sequence_number,
+                error_code: code.try_into().expect("valid error code"),
+            })
+        };
         let vardiff_key = (downstream_id, channel_id).into();
         let messages = self.with_registered_downstream(downstream_id, |downstream| {
                 let messages = if !downstream.extended_channels.contains_key(&channel_id) {
-                    let error = SubmitSharesErrorOwned {
-                        channel_id,
-                        sequence_number: msg.sequence_number,
-                        error_code: ERROR_CODE_SUBMIT_SHARES_INVALID_CHANNEL_ID
-                            .to_string()
-                            .try_into()
-                            .expect("error code must be valid string"),
-                    };
-                    error!("SubmitSharesError: downstream_id: {}, channel_id: {}, sequence_number: {}, error_code: {} ❌", downstream_id, channel_id, msg.sequence_number, ERROR_CODE_SUBMIT_SHARES_INVALID_CHANNEL_ID);
-                    vec![(downstream_id, MiningOwned::SubmitSharesError(error)).into()]
+                    vec![(downstream_id, build_error(ERROR_CODE_SUBMIT_SHARES_INVALID_CHANNEL_ID)).into()]
                 } else if !self.vardiff.contains_key(&vardiff_key) {
                     vec![(
                         downstream_id,
@@ -1075,103 +991,16 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                                                 .into(),
                                         );
                                     }
-                                    Err(ShareValidationError::Invalid(code)) => {
-                                        error!("SubmitSharesError: downstream_id: {}, channel_id: {}, sequence_number: {}, error_code: {} ❌", downstream_id, channel_id, msg.sequence_number, code);
-                                        let error = SubmitSharesErrorOwned {
-                                            channel_id: msg.channel_id,
-                                            sequence_number: msg.sequence_number,
-                                            error_code: code
-                                                .to_string()
-                                                .try_into()
-                                                .expect("error code must be valid string"),
-                                        };
-                                        messages.push(
-                                            (downstream_id, MiningOwned::SubmitSharesError(error)).into(),
-                                        );
-                                    }
-                                    Err(ShareValidationError::Stale(code)) => {
-                                        error!("SubmitSharesError: downstream_id: {}, channel_id: {}, sequence_number: {}, error_code: {} ❌", downstream_id, channel_id, msg.sequence_number, code);
-                                        let error = SubmitSharesErrorOwned {
-                                            channel_id: msg.channel_id,
-                                            sequence_number: msg.sequence_number,
-                                            error_code: code
-                                                .to_string()
-                                                .try_into()
-                                                .expect("error code must be valid string"),
-                                        };
-                                        messages.push(
-                                            (downstream_id, MiningOwned::SubmitSharesError(error)).into(),
-                                        );
-                                    }
-                                    Err(ShareValidationError::InvalidJobId(code)) => {
-                                        error!("SubmitSharesError: downstream_id: {}, channel_id: {}, sequence_number: {}, error_code: {} ❌", downstream_id, channel_id, msg.sequence_number, code);
-                                        let error = SubmitSharesErrorOwned {
-                                            channel_id: msg.channel_id,
-                                            sequence_number: msg.sequence_number,
-                                            error_code: code
-                                                .to_string()
-                                                .try_into()
-                                                .expect("error code must be valid string"),
-                                        };
-                                        messages.push(
-                                            (downstream_id, MiningOwned::SubmitSharesError(error)).into(),
-                                        );
-                                    }
-                                    Err(ShareValidationError::DoesNotMeetTarget(code)) => {
-                                        error!("SubmitSharesError: downstream_id: {}, channel_id: {}, sequence_number: {}, error_code: {} ❌", downstream_id, channel_id, msg.sequence_number, code);
-                                        let error = SubmitSharesErrorOwned {
-                                            channel_id: msg.channel_id,
-                                            sequence_number: msg.sequence_number,
-                                            error_code: code
-                                                .to_string()
-                                                .try_into()
-                                                .expect("error code must be valid string"),
-                                        };
-                                        messages.push(
-                                            (downstream_id, MiningOwned::SubmitSharesError(error)).into(),
-                                        );
-                                    }
-                                    Err(ShareValidationError::DuplicateShare(code)) => {
-                                        error!("SubmitSharesError: downstream_id: {}, channel_id: {}, sequence_number: {}, error_code: {} ❌", downstream_id, channel_id, msg.sequence_number, code);
-                                        let error = SubmitSharesErrorOwned {
-                                            channel_id: msg.channel_id,
-                                            sequence_number: msg.sequence_number,
-                                            error_code: code
-                                                .to_string()
-                                                .try_into()
-                                                .expect("error code must be valid string"),
-                                        };
-                                        messages.push(
-                                            (downstream_id, MiningOwned::SubmitSharesError(error)).into(),
-                                        );
-                                    }
-                                    Err(ShareValidationError::BadExtranonceSize(code)) => {
-                                        error!("SubmitSharesError: downstream_id: {}, channel_id: {}, sequence_number: {}, error_code: {} ❌", downstream_id, channel_id, msg.sequence_number, code);
-                                        let error = SubmitSharesErrorOwned {
-                                            channel_id: msg.channel_id,
-                                            sequence_number: msg.sequence_number,
-                                            error_code: code
-                                                .to_string()
-                                                .try_into()
-                                                .expect("error code must be valid string"),
-                                        };
-                                        messages.push(
-                                            (downstream_id, MiningOwned::SubmitSharesError(error)).into(),
-                                        );
-                                    }
-                                    Err(ShareValidationError::VersionRollingNotAllowed(code)) => {
-                                        error!("SubmitSharesError: downstream_id: {}, channel_id: {}, sequence_number: {}, error_code: {} ❌", downstream_id, channel_id, msg.sequence_number, code);
-                                        let error = SubmitSharesErrorOwned {
-                                            channel_id: msg.channel_id,
-                                            sequence_number: msg.sequence_number,
-                                            error_code: code
-                                                .to_string()
-                                                .try_into()
-                                                .expect("error code must be valid string"),
-                                        };
-                                        messages.push(
-                                            (downstream_id, MiningOwned::SubmitSharesError(error)).into(),
-                                        );
+                                    Err(
+                                        ShareValidationError::Invalid(code)
+                                        | ShareValidationError::Stale(code)
+                                        | ShareValidationError::InvalidJobId(code)
+                                        | ShareValidationError::DoesNotMeetTarget(code)
+                                        | ShareValidationError::DuplicateShare(code)
+                                        | ShareValidationError::BadExtranonceSize(code)
+                                        | ShareValidationError::VersionRollingNotAllowed(code),
+                                    ) => {
+                                        messages.push((downstream_id, build_error(code)).into());
                                     }
                                     Err(ShareValidationError::SeenSharesBudgetExhausted) => {
                                         // share rate far outran the channel's configured
@@ -1198,16 +1027,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                             validation?
                         }
                         None => {
-                            let error = SubmitSharesErrorOwned {
-                                channel_id,
-                                sequence_number: msg.sequence_number,
-                                error_code: ERROR_CODE_SUBMIT_SHARES_INVALID_CHANNEL_ID
-                                    .to_string()
-                                    .try_into()
-                                    .expect("error code must be valid string"),
-                            };
-                            error!("SubmitSharesError: downstream_id: {}, channel_id: {}, sequence_number: {}, error_code: {} ❌", downstream_id, channel_id, msg.sequence_number, ERROR_CODE_SUBMIT_SHARES_INVALID_CHANNEL_ID);
-                            vec![(downstream_id, MiningOwned::SubmitSharesError(error)).into()]
+                            vec![(downstream_id, build_error(ERROR_CODE_SUBMIT_SHARES_INVALID_CHANNEL_ID)).into()]
                         }
                     }
                 };
