@@ -1048,8 +1048,8 @@ impl ChannelManager {
             full_extranonce_size,
             // the extended channels importing the group's jobs are opened with rolling allowed
             true,
-            pool_tag_string.clone(),
-            miner_tag_string.clone(),
+            pool_tag_string,
+            miner_tag_string,
         ) {
             Ok(channel) => channel,
             Err(e) => {
@@ -1066,9 +1066,7 @@ impl ChannelManager {
             }
         };
 
-        if let Err(e) =
-            group_channel.on_new_template(last_future_template, coinbase_outputs.clone())
-        {
+        if let Err(e) = group_channel.on_new_template(last_future_template, coinbase_outputs) {
             error!(error = ?e, "Failed to add template to group channel");
             return None;
         }

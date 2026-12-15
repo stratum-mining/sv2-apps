@@ -217,7 +217,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         }
 
         if let Some(prevhash) = self.last_new_prev_hash.get().map_err(JDCError::shutdown)? {
-            _ = extended_channel.on_chain_tip_update(prevhash.clone().into());
+            _ = extended_channel.on_chain_tip_update(prevhash.into());
             debug!("Applied last_new_prev_hash to new extended channel");
         }
 

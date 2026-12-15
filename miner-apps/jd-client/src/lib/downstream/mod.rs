@@ -185,7 +185,7 @@ impl Downstream {
             outbound_rx,
             inbound_tx,
             downstream_cancellation_token.clone(),
-            Some(fallback_coordinator.clone()),
+            Some(fallback_coordinator),
         );
 
         let downstream_io = DownstreamIo {
