@@ -829,7 +829,7 @@ impl ChannelManager {
         if cancellation_token.is_cancelled() {
             debug!(
                 error_kind = ?e.kind,
-                "{context} returned an error after shutdown was requested"
+                "{context} returned an error after it was told to stop"
             );
             return LoopControl::Continue;
         }
@@ -858,10 +858,10 @@ impl ChannelManager {
                 fallback_token.cancel();
                 LoopControl::Break
             }
-            Action::Shutdown => {
+            Action::StopMining => {
                 warn!(
                     error_kind = ?e.kind,
-                    "{context} requested shutdown"
+                    "{context} requested to stop mining"
                 );
                 cancellation_token.cancel();
                 LoopControl::Break
@@ -904,7 +904,7 @@ impl ChannelManager {
             JDC_RANDOM_BYTES,
             stratum_apps::utils::extranonce_allocator_seed(),
         )
-        .map_err(JDCError::<error::ChannelManager>::shutdown)?;
+        .map_err(JDCError::<error::ChannelManager>::stop_mining)?;
 
         // Record the cap actually in force. When unset it comes from the `channels_sv2`
         // default, so it appears nowhere in this application's own config and is
@@ -988,14 +988,14 @@ impl ChannelManager {
     ) -> JDCResult<(), error::ChannelManager> {
         self.upstream_open
             .set(Some(open.clone()))
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
         let message = MiningOwned::OpenExtendedMiningChannel(open);
         // The encoder serializes this frame in the writer task, which has no way to answer the
         // downstream, so a value `binary_sv2` refuses to serialize costs JDC the upstream
         // connection. Downstream opens are screened in `handle_message_from_downstream`, so a field
         // added to this open later needs the same screening there.
         let sv2_frame = OutboundFrame::from_message(AnyMessageOwned::Mining(message))
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
         self.channel_manager_io
             .upstream_sender
             .send(sv2_frame)
@@ -1015,7 +1015,7 @@ impl ChannelManager {
         if self.upstream_state.get() != UpstreamState::Pending {
             return Ok(None);
         }
-        let open = self.upstream_open.get().map_err(JDCError::shutdown)?;
+        let open = self.upstream_open.get().map_err(JDCError::stop_mining)?;
         Ok(open.filter(|open| open.request_id == request_id))
     }
 
@@ -1120,7 +1120,7 @@ impl ChannelManager {
         // runs in a background task, so bootstrap is never held hostage by the Template Provider.
         info!("Starting downstream server at {listening_address}");
         let (static_public_key, certificate) =
-            credentials.check().await.map_err(JDCError::shutdown)?;
+            credentials.check().await.map_err(JDCError::stop_mining)?;
         info!(
             static_public_key = %static_public_key,
             not_valid_after = certificate.not_valid_after(),
@@ -1128,7 +1128,7 @@ impl ChannelManager {
         );
         let server = TcpListener::bind(listening_address).await.map_err(|e| {
             error!(error = ?e, "Failed to bind downstream server at {listening_address}");
-            JDCError::shutdown(e)
+            JDCError::stop_mining(e)
         })?;
 
         let task_manager_clone = task_manager.clone();
@@ -1159,7 +1159,7 @@ impl ChannelManager {
                 warn!("Is the Bitcoin node undergoing IBD?");
                 select! {
                     _ = cancellation_token.cancelled() => {
-                        info!("Channel Manager: received shutdown while waiting for templates");
+                        info!("Channel Manager: received stop signal while waiting for templates");
                         break false;
                     }
                     _ = fallback_token.cancelled() => {
@@ -1177,7 +1177,7 @@ impl ChannelManager {
             loop {
                 select! {
                     _ = cancellation_token.cancelled() => {
-                        info!("Downstream Server: received shutdown signal");
+                        info!("Downstream Server: received stop signal");
                         break;
                     }
                     _ = fallback_token.cancelled() => {
@@ -1208,7 +1208,7 @@ impl ChannelManager {
                                     let noise_stream = tokio::select! {
                                         biased;
                                         _ = cancellation_token_inner.cancelled() => {
-                                            info!("Shutdown received during handshake, dropping connection");
+                                            info!("Stop signal received during handshake, dropping connection");
                                             return;
                                         }
                                         _ = fallback_token_inner.cancelled() => {
@@ -1324,7 +1324,7 @@ impl ChannelManager {
                 tokio::select! {
                     biased;
                     _ = cancellation_token.cancelled() => {
-                        info!("Channel Manager: received shutdown signal");
+                        info!("Channel Manager: received stop signal");
                         break;
                     }
                     _ = fallback_token.cancelled() => {
@@ -1439,7 +1439,7 @@ impl ChannelManager {
         downstream
             .group_channel
             .with(|group_channel| group_channel.remove_channel_id(channel_id))
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
         downstream.extended_channels.remove(&channel_id);
         downstream.standard_channels.remove(&channel_id);
         self.vardiff.remove(&(downstream_id, channel_id).into());
@@ -1501,12 +1501,12 @@ impl ChannelManager {
     // Handles what the `tp_receiver` channel delivered from the TP subsystem.
     //
     // A TemplateDistribution message is forwarded to the template distribution message handler,
-    // and a closed channel is a shutdown error.
+    // and a closed channel is a stop-mining error.
     async fn handle_message_from_template_provider(
         &mut self,
         received: Result<TemplateDistributionOwned, RecvError>,
     ) -> JDCResult<(), error::ChannelManager> {
-        let message = received.map_err(JDCError::shutdown)?;
+        let message = received.map_err(JDCError::stop_mining)?;
 
         self.handle_template_distribution_message_from_server(None, message, None)
             .await?;
@@ -1514,7 +1514,7 @@ impl ChannelManager {
     }
 
     // Handles what the `downstream_receiver` channel delivered from downstream clients, and
-    // routes the messages appropriately. A closed channel is a shutdown error.
+    // routes the messages appropriately. A closed channel is a stop-mining error.
     //
     // # Overview
     // This method is similar to the upstream JDS message handler, but introduces additional
@@ -1551,7 +1551,7 @@ impl ChannelManager {
         &mut self,
         received: Result<(DownstreamId, MiningOwned, Option<Vec<Tlv>>), RecvError>,
     ) -> JDCResult<(), error::ChannelManager> {
-        let (downstream_id, message, tlvs) = received.map_err(JDCError::shutdown)?;
+        let (downstream_id, message, tlvs) = received.map_err(JDCError::stop_mining)?;
 
         match message {
             MiningOwned::OpenExtendedMiningChannel(downstream_channel_request) => {
@@ -1582,7 +1582,7 @@ impl ChannelManager {
                             .with(|data| {
                                 data.push_front((downstream_id, downstream_msg).into());
                             })
-                            .map_err(JDCError::shutdown)?;
+                            .map_err(JDCError::stop_mining)?;
 
                         if self
                             .upstream_state
@@ -1591,8 +1591,10 @@ impl ChannelManager {
                         {
                             let mut upstream_message = downstream_channel_request;
                             let identity = self.user_identity().to_string();
-                            upstream_message.user_identity =
-                                identity.as_str().try_into().map_err(JDCError::shutdown)?;
+                            upstream_message.user_identity = identity
+                                .as_str()
+                                .try_into()
+                                .map_err(JDCError::stop_mining)?;
                             upstream_message.request_id = UPSTREAM_CHANNEL_REQUEST_ID;
                             // The upstream extended channel is opened once and its
                             // `extranonce_size` is fixed. Size its rollable region to fit:
@@ -1618,7 +1620,7 @@ impl ChannelManager {
                             .with(|data| {
                                 data.push_back((downstream_id, downstream_msg).into());
                             })
-                            .map_err(JDCError::shutdown)?;
+                            .map_err(JDCError::stop_mining)?;
                     }
                     UpstreamState::Connected => {
                         self.handle_mining_message_from_client(
@@ -1664,7 +1666,7 @@ impl ChannelManager {
                     UpstreamState::NoChannel => {
                         self.pending_downstream_requests
                             .with(|data| data.push_front((downstream_id, downstream_msg).into()))
-                            .map_err(JDCError::shutdown)?;
+                            .map_err(JDCError::stop_mining)?;
 
                         if self
                             .upstream_state
@@ -1684,7 +1686,7 @@ impl ChannelManager {
                                 user_identity: identity
                                     .as_str()
                                     .try_into()
-                                    .map_err(JDCError::shutdown)?,
+                                    .map_err(JDCError::stop_mining)?,
                                 request_id: UPSTREAM_CHANNEL_REQUEST_ID,
                                 nominal_hash_rate: downstream_channel_request.nominal_hash_rate,
                                 max_target: downstream_channel_request.max_target,
@@ -1696,7 +1698,7 @@ impl ChannelManager {
                     UpstreamState::Pending => {
                         self.pending_downstream_requests
                             .with(|data| data.push_back((downstream_id, downstream_msg).into()))
-                            .map_err(JDCError::shutdown)?;
+                            .map_err(JDCError::stop_mining)?;
                     }
                     UpstreamState::Connected => {
                         self.handle_mining_message_from_client(
@@ -1755,7 +1757,7 @@ impl ChannelManager {
                     None
                 }
             })
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
         if let Some(released) = released {
             warn!(
                 template_id = released.template_id,
@@ -1771,7 +1773,7 @@ impl ChannelManager {
             .tp_sender
             .send(message)
             .await
-            .map_err(|_e| JDCError::shutdown(JDCErrorKind::ChannelErrorSender))?;
+            .map_err(|_e| JDCError::stop_mining(JDCErrorKind::ChannelErrorSender))?;
         Ok(())
     }
 
@@ -1783,11 +1785,14 @@ impl ChannelManager {
     // answers one of the earlier requests.
     async fn wait_for_token(&self, waiting: WaitingWork) -> JDCResult<(), error::ChannelManager> {
         let template_id = waiting.template().template_id;
-        let chain_tip = self.last_new_prev_hash.get().map_err(JDCError::shutdown)?;
+        let chain_tip = self
+            .last_new_prev_hash
+            .get()
+            .map_err(JDCError::stop_mining)?;
         let dropped = self
             .waiting_for_token
             .with(|waiting_for_token| waiting_for_token.wait(waiting, chain_tip.as_ref()))
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
         info!(
             template_id,
             "No token available, the template waits for one"
@@ -1815,7 +1820,7 @@ impl ChannelManager {
                     .position(|template| template.template_id == template_id)?;
                 requested.remove(position)
             })
-            .map_err(JDCError::shutdown)
+            .map_err(JDCError::stop_mining)
     }
 
     /// Utility method to request for more token to JDS.
@@ -1829,7 +1834,7 @@ impl ChannelManager {
             let request_id = self.request_id_factory.fetch_add(1, Ordering::Relaxed);
             self.mining_job_tokens
                 .with(|tokens| tokens.request(request_id))
-                .map_err(JDCError::shutdown)?;
+                .map_err(JDCError::stop_mining)?;
 
             debug!(
                 request_id,
@@ -1841,7 +1846,10 @@ impl ChannelManager {
             let identifier = self.user_identity().to_string();
             let message =
                 JobDeclarationOwned::AllocateMiningJobToken(AllocateMiningJobTokenOwned {
-                    user_identifier: identifier.as_str().try_into().map_err(JDCError::shutdown)?,
+                    user_identifier: identifier
+                        .as_str()
+                        .try_into()
+                        .map_err(JDCError::stop_mining)?,
                     request_id,
                 });
 
@@ -1869,7 +1877,7 @@ impl ChannelManager {
         let mut outputs = self
             .output_sets
             .with(|output_sets| output_sets.of(template.template_id).outputs.clone())
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
         outputs[0].value = Amount::from_sat(template.coinbase_tx_value_remaining);
         Ok(outputs)
     }
@@ -1880,7 +1888,7 @@ impl ChannelManager {
     fn goes_upstream(&self, template: &NewTemplateOwned) -> JDCResult<bool, error::ChannelManager> {
         self.output_sets
             .with(|output_sets| !output_sets.of(template.template_id).miners_own)
-            .map_err(JDCError::shutdown)
+            .map_err(JDCError::stop_mining)
     }
 
     // The token for `template`'s upstream job, left in the queue: the oldest token whose
@@ -1896,10 +1904,10 @@ impl ChannelManager {
         let outputs = self
             .output_sets
             .with(|output_sets| output_sets.of(template.template_id).serialized.clone())
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
         self.mining_job_tokens
             .with(|tokens| tokens.peek_for(&outputs).cloned())
-            .map_err(JDCError::shutdown)
+            .map_err(JDCError::stop_mining)
     }
 
     // The job ID shares on `template_id` go upstream with, once its custom job is acknowledged.
@@ -1913,7 +1921,7 @@ impl ChannelManager {
         };
         self.custom_jobs
             .with(|jobs| jobs.upstream_job_id(template_id))
-            .map_err(JDCError::shutdown)
+            .map_err(JDCError::stop_mining)
     }
 
     // Builds the coinbase-only custom job that puts `template` on the upstream channel, paying
@@ -1937,11 +1945,15 @@ impl ChannelManager {
                     .as_ref()
                     .map(|channel| (channel.get_channel_id(), channel.get_full_extranonce_size()))
             })
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
         let Some((upstream_channel_id, full_extranonce_size)) = upstream_channel else {
             return Ok(None);
         };
-        let Some(prev_hash) = self.last_new_prev_hash.get().map_err(JDCError::shutdown)? else {
+        let Some(prev_hash) = self
+            .last_new_prev_hash
+            .get()
+            .map_err(JDCError::stop_mining)?
+        else {
             return Ok(None);
         };
         if template.future_template && prev_hash.template_id != template.template_id {
@@ -1950,7 +1962,7 @@ impl ChannelManager {
         let has_job_factory = self
             .job_factory
             .with(|job_factory| job_factory.is_some())
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
         if !has_job_factory || !self.goes_upstream(template)? {
             return Ok(None);
         }
@@ -1959,7 +1971,7 @@ impl ChannelManager {
         if self
             .custom_jobs
             .with(|jobs| jobs.contains(template.template_id))
-            .map_err(JDCError::shutdown)?
+            .map_err(JDCError::stop_mining)?
         {
             return Ok(None);
         }
@@ -1987,7 +1999,7 @@ impl ChannelManager {
                     )
                 })
             })
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
         let Some(custom_job) = custom_job else {
             return Ok(None);
         };
@@ -2000,12 +2012,12 @@ impl ChannelManager {
                 template_id = template.template_id,
                 "Failed to build coinbase-only custom job"
             );
-            JDCError::shutdown(JDCErrorKind::FailedToCreateCustomJob)
+            JDCError::stop_mining(JDCErrorKind::FailedToCreateCustomJob)
         })?;
 
         self.mining_job_tokens
             .with(|tokens| tokens.spend(token.request_id))
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
         self.custom_jobs
             .with(|jobs| {
                 jobs.insert(CustomJob {
@@ -2017,7 +2029,7 @@ impl ChannelManager {
                     },
                 })
             })
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
         Ok(Some(custom_job))
     }
 
@@ -2247,7 +2259,7 @@ impl ChannelManager {
                         );
                     }
                 })
-                .map_err(JDCError::shutdown)?;
+                .map_err(JDCError::stop_mining)?;
         }
 
         for message in messages {
@@ -2322,7 +2334,7 @@ impl ChannelManager {
     ) -> JDCResult<(), error::ChannelManager> {
         let msg = coinbase_output_constraints_message(coinbase_outputs).map_err(|e| {
             error!(error = %e, "Configured coinbase outputs don't fit CoinbaseOutputConstraints");
-            JDCError::shutdown(JDCErrorKind::CoinbaseOutputConstraints(e))
+            JDCError::stop_mining(JDCErrorKind::CoinbaseOutputConstraints(e))
         })?;
 
         self.channel_manager_io
@@ -2331,7 +2343,7 @@ impl ChannelManager {
             .await
             .map_err(|e| {
                 error!(error = ?e, "Failed to send CoinbaseOutputConstraints message to TP");
-                JDCError::shutdown(JDCErrorKind::ChannelErrorSender)
+                JDCError::stop_mining(JDCErrorKind::ChannelErrorSender)
             })?;
 
         Ok(())

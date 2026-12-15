@@ -39,7 +39,7 @@ use stratum_apps::{
         parsers_sv2::ParserError,
     },
     utils::types::{
-        CanDisconnect, CanFallback, CanShutdown, DownstreamId, ExtensionType, MessageType,
+        CanDisconnect, CanFallback, CanStopMining, DownstreamId, ExtensionType, MessageType,
     },
 };
 use tokio::time::error::Elapsed;
@@ -75,7 +75,7 @@ pub enum Action {
     Log,
     Disconnect(DownstreamId),
     Fallback,
-    Shutdown,
+    StopMining,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,11 +91,11 @@ impl CanFallback for Upstream {}
 impl CanFallback for JobDeclarator {}
 impl CanFallback for ChannelManager {}
 
-impl CanShutdown for ChannelManager {}
-impl CanShutdown for TemplateProvider {}
-impl CanShutdown for Downstream {}
-impl CanShutdown for Upstream {}
-impl CanShutdown for JobDeclarator {}
+impl CanStopMining for ChannelManager {}
+impl CanStopMining for TemplateProvider {}
+impl CanStopMining for Downstream {}
+impl CanStopMining for Upstream {}
+impl CanStopMining for JobDeclarator {}
 
 impl<O> JDCError<O> {
     pub fn log<E: Into<JDCErrorKind>>(kind: E) -> Self {
@@ -135,12 +135,12 @@ where
 
 impl<O> JDCError<O>
 where
-    O: CanShutdown,
+    O: CanStopMining,
 {
-    pub fn shutdown<E: Into<JDCErrorKind>>(kind: E) -> Self {
+    pub fn stop_mining<E: Into<JDCErrorKind>>(kind: E) -> Self {
         Self {
             kind: kind.into(),
-            action: Action::Shutdown,
+            action: Action::StopMining,
             _owner: PhantomData,
         }
     }

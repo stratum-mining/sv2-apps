@@ -147,7 +147,7 @@ impl Sv1Server {
         loop {
             tokio::select! {
                 _ = cancellation_token.cancelled() => {
-                    info!("SV1 miner telemetry loop received shutdown signal");
+                    info!("SV1 miner telemetry loop received stop signal");
                     break;
                 }
                 _ = fallback_token.cancelled() => {
@@ -157,7 +157,7 @@ impl Sv1Server {
                 _ = interval.tick() => {
                     tokio::select! {
                         _ = cancellation_token.cancelled() => {
-                            info!("SV1 miner telemetry loop received shutdown signal");
+                            info!("SV1 miner telemetry loop received stop signal");
                             break;
                         }
                         _ = fallback_token.cancelled() => {

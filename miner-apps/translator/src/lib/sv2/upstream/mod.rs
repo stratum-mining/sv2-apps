@@ -160,7 +160,7 @@ impl Upstream {
         if cancellation_token.is_cancelled() {
             debug!(
                 error_kind = ?e.kind,
-                "{context} returned an error after shutdown was requested"
+                "{context} returned an error after it was told to stop"
             );
             return LoopControl::Continue;
         }
@@ -222,7 +222,7 @@ impl Upstream {
                     }
                 }
             }
-            Action::Shutdown => {
+            Action::StopMining => {
                 warn!(
                     error_kind = ?e.kind,
                     "{context} requested to stop mining"
@@ -274,8 +274,8 @@ impl Upstream {
         );
 
         if cancellation_token.is_cancelled() {
-            info!("Shutdown signal received during upstream connection attempt. Aborting.");
-            return Err(TproxyError::shutdown(
+            info!("Stop signal received during upstream connection attempt. Aborting.");
+            return Err(TproxyError::stop_mining(
                 TproxyErrorKind::CouldNotInitiateSystem,
             ));
         }
@@ -306,8 +306,8 @@ impl Upstream {
                 tokio::select! {
                     biased;
                     _ = cancellation_token.cancelled() => {
-                        info!("Shutdown received during handshake, dropping connection");
-                        Err(TproxyError::shutdown(TproxyErrorKind::CouldNotInitiateSystem))
+                        info!("Stop signal received during handshake, dropping connection");
+                        Err(TproxyError::stop_mining(TproxyErrorKind::CouldNotInitiateSystem))
                     }
                     result = connect_with_noise(socket, upstream.authority_pubkey) => {
                         match result {
@@ -389,7 +389,7 @@ impl Upstream {
             biased;
 
             _ = cancellation_token.cancelled() => {
-                info!("Upstream: shutdown signal received during connection setup.");
+                info!("Upstream: stop signal received during connection setup.");
                 self.upstream_io.close();
                 return Ok(());
             }
@@ -424,11 +424,11 @@ impl Upstream {
         debug!("Upstream: initiating SV2 handshake...");
         // Build SetupConnection message
         let setup_conn_msg = Self::get_setup_connection_message(2, 2, &self.address, false)
-            .map_err(TproxyError::shutdown)?;
+            .map_err(TproxyError::stop_mining)?;
         let sv2_frame = OutboundFrame::from_message(Message::Common(setup_conn_msg.into()))
             .map_err(|error| {
                 error!("Failed to serialize SetupConnection message: {error:?}");
-                TproxyError::shutdown(error)
+                TproxyError::stop_mining(error)
             })?;
 
         // Send SetupConnection message to upstream
@@ -477,7 +477,7 @@ impl Upstream {
             let require_extensions = RequestExtensionsOwned {
                 request_id: 1,
                 requested_extensions: Seq064KOwned::new(self.required_extensions.clone())
-                    .map_err(TproxyError::shutdown)?,
+                    .map_err(TproxyError::stop_mining)?,
             };
 
             info!(
@@ -487,7 +487,7 @@ impl Upstream {
 
             let sv2_frame =
                 OutboundFrame::from_message(AnyMessageOwned::Extensions(require_extensions.into()))
-                    .map_err(TproxyError::shutdown)?;
+                    .map_err(TproxyError::stop_mining)?;
 
             self.upstream_io
                 .upstream_sender
@@ -529,7 +529,7 @@ impl Upstream {
                     .await
                     .map_err(|e| {
                         error!("Failed to send mining message to channel manager: {:?}", e);
-                        TproxyError::shutdown(TproxyErrorKind::ChannelErrorSender)
+                        TproxyError::stop_mining(TproxyErrorKind::ChannelErrorSender)
                     })?;
             }
             _ => {
@@ -549,13 +549,13 @@ impl Upstream {
     }
 
     /// Handles what the `channel_manager_receiver` channel delivered: one SV2 frame from the
-    /// channel manager, which is forwarded upstream, or a shutdown error once the channel is
+    /// channel manager, which is forwarded upstream, or a stop-mining error once the channel is
     /// closed.
     async fn handle_message_from_channel_manager(
         &self,
         received: Result<OutboundFrame, RecvError>,
     ) -> TproxyResult<(), error::Upstream> {
-        let sv2_frame = received.map_err(TproxyError::shutdown)?;
+        let sv2_frame = received.map_err(TproxyError::stop_mining)?;
 
         debug!(
             "Upstream: sending sv2 frame from channel manager: {:?}",
@@ -592,9 +592,9 @@ impl Upstream {
                 tokio::select! {
                     biased;
 
-                    // Handle app shutdown signal
+                    // Handle stop signal
                     _ = cancellation_token.cancelled() => {
-                        info!("Upstream: received shutdown signal. Exiting loop.");
+                        info!("Upstream: received stop signal. Exiting loop.");
                         break;
                     }
 

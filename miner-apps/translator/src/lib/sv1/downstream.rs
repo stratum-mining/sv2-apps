@@ -365,7 +365,7 @@ impl Downstream {
             debug!(
                 downstream_id = self.downstream_id,
                 error_kind = ?e.kind,
-                "{context} returned an error after shutdown was requested"
+                "{context} returned an error after it was told to stop"
             );
             return LoopControl::Continue;
         }
@@ -397,7 +397,7 @@ impl Downstream {
                 self.downstream_cancellation_token.cancel();
                 LoopControl::Break
             }
-            Action::Shutdown => {
+            Action::StopMining => {
                 warn!(
                     downstream_id = self.downstream_id,
                     error_kind = ?e.kind,
@@ -486,7 +486,7 @@ impl Downstream {
                 tokio::select! {
                     biased;
                     _ = cancellation_token.cancelled() => {
-                        info!("Downstream {downstream_id}: received app shutdown signal");
+                        info!("Downstream {downstream_id}: received stop signal");
                         break;
                     }
                     _ = fallback_token.cancelled() => {
@@ -562,7 +562,7 @@ impl Downstream {
             Sv1ServerEvent::SetDifficulty(difficulty) => {
                 self.downstream_data
                     .with(|data| data.cached_set_difficulty = Some(difficulty))
-                    .map_err(TproxyError::shutdown)?;
+                    .map_err(TproxyError::stop_mining)?;
             }
             Sv1ServerEvent::Notify(notify) => {
                 let ready = self
@@ -575,7 +575,7 @@ impl Downstream {
                             false
                         }
                     })
-                    .map_err(TproxyError::shutdown)?;
+                    .map_err(TproxyError::stop_mining)?;
                 if ready {
                     self.send_job(notify).await?;
                 }
@@ -599,7 +599,7 @@ impl Downstream {
                         // A cached job predates this transition and has not reached the miner.
                         data.cached_notify = None;
                     })
-                    .map_err(TproxyError::shutdown)?;
+                    .map_err(TproxyError::stop_mining)?;
             }
         }
         Ok(())
@@ -634,7 +634,7 @@ impl Downstream {
             .sv1_server_sender
             .send((downstream_id, message))
             .await
-            .map_err(|_| TproxyError::shutdown(TproxyErrorKind::ChannelErrorSender))?;
+            .map_err(|_| TproxyError::stop_mining(TproxyErrorKind::ChannelErrorSender))?;
 
         Ok(())
     }
@@ -651,7 +651,7 @@ impl Downstream {
                 }
                 (true, data.cached_notify.take())
             })
-            .map_err(TproxyError::shutdown)?;
+            .map_err(TproxyError::stop_mining)?;
         if !enable {
             return Ok(());
         }
@@ -660,7 +660,7 @@ impl Downstream {
         }
         self.downstream_data
             .with(|data| data.session_state = Sv1SessionState::Ready)
-            .map_err(TproxyError::shutdown)?;
+            .map_err(TproxyError::stop_mining)?;
         Ok(())
     }
 
@@ -682,7 +682,7 @@ impl Downstream {
                 data.record_job_validation_context(&notify);
                 Some((difficulty, extranonce))
             })
-            .map_err(TproxyError::shutdown)?;
+            .map_err(TproxyError::stop_mining)?;
         let Some((difficulty, extranonce)) = messages else {
             warn!(
                 downstream_id = self.downstream_id,

@@ -36,16 +36,16 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
         &self,
         client_id: Option<usize>,
     ) -> Result<Vec<u16>, Self::Error> {
-        // Shutdown: client_id is always Some (set by handle_message_from_downstream); None
+        // StopMining: client_id is always Some (set by handle_message_from_downstream); None
         // indicates a bug.
-        let client_id =
-            client_id.ok_or_else(|| JDSError::shutdown(error::JDSErrorKind::ClientNotFound(0)))?;
+        let client_id = client_id
+            .ok_or_else(|| JDSError::stop_mining(error::JDSErrorKind::ClientNotFound(0)))?;
         // Disconnect: downstream may have been cleaned up between message dispatch and handling.
         let Some(negotiated_extensions) = self.downstream_clients.with(&client_id, |downstream| {
             downstream
                 .negotiated_extensions
                 .get()
-                .map_err(JDSError::shutdown)
+                .map_err(JDSError::stop_mining)
         }) else {
             return Err(JDSError::disconnect(
                 error::JDSErrorKind::ClientNotFound(client_id),
@@ -62,9 +62,9 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
         info!("Received: {}", msg);
-        // Shutdown: client_id is always Some; None indicates a bug.
-        let client_id =
-            client_id.ok_or_else(|| JDSError::shutdown(error::JDSErrorKind::ClientNotFound(0)))?;
+        // StopMining: client_id is always Some; None indicates a bug.
+        let client_id = client_id
+            .ok_or_else(|| JDSError::stop_mining(error::JDSErrorKind::ClientNotFound(0)))?;
 
         let user_identity = msg.user_identifier.as_str().to_string();
 
@@ -122,9 +122,9 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
         info!("Received: {}", msg);
-        // Shutdown: client_id is always Some; None indicates a bug.
-        let client_id =
-            client_id.ok_or_else(|| JDSError::shutdown(error::JDSErrorKind::ClientNotFound(0)))?;
+        // StopMining: client_id is always Some; None indicates a bug.
+        let client_id = client_id
+            .ok_or_else(|| JDSError::stop_mining(error::JDSErrorKind::ClientNotFound(0)))?;
 
         let client_sender = self
             .job_declarator_io
@@ -149,7 +149,9 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
                         .to_vec()
                         .try_into()
                         .expect("error code must be valid B0_255"),
-                    error_details: Vec::new().try_into().map_err(error::JDSError::shutdown)?,
+                    error_details: Vec::new()
+                        .try_into()
+                        .map_err(error::JDSError::stop_mining)?,
                 };
 
                 return self
@@ -174,7 +176,9 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
                     .to_vec()
                     .try_into()
                     .expect("error code must be valid B0_255"),
-                error_details: Vec::new().try_into().map_err(error::JDSError::shutdown)?,
+                error_details: Vec::new()
+                    .try_into()
+                    .map_err(error::JDSError::stop_mining)?,
             };
             return self
                 .respond_to_declaration(
@@ -277,7 +281,7 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
                     request_id: msg.request_id,
                     unknown_tx_position_list: unknown_tx_position_list
                         .try_into()
-                        .map_err(error::JDSError::shutdown)?,
+                        .map_err(error::JDSError::stop_mining)?,
                 };
                 JobDeclarationOwned::ProvideMissingTransactions(provide_missing_transactions)
             }
@@ -302,9 +306,9 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
         info!("Received: {}", msg);
-        // Shutdown: client_id is always Some; None indicates a bug.
-        let client_id =
-            client_id.ok_or_else(|| JDSError::shutdown(error::JDSErrorKind::ClientNotFound(0)))?;
+        // StopMining: client_id is always Some; None indicates a bug.
+        let client_id = client_id
+            .ok_or_else(|| JDSError::stop_mining(error::JDSErrorKind::ClientNotFound(0)))?;
 
         let client_sender = self
             .job_declarator_io
@@ -460,7 +464,7 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
                             request_id: msg.request_id,
                             unknown_tx_position_list: unknown_tx_position_list
                                 .try_into()
-                                .map_err(error::JDSError::shutdown)?,
+                                .map_err(error::JDSError::stop_mining)?,
                         };
                         JobDeclarationOwned::ProvideMissingTransactions(
                             provide_missing_transactions,
@@ -490,9 +494,9 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
     ) -> Result<(), Self::Error> {
         info!("Received: {}", msg);
 
-        // Shutdown: client_id is always Some; None indicates a bug.
-        let client_id =
-            client_id.ok_or_else(|| JDSError::shutdown(error::JDSErrorKind::ClientNotFound(0)))?;
+        // StopMining: client_id is always Some; None indicates a bug.
+        let client_id = client_id
+            .ok_or_else(|| JDSError::stop_mining(error::JDSErrorKind::ClientNotFound(0)))?;
 
         self.job_validator
             .handle_push_solution(client_id, msg)

@@ -33,7 +33,7 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
     ) -> Result<Vec<u16>, Self::Error> {
         self.negotiated_extensions
             .with(|data| data.clone())
-            .map_err(JDCError::shutdown)
+            .map_err(JDCError::stop_mining)
     }
 
     async fn handle_new_template(
@@ -49,12 +49,12 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
         // them.
         self.output_sets
             .with(|output_sets| output_sets.hand_out(msg.template_id))
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
 
         if msg.future_template {
             self.last_future_template
                 .set(Some(msg.clone()))
-                .map_err(JDCError::shutdown)?;
+                .map_err(JDCError::stop_mining)?;
         }
 
         let coinbase_outputs = self.coinbase_outputs_for(&msg)?;
@@ -91,7 +91,7 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
                         .on_new_template(msg.clone(), coinbase_outputs.clone())
                         .map_err(|e| {
                             tracing::error!("Error while adding template to group channel: {e:?}");
-                            JDCError::shutdown(e)
+                            JDCError::stop_mining(e)
                         })?;
 
                     let job = if msg.future_template {
@@ -108,13 +108,13 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
                     };
                     Ok::<_, Self::Error>(job.clone())
                 })
-                .map_err(JDCError::shutdown)??;
+                .map_err(JDCError::stop_mining)??;
 
             let requires_standard_jobs = downstream.require_std_job.load(Ordering::Relaxed);
             let empty_group_channel = downstream
                 .group_channel
                 .with(|group_channel| group_channel.is_empty())
-                .map_err(JDCError::shutdown)?;
+                .map_err(JDCError::stop_mining)?;
             if !requires_standard_jobs && !empty_group_channel {
                 messages.push(
                     (
@@ -141,7 +141,7 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
                                 tracing::error!(
                                     "Error while adding group channel job to standard channel: {channel_id:?} {e:?}"
                                 );
-                                JDCError::shutdown(e)
+                                JDCError::stop_mining(e)
                             })?;
                     } else {
                         standard_channel
@@ -150,7 +150,7 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
                                 tracing::error!(
                                     "Error while adding template to standard channel: {channel_id:?} {e:?}"
                                 );
-                                JDCError::shutdown(e)
+                                JDCError::stop_mining(e)
                             })?;
 
                         let job_id = if msg.future_template {
@@ -202,7 +202,7 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
                             tracing::error!(
                                 "Error while adding group channel job to extended channel: {channel_id:?} {e:?}"
                             );
-                            JDCError::shutdown(e)
+                            JDCError::stop_mining(e)
                         })?;
                     Ok::<(), Self::Error>(())
                 })?;
@@ -288,7 +288,7 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
                 tip.as_ref()
                     .is_some_and(|tip| tip.template_id == msg.template_id)
             })
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
         if repeated {
             warn!(
                 template_id = msg.template_id,
@@ -312,7 +312,7 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
                     keep
                 })
             })
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
         for template_id in released {
             warn!(
                 template_id,
@@ -325,7 +325,7 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
         let dropped = self
             .waiting_for_token
             .with(|waiting| waiting.on_chain_tip(msg.template_id))
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
         for waiting in dropped {
             warn!(
                 template_id = waiting.template().template_id,
@@ -334,12 +334,12 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
         }
         self.output_sets
             .with(|output_sets| output_sets.on_chain_tip(msg.template_id))
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
         // An answer that still arrives for a released custom job is ignored.
         let released = self
             .custom_jobs
             .with(|jobs| jobs.on_chain_tip(msg.template_id))
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
         if released > 0 {
             debug!(
                 released,
@@ -357,17 +357,17 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
                     _ = upstream_channel.on_chain_tip_update(msg.clone().into());
                 }
             })
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
 
         let future_template = self
             .last_future_template
             .get()
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
         // The template this prevhash names is declared now, if its declaration waited for it.
         let declaration = self
             .custom_jobs
             .with(|jobs| jobs.declare(&msg))
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
         if let Some(declaration) = declaration {
             self.channel_manager_io
                 .jd_sender
@@ -381,10 +381,10 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
         // downstream channel is given a job on `msg.prev_hash`.
         self.extranonce_allocator
             .with(|allocator| allocator.set_prev_hash(msg.prev_hash.clone()))
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
         self.last_new_prev_hash
             .set(Some(msg.clone()))
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
 
         let mut messages: Vec<crate::channel_manager::downstream_message_handler::RouteMessageTo> =
             Vec::new();
@@ -422,7 +422,7 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
                         group_channel.is_empty(),
                     ))
                 })
-                .map_err(JDCError::shutdown)??;
+                .map_err(JDCError::stop_mining)??;
 
             let requires_standard_jobs = downstream.require_std_job.load(Ordering::Relaxed);
             if !requires_standard_jobs && !empty_group_channel {
@@ -539,7 +539,7 @@ impl ChannelManager {
         if self
             .custom_jobs
             .with(|jobs| jobs.contains(template.template_id))
-            .map_err(JDCError::shutdown)?
+            .map_err(JDCError::stop_mining)?
         {
             warn!(
                 template_id = template.template_id,
@@ -559,7 +559,10 @@ impl ChannelManager {
         let transactions_data = transaction_data.transaction_list;
         let excess_data = transaction_data.excess_data;
         let request_id = self.request_id_factory.fetch_add(1, Ordering::Relaxed);
-        let prevhash = self.last_new_prev_hash.get().map_err(JDCError::shutdown)?;
+        let prevhash = self
+            .last_new_prev_hash
+            .get()
+            .map_err(JDCError::stop_mining)?;
 
         let mining_token = token.mining_job_token.clone();
         let deserialized_outputs = self.coinbase_outputs_for(&template)?;
@@ -574,7 +577,7 @@ impl ChannelManager {
                     template_id = template.template_id,
                     "Template provider sent a malformed transaction"
                 );
-                JDCError::shutdown(e)
+                JDCError::stop_mining(e)
             })?;
 
         let wtxids_as_u256: Vec<U256Owned> = tx_list
@@ -584,7 +587,7 @@ impl ChannelManager {
                 U256Owned::from(*txid.as_byte_array())
             })
             .collect();
-        let wtx_ids = Seq064KOwned::new(wtxids_as_u256).map_err(JDCError::shutdown)?;
+        let wtx_ids = Seq064KOwned::new(wtxids_as_u256).map_err(JDCError::stop_mining)?;
 
         let awaits_activation = template.future_template
             && prevhash
@@ -599,7 +602,7 @@ impl ChannelManager {
                     .as_ref()
                     .map(|channel| channel.get_full_extranonce_size())
             })
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
 
         let coinbase_parts = match upstream_full_extranonce_size {
             Some(full_extranonce_size) => self
@@ -613,7 +616,7 @@ impl ChannelManager {
                         )
                     })
                 })
-                .map_err(JDCError::shutdown)?,
+                .map_err(JDCError::stop_mining)?,
             None => None,
         };
         let Some(coinbase_parts) = coinbase_parts else {
@@ -629,7 +632,7 @@ impl ChannelManager {
                 template_id = template.template_id,
                 "Failed to build a job declaration"
             );
-            JDCError::shutdown(JDCErrorKind::FailedToDeclareJob)
+            JDCError::stop_mining(JDCErrorKind::FailedToDeclareJob)
         })?;
         let (Ok(coinbase_tx_prefix), Ok(coinbase_tx_suffix)) =
             (coinbase_tx_prefix.try_into(), coinbase_tx_suffix.try_into())
@@ -638,7 +641,7 @@ impl ChannelManager {
                 template_id = template.template_id,
                 "A job declaration's coinbase does not fit DeclareMiningJob"
             );
-            return Err(JDCError::shutdown(JDCErrorKind::FailedToDeclareJob));
+            return Err(JDCError::stop_mining(JDCErrorKind::FailedToDeclareJob));
         };
 
         let declare_job = DeclareMiningJobOwned {
@@ -670,7 +673,7 @@ impl ChannelManager {
         let declared = matches!(stage, CustomJobStage::Declared { .. });
         self.mining_job_tokens
             .with(|tokens| tokens.spend(token.request_id))
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
         self.custom_jobs
             .with(|jobs| {
                 jobs.insert(CustomJob {
@@ -680,7 +683,7 @@ impl ChannelManager {
                     stage,
                 })
             })
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
         if !declared {
             return Ok(true);
         }
@@ -1021,7 +1024,7 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(error.kind, JDCErrorKind::FailedToCreateCustomJob));
-        assert!(matches!(error.action, Action::Shutdown));
+        assert!(matches!(error.action, Action::StopMining));
         assert!(sent_to_pool(&sent_to_pool_receiver).is_empty());
     }
 
@@ -1042,7 +1045,7 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(error.kind, JDCErrorKind::FailedToCreateCustomJob));
-        assert!(matches!(error.action, Action::Shutdown));
+        assert!(matches!(error.action, Action::StopMining));
         assert!(sent_to_pool(&sent_to_pool_receiver).is_empty());
     }
 
@@ -2122,7 +2125,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(matches!(error.action, Action::Shutdown));
+        assert!(matches!(error.action, Action::StopMining));
         assert_eq!(declarations_sent(&sent.jds), 0);
     }
 
@@ -2159,7 +2162,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(matches!(error.action, Action::Shutdown));
+        assert!(matches!(error.action, Action::StopMining));
         assert!(sent_to_pool(&sent.pool).is_empty());
     }
 

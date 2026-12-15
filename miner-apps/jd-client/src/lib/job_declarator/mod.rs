@@ -72,7 +72,7 @@ impl JobDeclarator {
         if cancellation_token.is_cancelled() {
             debug!(
                 error_kind = ?e.kind,
-                "{context} returned an error after shutdown was requested"
+                "{context} returned an error after it was told to stop"
             );
             return LoopControl::Continue;
         }
@@ -101,10 +101,10 @@ impl JobDeclarator {
                 fallback_token.cancel();
                 LoopControl::Break
             }
-            Action::Shutdown => {
+            Action::StopMining => {
                 warn!(
                     error_kind = ?e.kind,
-                    "{context} requested shutdown"
+                    "{context} requested to stop mining"
                 );
                 cancellation_token.cancel();
                 LoopControl::Break
@@ -161,8 +161,8 @@ impl JobDeclarator {
         let (noise_stream_reader, noise_stream_writer) = tokio::select! {
             biased;
             _ = cancellation_token.cancelled() => {
-                info!("Shutdown received during handshake, dropping connection");
-                return Err(JDCError::shutdown(JDCErrorKind::CouldNotInitiateSystem));
+                info!("Stop signal received during handshake, dropping connection");
+                return Err(JDCError::stop_mining(JDCErrorKind::CouldNotInitiateSystem));
             }
             result = connect_with_noise(stream, upstream_entry.authority_pubkey) => {
                 result.map_err(JDCError::fallback)?.into_split()
@@ -219,7 +219,7 @@ impl JobDeclarator {
                 tokio::select! {
                     biased;
                     _ = cancellation_token.cancelled() => {
-                        info!("Job Declarator: received shutdown signal");
+                        info!("Job Declarator: received stop signal");
                         break;
                     }
                     _ = fallback_token.cancelled() => {
@@ -271,7 +271,7 @@ impl JobDeclarator {
         let sv2_frame = OutboundFrame::from_message(Message::Common(setup_connection.into()))
             .map_err(|e| {
                 error!(error=?e, "Failed to serialize SetupConnection message.");
-                JDCError::shutdown(e)
+                JDCError::stop_mining(e)
             })?;
 
         if let Err(e) = self.job_declarator_io.jds_sender.send(sv2_frame).await {
@@ -325,7 +325,8 @@ impl JobDeclarator {
             Ok(msg) => {
                 debug!("Forwarding message from channel manager to JDS.");
                 let message = AnyMessageOwned::JobDeclaration(msg);
-                let sv2_frame = OutboundFrame::from_message(message).map_err(JDCError::shutdown)?;
+                let sv2_frame =
+                    OutboundFrame::from_message(message).map_err(JDCError::stop_mining)?;
                 self.job_declarator_io
                     .jds_sender
                     .send(sv2_frame)
@@ -375,7 +376,7 @@ impl JobDeclarator {
                     .await
                     .map_err(|e| {
                         error!(error=?e, "Failed to send Job declaration message to channel manager.");
-                        JDCError::shutdown(JDCErrorKind::ChannelErrorSender)
+                        JDCError::stop_mining(JDCErrorKind::ChannelErrorSender)
                     })?;
             }
             _ => {

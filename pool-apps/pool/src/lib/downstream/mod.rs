@@ -101,7 +101,7 @@ impl Downstream {
                     current.has_same_coinbase_outputs_as(payout_mode, pool_reward_script)
                 })
             })
-            .map_err(PoolError::shutdown)
+            .map_err(PoolError::stop_mining)
     }
 
     fn handle_error_action(
@@ -113,7 +113,7 @@ impl Downstream {
         if cancellation_token.is_cancelled() {
             debug!(
                 error_kind = ?e.kind,
-                "{context} returned an error after shutdown was requested"
+                "{context} returned an error after it was told to stop"
             );
             return LoopControl::Continue;
         }
@@ -135,7 +135,7 @@ impl Downstream {
                 self.downstream_connection_token.cancel();
                 LoopControl::Break
             }
-            Action::Shutdown => {
+            Action::StopMining => {
                 warn!(
                     downstream_id = self.downstream_id,
                     error_kind = ?e.kind,
@@ -280,7 +280,7 @@ impl Downstream {
                 tokio::select! {
                     biased;
                     _ = cancellation_token.cancelled() => {
-                        debug!("Downstream {downstream_id}: received shutdown signal");
+                        debug!("Downstream {downstream_id}: received stop signal");
                         break;
                     }
                     received = self.downstream_io.downstream_receiver.recv() => {
@@ -366,7 +366,7 @@ impl Downstream {
         };
 
         let message = AnyMessageOwned::Mining(msg);
-        let std_frame = OutboundFrame::from_message(message).map_err(PoolError::shutdown)?;
+        let std_frame = OutboundFrame::from_message(message).map_err(PoolError::stop_mining)?;
 
         self.downstream_io
             .downstream_sender
@@ -396,7 +396,7 @@ impl Downstream {
                 let negotiated_extensions = self
                     .negotiated_extensions
                     .get()
-                    .map_err(PoolError::shutdown)?;
+                    .map_err(PoolError::stop_mining)?;
                 let (any_message, tlv_fields) = parse_message_frame_with_tlvs(
                     header,
                     sv2_frame.payload(),
@@ -422,7 +422,7 @@ impl Downstream {
                     .await
                     .map_err(|e| {
                         error!(?e, "Failed to send mining message to channel manager.");
-                        PoolError::shutdown(e)
+                        PoolError::stop_mining(e)
                     })?;
             }
             MessageType::Extensions => {

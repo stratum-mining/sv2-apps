@@ -47,7 +47,7 @@ impl HandleCommonMessagesFromServerOwnedAsync for Sv2Tp {
             "Received ChannelEndpointChanged with channel id: {}",
             msg.channel_id
         );
-        Err(PoolError::shutdown(PoolErrorKind::ChangeEndpoint))
+        Err(PoolError::stop_mining(PoolErrorKind::ChangeEndpoint))
     }
 
     async fn handle_reconnect(
@@ -70,6 +70,6 @@ impl HandleCommonMessagesFromServerOwnedAsync for Sv2Tp {
             "Received `SetupConnectionError` from TP with error code {}",
             msg.error_code.as_str()
         );
-        Err(PoolError::shutdown(PoolErrorKind::SetupConnectionError))
+        Err(PoolError::stop_mining(PoolErrorKind::SetupConnectionError))
     }
 }

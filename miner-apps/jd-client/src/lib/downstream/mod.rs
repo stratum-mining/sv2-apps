@@ -103,7 +103,7 @@ impl Downstream {
             debug!(
                 downstream_id = self.downstream_id,
                 error_kind = ?e.kind,
-                "{context} returned an error after shutdown was requested"
+                "{context} returned an error after it was told to stop"
             );
             return LoopControl::Continue;
         }
@@ -135,7 +135,7 @@ impl Downstream {
                 self.downstream_cancellation_token.cancel();
                 LoopControl::Break
             }
-            Action::Shutdown => {
+            Action::StopMining => {
                 warn!(
                     downstream_id = self.downstream_id,
                     error_kind = ?e.kind,
@@ -288,7 +288,7 @@ impl Downstream {
                 tokio::select! {
                     biased;
                     _ = cancellation_token.cancelled() => {
-                        debug!("Downstream {downstream_id}: received shutdown signal");
+                        debug!("Downstream {downstream_id}: received stop signal");
                         break;
                     }
                     _ = fallback_token.cancelled() => {
@@ -387,7 +387,7 @@ impl Downstream {
         };
 
         let message = AnyMessageOwned::Mining(message);
-        let sv2_frame = OutboundFrame::from_message(message).map_err(JDCError::shutdown)?;
+        let sv2_frame = OutboundFrame::from_message(message).map_err(JDCError::stop_mining)?;
 
         self.downstream_io
             .downstream_sender
@@ -414,7 +414,7 @@ impl Downstream {
         let negotiated_extensions = self
             .negotiated_extensions
             .get()
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
         let (any_message, tlv_fields) =
             parse_message_frame_with_tlvs(header, payload, &negotiated_extensions)
                 .map_err(|error| JDCError::disconnect(error, self.downstream_id))?;
@@ -426,7 +426,7 @@ impl Downstream {
                     .await
                     .map_err(|e| {
                         error!(?e, "Failed to send mining message to channel manager.");
-                        JDCError::shutdown(JDCErrorKind::ChannelErrorSender)
+                        JDCError::stop_mining(JDCErrorKind::ChannelErrorSender)
                     })?;
             }
             AnyMessageOwned::Extensions(message) => {

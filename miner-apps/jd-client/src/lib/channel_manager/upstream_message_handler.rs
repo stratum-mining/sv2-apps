@@ -44,7 +44,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
     ) -> Result<Vec<u16>, Self::Error> {
         self.negotiated_extensions
             .with(|data| data.clone())
-            .map_err(JDCError::shutdown)
+            .map_err(JDCError::stop_mining)
     }
 
     // Handles an unexpected `OpenStandardMiningChannelSuccess` message from the upstream.
@@ -123,14 +123,14 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         let no_downstream_waiting = self
             .pending_downstream_requests
             .with(|pending| pending.is_empty())
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
         if no_downstream_waiting {
             self.upstream_state.set(UpstreamState::NoChannel);
             let close_channel =
                 create_close_channel_msg(msg.channel_id, "downstream not available");
             let close_channel = MiningOwned::CloseChannel(close_channel);
             let sv2_frame = OutboundFrame::from_message(AnyMessageOwned::Mining(close_channel))
-                .map_err(JDCError::shutdown)?;
+                .map_err(JDCError::stop_mining)?;
             self.channel_manager_io
                 .upstream_sender
                 .send(sv2_frame)
@@ -181,7 +181,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
             JDCError::fallback(e)
         })?;
 
-        let pool_tag_string = self.pool_tag_string.get().map_err(JDCError::shutdown)?;
+        let pool_tag_string = self.pool_tag_string.get().map_err(JDCError::stop_mining)?;
         let job_factory =
             JobFactory::new(true, pool_tag_string, Some(self.miner_tag_string.clone()));
         let extranonce_prefix = ExtranoncePrefix::from_wire(msg.extranonce_prefix.to_owned_bytes())
@@ -218,7 +218,11 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
             return Err(JDCError::fallback(JDCErrorKind::ExtranonceSizeTooLarge));
         }
 
-        if let Some(prevhash) = self.last_new_prev_hash.get().map_err(JDCError::shutdown)? {
+        if let Some(prevhash) = self
+            .last_new_prev_hash
+            .get()
+            .map_err(JDCError::stop_mining)?
+        {
             // downstream channels already work on this `prev_hash`
             extranonce_allocator.set_prev_hash(prevhash.prev_hash.clone());
             _ = extended_channel.on_chain_tip_update(prevhash.into());
@@ -227,19 +231,19 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
 
         self.extranonce_allocator
             .set(extranonce_allocator)
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
         self.upstream_channel
             .set(Some(extended_channel))
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
         self.job_factory
             .set(Some(job_factory))
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
         self.upstream_state.set(UpstreamState::Connected);
 
         let template = self
             .last_future_template
             .get()
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
         self.downstream.try_for_each(|_, downstream| {
             // the outer Result is the lock guard, the inner one is the group channel rejecting a
             // `full_extranonce_size` that would overflow the coinbase scriptSig budget, which the
@@ -247,8 +251,8 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
             downstream
                 .group_channel
                 .with(|group_channel| group_channel.set_full_extranonce_size(full_extranonce_size))
-                .map_err(JDCError::shutdown)?
-                .map_err(JDCError::shutdown)
+                .map_err(JDCError::stop_mining)?
+                .map_err(JDCError::stop_mining)
         })?;
 
         info!("Extended mining channel successfully initialized");
@@ -274,7 +278,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                 let set_custom_job = MiningOwned::SetCustomMiningJob(custom_job);
                 let sv2_frame =
                     OutboundFrame::from_message(AnyMessageOwned::Mining(set_custom_job))
-                        .map_err(JDCError::shutdown)?;
+                        .map_err(JDCError::stop_mining)?;
                 self.channel_manager_io
                     .upstream_sender
                     .send(sv2_frame)
@@ -286,7 +290,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
             let pending_downstreams = self
                 .pending_downstream_requests
                 .with(std::mem::take)
-                .map_err(JDCError::shutdown)?;
+                .map_err(JDCError::stop_mining)?;
 
             // Each request belongs to its own downstream, so one that fails for its downstream
             // alone, such as a downstream that disconnected while waiting, costs that downstream
@@ -440,15 +444,17 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                         }
                     };
                     // downstream channels already work on this `prev_hash`
-                    if let Some(prev_hash) =
-                        self.last_new_prev_hash.get().map_err(JDCError::shutdown)?
+                    if let Some(prev_hash) = self
+                        .last_new_prev_hash
+                        .get()
+                        .map_err(JDCError::stop_mining)?
                     {
                         extranonce_allocator.set_prev_hash(prev_hash.prev_hash);
                     }
 
                     self.extranonce_allocator
                         .set(extranonce_allocator)
-                        .map_err(JDCError::shutdown)?;
+                        .map_err(JDCError::stop_mining)?;
 
                     self.downstream.for_each(|downstream_id, downstream| {
                         downstream.standard_channels.for_each_mut(
@@ -459,13 +465,13 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                                 Ok(Ok(prefix)) => {
                                     let prefix_bytes = prefix.as_bytes().to_vec();
                                     if let Err(e) = standard_channel.set_extranonce_prefix(prefix) {
-                                        messages_results.push(Err(JDCError::shutdown(e)));
+                                        messages_results.push(Err(JDCError::stop_mining(e)));
                                         return;
                                     }
                                     let extranonce_prefix = match prefix_bytes.try_into() {
                                         Ok(p) => p,
                                         Err(e) => {
-                                            messages_results.push(Err(JDCError::shutdown(e)));
+                                            messages_results.push(Err(JDCError::stop_mining(e)));
                                             return;
                                         }
                                     };
@@ -485,7 +491,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                                         .push(Err(JDCError::disconnect(e, downstream_id)));
                                 }
                                 Err(e) => {
-                                    messages_results.push(Err(JDCError::shutdown(e)));
+                                    messages_results.push(Err(JDCError::stop_mining(e)));
                                 }
                             },
                         );
@@ -500,14 +506,14 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                                 Ok(Ok(prefix)) => {
                                     let prefix_bytes = prefix.as_bytes().to_vec();
                                     if let Err(e) = extended_channel.set_extranonce_prefix(prefix) {
-                                        messages_results.push(Err(JDCError::shutdown(e)));
+                                        messages_results.push(Err(JDCError::stop_mining(e)));
                                         return;
                                     }
 
                                     let extranonce_prefix = match prefix_bytes.try_into() {
                                         Ok(p) => p,
                                         Err(e) => {
-                                            messages_results.push(Err(JDCError::shutdown(e)));
+                                            messages_results.push(Err(JDCError::stop_mining(e)));
                                             return;
                                         }
                                     };
@@ -527,7 +533,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                                         .push(Err(JDCError::disconnect(e, downstream_id)));
                                 }
                                 Err(e) => {
-                                    messages_results.push(Err(JDCError::shutdown(e)));
+                                    messages_results.push(Err(JDCError::stop_mining(e)));
                                 }
                             },
                         );
@@ -535,7 +541,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                 }
                 Ok(())
             })
-            .map_err(JDCError::shutdown)??;
+            .map_err(JDCError::stop_mining)??;
 
         for message in messages_results.into_iter().flatten() {
             // A send can only fail if the receiver side of the channel is closed.
@@ -566,7 +572,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                     );
                 }
             })
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
 
         Ok(())
     }
@@ -587,7 +593,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                     upstream_channel.on_share_rejection(error_code);
                 }
             })
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
 
         Ok(())
     }
@@ -650,7 +656,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         let Some((mut job, set_custom_job)) = self
             .custom_jobs
             .with(|jobs| jobs.proposal_answered(msg.request_id, msg.channel_id))
-            .map_err(JDCError::shutdown)?
+            .map_err(JDCError::stop_mining)?
             .into_proposed("SetCustomMiningJob.Success", msg.request_id, msg.channel_id)?
         else {
             return Ok(());
@@ -662,7 +668,10 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
             .cached_shares
             .remove(&template_id)
             .map(|(_, shares)| shares);
-        let prev_hash = self.last_new_prev_hash.get().map_err(JDCError::shutdown)?;
+        let prev_hash = self
+            .last_new_prev_hash
+            .get()
+            .map_err(JDCError::stop_mining)?;
 
         self.upstream_channel
             .with(|upstream_channel| -> Result<(), Self::Error> {
@@ -706,14 +715,14 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                 }
                 Ok(())
             })
-            .map_err(JDCError::shutdown)??;
+            .map_err(JDCError::stop_mining)??;
 
         job.stage = CustomJobStage::Acknowledged {
             upstream_job_id: job_id,
         };
         self.custom_jobs
             .with(|jobs| jobs.insert(job))
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
 
         // The result can be safely ignored. A send failure usually means the channel
         // endpoint has been dropped (e.g., during disconnect or shutdown).
@@ -746,7 +755,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         let Some((rejected, _)) = self
             .custom_jobs
             .with(|jobs| jobs.proposal_answered(msg.request_id, msg.channel_id))
-            .map_err(JDCError::shutdown)?
+            .map_err(JDCError::stop_mining)?
             .into_proposed("SetCustomMiningJob.Error", msg.request_id, msg.channel_id)?
         else {
             return Ok(());
@@ -794,7 +803,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                 }
                 Ok(())
             })
-            .map_err(JDCError::shutdown)??;
+            .map_err(JDCError::stop_mining)??;
         Ok(())
     }
 

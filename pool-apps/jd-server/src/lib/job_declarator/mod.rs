@@ -180,8 +180,8 @@ impl JobDeclarator {
                 self.cleanup_downstream(downstream_id);
                 LoopControl::Continue
             }
-            error::Action::Shutdown => {
-                warn!(error_kind = ?e.kind, "{context} requested shutdown");
+            error::Action::StopMining => {
+                warn!(error_kind = ?e.kind, "{context} requested to stop mining");
                 cancellation_token.cancel();
                 LoopControl::Break
             }
@@ -202,7 +202,7 @@ impl JobDeclarator {
     ) -> JDSResult<(), error::JobDeclarator> {
         info!("Starting downstream server at {listening_address}");
         let (static_public_key, certificate) =
-            credentials.check().await.map_err(JDSError::shutdown)?;
+            credentials.check().await.map_err(JDSError::stop_mining)?;
         info!(
             static_public_key = %static_public_key,
             not_valid_after = certificate.not_valid_after(),
@@ -214,7 +214,7 @@ impl JobDeclarator {
                 error!(error = ?e, "Failed to bind downstream server at {listening_address}");
                 e
             })
-            .map_err(JDSError::shutdown)?;
+            .map_err(JDSError::stop_mining)?;
 
         let task_manager_clone = task_manager.clone();
         let cancellation_token_clone = cancellation_token.clone();
@@ -249,7 +249,7 @@ impl JobDeclarator {
                                             }
                                         }
                                         _ = cancellation_token_inner.cancelled() => {
-                                            info!("Shutdown received during handshake, dropping connection");
+                                            info!("Stop signal received during handshake, dropping connection");
                                             return;
                                         }
                                     };
@@ -390,7 +390,7 @@ impl JobDeclarator {
         );
     }
 
-    /// Dispatches what the fan-in channel delivered: a single JDP message, or a shutdown error
+    /// Dispatches what the fan-in channel delivered: a single JDP message, or a stop-mining error
     /// once the channel is closed.
     async fn handle_message_from_downstream(
         &mut self,
@@ -400,7 +400,7 @@ impl JobDeclarator {
             Ok(msg) => msg,
             Err(e) => {
                 error!("Error receiving message: {:?}", e);
-                return Err(error::JDSError::shutdown(e));
+                return Err(error::JDSError::stop_mining(e));
             }
         };
         self.message_received_at = received_at;
