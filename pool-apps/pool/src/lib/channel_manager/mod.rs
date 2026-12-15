@@ -842,7 +842,10 @@ mod tests {
         network_helpers::ResponderCredentials,
         stratum_core::{
             bitcoin::{Amount, ScriptBuf, consensus::Encodable},
-            mining_sv2::{CloseChannelOwned, SetCustomMiningJobOwned},
+            mining_sv2::{
+                CloseChannelOwned, OpenExtendedMiningChannelOwned, OpenStandardMiningChannelOwned,
+                SetCustomMiningJobOwned,
+            },
             template_distribution_sv2::NewTemplateOwned,
         },
         tp_type::TemplateProviderType,
@@ -901,6 +904,134 @@ mod tests {
             coinbase_tx_locktime: 0,
             merkle_path: vec![].try_into().unwrap(),
         }
+    }
+
+    // A channel manager with downstream 1 registered, whose cached template and prev-hash carry
+    // the given template IDs.
+    async fn channel_manager_with_cached(
+        template: NewTemplateOwned,
+        prev_hash_template_id: u64,
+    ) -> ChannelManager {
+        let (tp_sender, _) = unbounded();
+        let (_, tp_receiver) = unbounded();
+        let (_, downstream_receiver) = unbounded();
+        let manager = ChannelManager::new(
+            test_config(),
+            tp_sender,
+            tp_receiver,
+            downstream_receiver,
+            vec![],
+            None,
+        )
+        .await
+        .unwrap();
+        manager.last_future_template.set(Some(template)).unwrap();
+        manager
+            .last_new_prev_hash
+            .set(Some(SetNewPrevHashOwned {
+                template_id: prev_hash_template_id,
+                prev_hash: [0; 32].into(),
+                ntime_start: 1,
+                n_bits: 0x207f_ffff,
+                target: [0xff; 32].into(),
+            }))
+            .unwrap();
+        manager.downstreams.insert(1, Downstream::for_test(1));
+        manager
+    }
+
+    fn open_standard_channel() -> OpenStandardMiningChannelOwned {
+        OpenStandardMiningChannelOwned {
+            request_id: 1,
+            user_identity: "miner".to_string().try_into().unwrap(),
+            nominal_hash_rate: 1_000.0,
+            max_target: [0xff; 32].into(),
+        }
+    }
+
+    fn open_extended_channel() -> OpenExtendedMiningChannelOwned {
+        OpenExtendedMiningChannelOwned {
+            request_id: 1,
+            user_identity: "miner".to_string().try_into().unwrap(),
+            nominal_hash_rate: 1_000.0,
+            max_target: [0xff; 32].into(),
+            min_extranonce_size: 4,
+        }
+    }
+
+    // Until the prev-hash of the latest template arrives, a new connection is dropped.
+    #[tokio::test]
+    async fn connecting_between_template_and_prev_hash_disconnects() {
+        let manager = channel_manager_with_cached(future_template(2), 1).await;
+
+        let error = manager.bootstrap_group_channel(1, 1).unwrap_err();
+        assert!(matches!(error.action, Action::Disconnect(1)), "{error}");
+    }
+
+    // Until the prev-hash of the latest template arrives, opening a channel is refused, and the
+    // downstream stays connected.
+    #[tokio::test]
+    async fn opening_between_template_and_prev_hash_is_refused() {
+        let mut manager = channel_manager_with_cached(future_template(2), 1).await;
+        let (to_downstream, sent_to_downstream) = unbounded();
+        manager
+            .channel_manager_io
+            .downstream_sender
+            .insert(1, to_downstream);
+
+        manager
+            .handle_open_standard_mining_channel(Some(1), open_standard_channel(), None)
+            .await
+            .unwrap();
+        assert_refused(&sent_to_downstream);
+
+        manager
+            .handle_open_extended_mining_channel(Some(1), open_extended_channel(), None)
+            .await
+            .unwrap();
+        assert_refused(&sent_to_downstream);
+
+        let open_channels = manager.downstreams.with(&1, |downstream| {
+            downstream.standard_channels.len() + downstream.extended_channels.len()
+        });
+        assert_eq!(open_channels, Some(0));
+    }
+
+    // Asserts that the refusal is the only message the downstream was sent.
+    fn assert_refused(sent_to_downstream: &Receiver<DownstreamMessage>) {
+        let (message, _) = sent_to_downstream.try_recv().unwrap();
+        let MiningOwned::OpenMiningChannelError(refusal) = message else {
+            panic!("expected OpenMiningChannel.Error, got {message}");
+        };
+        assert_eq!(refusal.request_id, 1);
+        assert_eq!(refusal.error_code.as_str(), "template-not-ready");
+        assert!(sent_to_downstream.is_empty());
+    }
+
+    #[tokio::test]
+    async fn setup_succeeds_when_template_and_prev_hash_match() {
+        let mut manager = channel_manager_with_cached(future_template(2), 2).await;
+
+        manager.bootstrap_group_channel(1, 1).unwrap();
+        manager
+            .handle_open_standard_mining_channel(Some(1), open_standard_channel(), None)
+            .await
+            .unwrap();
+        manager
+            .handle_open_extended_mining_channel(Some(1), open_extended_channel(), None)
+            .await
+            .unwrap();
+    }
+
+    // A template no channel can be built from would fail every downstream alike.
+    #[tokio::test]
+    async fn unusable_template_shuts_down() {
+        let mut template = future_template(2);
+        template.coinbase_prefix = vec![0; 100].try_into().unwrap();
+        let manager = channel_manager_with_cached(template, 2).await;
+
+        let error = manager.bootstrap_group_channel(1, 1).unwrap_err();
+        assert!(matches!(error.action, Action::Shutdown), "{error}");
     }
 
     // Starts a channel manager with no JDS that has taken a SetCustomMiningJob from downstream 1
