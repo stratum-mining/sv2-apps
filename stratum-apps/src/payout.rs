@@ -130,7 +130,7 @@ impl PayoutMode {
             return Ok(());
         };
 
-        let total_spendable_sats = outputs
+        let total_spendable_sats: u64 = outputs
             .iter()
             .filter(|output| !output.script_pubkey.is_op_return())
             .map(|output| output.value.to_sat())
@@ -146,7 +146,8 @@ impl PayoutMode {
             .map(|output| output.value.to_sat())
             .sum();
         if matches!(self, Self::LegacySolo { .. }) {
-            let expected_miner_sats = self.expected_legacy_solo_miner_sats(total_spendable_sats);
+            let expected_miner_sats =
+                (total_spendable_sats * MIN_LEGACY_SOLO_PAYOUT_PERCENTAGE as u64).div_ceil(100);
             if actual_miner_sats < expected_miner_sats {
                 return Err(PayoutValidationError::PayoutMismatch {
                     address: self
@@ -245,10 +246,6 @@ impl PayoutMode {
             Self::FullDonation => 0,
         }
     }
-
-    fn expected_legacy_solo_miner_sats(&self, total_spendable_sats: u64) -> u64 {
-        (total_spendable_sats * MIN_LEGACY_SOLO_PAYOUT_PERCENTAGE as u64).div_ceil(100)
-    }
 }
 
 impl TryFrom<&str> for PayoutMode {
@@ -259,7 +256,9 @@ impl TryFrom<&str> for PayoutMode {
             return Err(PayoutModeError::NoPayoutMode(user_identity.to_string()));
         }
 
-        let addr = address_part_from_user_identity(user_identity);
+        let addr = user_identity
+            .split_once('.')
+            .map_or(user_identity, |(address, _)| address);
 
         if let Ok(script) = script_from_address(addr) {
             return Ok(Self::LegacySolo {
@@ -455,13 +454,6 @@ fn script_from_address(address: &str) -> Result<CoinbaseRewardScript, PayoutMode
             error: e.to_string(),
         }
     })
-}
-
-fn address_part_from_user_identity(user_identity: &str) -> &str {
-    user_identity
-        .split_once('.')
-        .map(|(address, _)| address)
-        .unwrap_or(user_identity)
 }
 
 #[cfg(test)]
