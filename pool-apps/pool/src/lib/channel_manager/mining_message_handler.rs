@@ -313,7 +313,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                 let template_id = last_future_template.template_id;
 
                 standard_channel
-                    .on_new_template(last_future_template, coinbase_outputs.clone())
+                    .on_new_template(last_future_template, coinbase_outputs)
                     .map_err(PoolError::shutdown)?;
                 let future_standard_job_id = standard_channel
                     .get_future_job_id_from_template_id(template_id)
@@ -343,7 +343,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                 };
 
                 standard_channel
-                    .on_set_new_prev_hash(last_set_new_prev_hash_tdp.clone())
+                    .on_set_new_prev_hash(last_set_new_prev_hash_tdp)
                     .map_err(PoolError::shutdown)?;
 
                 messages.push(
@@ -359,7 +359,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                     .insert(channel_id, standard_channel);
                 downstream
                     .payout_mode
-                    .set(Some(payout_mode.clone()))
+                    .set(Some(payout_mode))
                     .map_err(PoolError::shutdown)?;
                 if !downstream.requires_standard_jobs.load(Ordering::SeqCst) {
                     downstream
