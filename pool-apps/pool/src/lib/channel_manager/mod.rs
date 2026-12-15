@@ -862,11 +862,9 @@ mod tests {
         sent_to_downstream: Receiver<DownstreamMessage>,
     }
 
-    // Starts a channel manager with no JDS that has taken a SetCustomMiningJob from downstream 1
-    // off its queue, and waits to answer it because the downstream's queue is full.
-    async fn channel_manager_waiting_to_answer() -> Running {
+    fn test_config() -> PoolConfig {
         let key = "9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72";
-        let config = PoolConfig::new(
+        PoolConfig::new(
             ConnectionConfig::new("127.0.0.1:0".parse().unwrap(), "test-pool".to_string()),
             TemplateProviderType::Sv2Tp {
                 address: "127.0.0.1:0".to_string(),
@@ -886,7 +884,28 @@ mod tests {
             None,
             None,
             None,
-        );
+        )
+    }
+
+    fn future_template(template_id: u64) -> NewTemplateOwned {
+        NewTemplateOwned {
+            template_id,
+            future_template: true,
+            version: 536_870_912,
+            coinbase_tx_version: 2,
+            coinbase_prefix: vec![82, 0].try_into().unwrap(),
+            coinbase_tx_input_sequence: u32::MAX,
+            coinbase_tx_value_remaining: 5_000_000_000,
+            coinbase_tx_outputs_count: 0,
+            coinbase_tx_outputs: vec![].try_into().unwrap(),
+            coinbase_tx_locktime: 0,
+            merkle_path: vec![].try_into().unwrap(),
+        }
+    }
+
+    // Starts a channel manager with no JDS that has taken a SetCustomMiningJob from downstream 1
+    // off its queue, and waits to answer it because the downstream's queue is full.
+    async fn channel_manager_waiting_to_answer() -> Running {
         let coinbase_outputs = vec![TxOut {
             value: Amount::ZERO,
             script_pubkey: ScriptBuf::new(),
@@ -899,7 +918,7 @@ mod tests {
         let (from_template_provider, tp_receiver) = unbounded();
         let (from_downstreams, downstream_receiver) = unbounded();
         let manager = ChannelManager::new(
-            config,
+            test_config(),
             tp_sender,
             tp_receiver,
             downstream_receiver,
@@ -1003,19 +1022,7 @@ mod tests {
     #[tokio::test]
     async fn loop_finishes_a_waiting_handler_when_the_other_channel_is_ready() {
         let running = channel_manager_waiting_to_answer().await;
-        let template = NewTemplateOwned {
-            template_id: 3,
-            future_template: true,
-            version: 536_870_912,
-            coinbase_tx_version: 2,
-            coinbase_prefix: vec![82, 0].try_into().unwrap(),
-            coinbase_tx_input_sequence: u32::MAX,
-            coinbase_tx_value_remaining: 5_000_000_000,
-            coinbase_tx_outputs_count: 0,
-            coinbase_tx_outputs: vec![].try_into().unwrap(),
-            coinbase_tx_locktime: 0,
-            merkle_path: vec![].try_into().unwrap(),
-        };
+        let template = future_template(3);
         running
             .from_template_provider
             .send(TemplateDistributionOwned::NewTemplate(template))
