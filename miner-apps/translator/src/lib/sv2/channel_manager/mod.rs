@@ -18,8 +18,10 @@ use std::{
     time::{Duration, Instant},
 };
 use stratum_apps::{
+    app_state::ReasonCode,
     channel_utils::ReceiverCleanup,
     fallback_coordinator::FallbackCoordinator,
+    mining_run::MiningRun,
     payout::PayoutMode,
     stratum_core::{
         bitcoin::Target,
@@ -44,7 +46,6 @@ use stratum_apps::{
         parsers_sv2::{AnyMessageOwned, MiningOwned, TlvField, TlvList},
     },
     sync::{SharedLock, SharedMap},
-    task_manager::ChildTaskManager,
     upstream_channel::{MAX_TARGET_GRACE_PERIOD, UpstreamMaxTarget},
     utils::{
         protocol_message_type::{MessageType, protocol_message_type},
@@ -426,10 +427,10 @@ impl ChannelManager {
         &self,
         context: &str,
         e: &TproxyError<error::ChannelManager>,
-        cancellation_token: &CancellationToken,
+        mining_run: &MiningRun,
         fallback_token: &CancellationToken,
     ) -> LoopControl {
-        if cancellation_token.is_cancelled() {
+        if mining_run.is_cancelled() {
             debug!(
                 error_kind = ?e.kind,
                 "{context} returned an error after it was told to stop"
@@ -467,7 +468,7 @@ impl ChannelManager {
                     error_kind = ?e.kind,
                     "{context} requested to stop mining"
                 );
-                cancellation_token.cancel();
+                mining_run.fail(ReasonCode::InternalError, &e.kind);
                 LoopControl::Break
             }
             Action::Disconnect(downstream_id) => {
@@ -560,18 +561,16 @@ impl ChannelManager {
     /// and error reporting.
     ///
     /// # Arguments
-    /// * `cancellation_token` - Stops the component: cancelled when the translator shuts down, and
-    ///   by any component that hits an error it cannot go on from
+    /// * `mining_run` - What the component spawns its tasks on and stops with: it is stopped when
+    ///   the translator shuts down, and by any component that hits an error it cannot go on from
     /// * `fallback_coordinator` - Fallback coordinator
-    /// * `task_manager` - Manager for tracking spawned tasks
     pub async fn run_channel_manager_tasks(
         self: Arc<Self>,
-        cancellation_token: CancellationToken,
+        mining_run: MiningRun,
         fallback_coordinator: FallbackCoordinator,
-        task_manager: ChildTaskManager,
     ) {
         let fallback_token = fallback_coordinator.token();
-        task_manager.spawn(fallback_coordinator.track(async move {
+        mining_run.clone().spawn(fallback_coordinator.track(async move {
             loop {
                 // Each message arm only receives. A handler runs in its arm's body, where a message
                 // on another channel cannot stop it, and shutdown and fallback are looked at again
@@ -580,7 +579,7 @@ impl ChannelManager {
                 // mining run, so whatever a handler awaits has to be bounded.
                 tokio::select! {
                     biased;
-                    _ = cancellation_token.cancelled() => {
+                    _ = mining_run.cancelled() => {
                         info!("ChannelManager: received stop signal");
                         break;
                     }
@@ -593,7 +592,7 @@ impl ChannelManager {
                             if let LoopControl::Break = self.handle_error_action(
                                 "ChannelManager::handle_message_from_upstream",
                                 &e,
-                                &cancellation_token,
+                                &mining_run,
                                 &fallback_token,
                             ) {
                                 break;
@@ -605,7 +604,7 @@ impl ChannelManager {
                             if let LoopControl::Break = self.handle_error_action(
                                 "ChannelManager::handle_message_from_sv1_server",
                                 &e,
-                                &cancellation_token,
+                                &mining_run,
                                 &fallback_token,
                             ) {
                                 break;
@@ -1726,15 +1725,19 @@ impl ChannelManager {
 mod tests {
     use super::*;
     use async_channel::unbounded;
-    use stratum_apps::stratum_core::{
-        binary_sv2::{Seq0255Owned, Str0255Owned, Sv2OptionOwned},
-        bitcoin::Target,
-        channels_sv2::extranonce_manager::ExtranoncePrefix,
-        mining_sv2::{
-            CloseChannelOwned, NewExtendedMiningJobOwned, OpenExtendedMiningChannelOwned,
-            SetExtranoncePrefixOwned, SetGroupChannelOwned, SetNewPrevHashOwned, SetTargetOwned,
-            SubmitSharesExtendedOwned, UpdateChannelErrorOwned, UpdateChannelOwned,
+    use stratum_apps::{
+        stratum_core::{
+            binary_sv2::{Seq0255Owned, Str0255Owned, Sv2OptionOwned},
+            bitcoin::Target,
+            channels_sv2::extranonce_manager::ExtranoncePrefix,
+            mining_sv2::{
+                CloseChannelOwned, NewExtendedMiningJobOwned, OpenExtendedMiningChannelOwned,
+                SetExtranoncePrefixOwned, SetGroupChannelOwned, SetNewPrevHashOwned,
+                SetTargetOwned, SubmitSharesExtendedOwned, UpdateChannelErrorOwned,
+                UpdateChannelOwned,
+            },
         },
+        task_manager::TaskManager,
     };
 
     fn pending_request(
@@ -3971,9 +3974,8 @@ mod tests {
         manager
             .clone()
             .run_channel_manager_tasks(
-                CancellationToken::new(),
+                MiningRun::new(&TaskManager::default()),
                 FallbackCoordinator::new(),
-                ChildTaskManager::default(),
             )
             .await;
 

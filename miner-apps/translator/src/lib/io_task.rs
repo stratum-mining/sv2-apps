@@ -13,7 +13,7 @@ use tracing::{Instrument as _, error, trace, warn};
 #[track_caller]
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_io_tasks(
-    task_manager: ChildTaskManager,
+    task_manager: &ChildTaskManager,
     mut reader: NoiseTcpReadHalf,
     mut writer: NoiseTcpWriteHalf,
     outbound_rx: Receiver<OutboundFrame>,

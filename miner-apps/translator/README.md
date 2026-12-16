@@ -457,12 +457,13 @@ cannot be bound.
 
 - With no upstream configured, tProxy runs without mining: its SV1 port stays closed and it connects
   to nothing.
-- An error tProxy cannot go on from, such as an SV1 port that cannot be opened, ends mining on the
-  current upstream connection the way a fallback does. Every SV1 miner is disconnected, the upstream
-  is treated as one that dropped, and tProxy goes through the configured upstreams again. It does
-  so no sooner than 10 seconds after the attempt that ended on the error started.
+- An error tProxy cannot go on from ends mining on the current upstream connection the way a
+  fallback does. Every SV1 miner is disconnected, the upstream is treated as one that dropped, and
+  tProxy goes through the configured upstreams again. It does so no sooner than 10 seconds after
+  the attempt that ended on the error started. An SV1 port that cannot be opened ends mining in the
+  same way, but does not count against the upstream.
 - The monitoring API, when an address is configured for it, answers the whole time. While tProxy is
-  not connected to an upstream it reports no channels and no miners.
+  not connected to an upstream it reports no channels and no miners, and `/api/v1/state` says why.
 
 ### **Trust Model**
 

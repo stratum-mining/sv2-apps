@@ -12,7 +12,7 @@ use integration_tests_sv2::{
 };
 use stratum_apps::{
     config_helpers::CoinbaseRewardScript,
-    monitoring::{HealthResponse, ServerChannelsResponse, Sv1ClientsResponse, routes},
+    monitoring::{HealthResponse, ReasonCode, ServerChannelsResponse, Sv1ClientsResponse, routes},
     stratum_core::{
         bitcoin::{Amount, TxOut, consensus::serialize},
         mining_sv2::*,
@@ -3347,6 +3347,9 @@ async fn translator_monitoring_api_answers_while_the_upstream_comes_and_goes() {
         health.status, "ok",
         "the monitoring API answers while the upstream is down"
     );
+    monitoring
+        .wait_for_state(|state| state.reason == Some(ReasonCode::NoServerAvailable))
+        .await;
     wait_for_sv1_port(
         tproxy_addr,
         false,
@@ -3362,6 +3365,7 @@ async fn translator_monitoring_api_answers_while_the_upstream_comes_and_goes() {
         health.status, "ok",
         "the monitoring API answers while the upstream is connected"
     );
+    monitoring.wait_for_state(|state| state.ready).await;
 
     drop(upstream);
     wait_for_sv1_port(
@@ -3375,6 +3379,9 @@ async fn translator_monitoring_api_answers_while_the_upstream_comes_and_goes() {
         health.status, "ok",
         "the monitoring API answers once the upstream dropped"
     );
+    monitoring
+        .wait_for_state(|state| state.reason == Some(ReasonCode::NoServerAvailable))
+        .await;
 
     translator.shutdown().await;
 }
@@ -3395,6 +3402,9 @@ async fn translator_runs_without_mining_when_no_upstream_is_configured() {
         health.status, "ok",
         "the monitoring API answers with no upstream configured"
     );
+    monitoring
+        .wait_for_state(|state| state.reason == Some(ReasonCode::NotConfigured))
+        .await;
     let channels: ServerChannelsResponse = monitoring.fetch_typed(routes::SERVER_CHANNELS).await;
     assert_eq!(channels.total_extended + channels.total_standard, 0);
     let miners: Sv1ClientsResponse = monitoring.fetch_typed(routes::SV1_CLIENTS).await;
@@ -3415,16 +3425,18 @@ async fn translator_serves_miners_once_its_sv1_address_is_free() {
     start_tracing();
 
     let upstream_addr = get_available_address();
-    let (translator, tproxy_addr, _) = start_sv2_translator_with_user_identities(
+    let (translator, tproxy_addr, monitoring_addr) = start_sv2_translator_with_user_identities(
         &[(upstream_addr, "user_identity".to_string())],
         false,
         vec![],
         vec![],
         None,
-        false,
+        true,
         Some(INITIAL_UPSTREAM_BACKOFF),
     )
     .await;
+    let monitoring =
+        MonitoringApi::builder(monitoring_addr.expect("monitoring is enabled")).build();
     let taken = TcpListener::bind(tproxy_addr)
         .await
         .expect("the SV1 address is free");
@@ -3432,6 +3444,9 @@ async fn translator_serves_miners_once_its_sv1_address_is_free() {
 
     // tProxy connects, cannot open its SV1 port, and leaves the upstream.
     upstream.wait_for_close(0).await;
+    monitoring
+        .wait_for_state(|state| state.reason == Some(ReasonCode::ListenerFailed))
+        .await;
 
     drop(taken);
     upstream.wait_for_held_connection(1).await;

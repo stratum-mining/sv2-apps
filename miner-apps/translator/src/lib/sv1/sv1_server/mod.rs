@@ -43,8 +43,10 @@ use std::{
 #[cfg(feature = "monitoring")]
 use stratum_apps::monitoring::{MinerTelemetry, MinerTelemetryStatus};
 use stratum_apps::{
+    app_state::ReasonCode,
     channel_utils::ReceiverCleanup,
     fallback_coordinator::FallbackCoordinator,
+    mining_run::MiningRun,
     network_helpers::sv1_connection::ConnectionSV1,
     stratum_core::{
         binary_sv2::Str0255Owned,
@@ -71,7 +73,6 @@ use stratum_apps::{
         },
     },
     sync::{SharedLock, SharedMap},
-    task_manager::ChildTaskManager,
     utils::types::{ChannelId, DownstreamId, Hashrate, RequestId, SharesPerMinute},
 };
 use tokio::net::TcpListener;
@@ -268,10 +269,10 @@ impl Sv1Server {
         &self,
         context: &str,
         e: &TproxyError<error::Sv1Server>,
-        cancellation_token: &CancellationToken,
+        mining_run: &MiningRun,
         fallback_token: &CancellationToken,
     ) -> LoopControl {
-        if cancellation_token.is_cancelled() {
+        if mining_run.is_cancelled() {
             debug!(
                 error_kind = ?e.kind,
                 "{context} returned an error after it was told to stop"
@@ -310,7 +311,7 @@ impl Sv1Server {
                             error_kind = ?cleanup_error.kind,
                             "failed to clean up disconnected downstream; stopping mining"
                         );
-                        cancellation_token.cancel();
+                        mining_run.fail(ReasonCode::InternalError, &cleanup_error.kind);
                         LoopControl::Break
                     }
                 }
@@ -329,7 +330,7 @@ impl Sv1Server {
                     error_kind = ?e.kind,
                     "{context} requested to stop mining"
                 );
-                cancellation_token.cancel();
+                mining_run.fail(ReasonCode::InternalError, &e.kind);
                 LoopControl::Break
             }
         }
@@ -490,19 +491,17 @@ impl Sv1Server {
     /// The server will continue running until a stop signal is received.
     ///
     /// # Arguments
-    /// * `cancellation_token` - Stops the component: cancelled when the translator shuts down, and
-    ///   by any component that hits an error it cannot go on from
+    /// * `mining_run` - What the component spawns its tasks on and stops with: it is stopped when
+    ///   the translator shuts down, and by any component that hits an error it cannot go on from
     /// * `fallback_coordinator` - Fallback coordinator
-    /// * `task_manager` - Manager for spawned async tasks
     ///
     /// # Returns
     /// * `Ok(())` - Server shut down gracefully
     /// * `Err(TproxyError)` - Server encountered an error
     pub async fn start(
         self: Arc<Self>,
-        cancellation_token: CancellationToken,
+        mining_run: MiningRun,
         fallback_coordinator: FallbackCoordinator,
-        task_manager: ChildTaskManager,
     ) -> TproxyResult<(), error::Sv1Server> {
         info!("Starting SV1 server on {}", self.listener_addr);
 
@@ -526,7 +525,6 @@ impl Sv1Server {
 
         info!("Translator Proxy: listening on {}", self.listener_addr);
 
-        let task_manager_clone = task_manager.clone();
         let vardiff_enabled = self.config.downstream_difficulty_config.enable_vardiff;
         let keepalive_enabled = self
             .config
@@ -534,7 +532,7 @@ impl Sv1Server {
             .job_keepalive_interval_secs
             > 0;
         let fallback_token = fallback_coordinator.token();
-        task_manager_clone.spawn(fallback_coordinator.clone().track(async move {
+        mining_run.clone().spawn(fallback_coordinator.clone().track(async move {
             tokio::pin!(vardiff_future);
             tokio::pin!(keepalive_future);
             // Set after a failed accept() to pause accepting until this instant, while the other
@@ -549,7 +547,7 @@ impl Sv1Server {
                 tokio::select! {
                     biased;
                     // Handle stop signal
-                    _ = cancellation_token.cancelled() => {
+                    _ = mining_run.cancelled() => {
                         debug!("SV1 Server: received stop signal. Exiting.");
                         self.cleanup();
                         break;
@@ -568,7 +566,7 @@ impl Sv1Server {
                         match result {
                             Ok((stream, addr)) => {
                                 info!("New SV1 downstream connection from {}", addr);
-                                let connection_token = cancellation_token.child_token();
+                                let connection_token = mining_run.child_token();
                                 let connection = ConnectionSV1::new(
                                     stream,
                                     connection_token.clone(),
@@ -596,12 +594,11 @@ impl Sv1Server {
                                 info!("Downstream {} registered successfully (channel will be opened after first message)", downstream_id);
 
                                 let sv1_server = self.clone();
-                                let disconnect_cancellation_token = cancellation_token.clone();
+                                let disconnect_mining_run = mining_run.clone();
                                 Downstream::start(
                                     downstream,
-                                    cancellation_token.clone(),
+                                    mining_run.clone(),
                                     fallback_coordinator.clone(),
-                                    task_manager.clone(),
                                     move || async move {
                                         // Cleanup only ever fails with `StopMining` (poisoned
                                         // lock), so honour it.
@@ -614,7 +611,8 @@ impl Sv1Server {
                                                 error_kind = ?e.kind,
                                                 "failed to clean up disconnected downstream; stopping mining"
                                             );
-                                            disconnect_cancellation_token.cancel();
+                                            disconnect_mining_run
+                                                .fail(ReasonCode::InternalError, &e.kind);
                                         }
                                     },
                                 );
@@ -634,7 +632,7 @@ impl Sv1Server {
                             if let LoopControl::Break = self.handle_error_action(
                                 "Sv1Server::handle_message_from_downstream",
                                 &e,
-                                &cancellation_token,
+                                &mining_run,
                                 &fallback_token,
                             ).await {
                                 self.cleanup();
@@ -647,7 +645,7 @@ impl Sv1Server {
                             if let LoopControl::Break = self.handle_error_action(
                                 "Sv1Server::handle_message_from_channel_manager",
                                 &e,
-                                &cancellation_token,
+                                &mining_run,
                                 &fallback_token,
                             ).await {
                                 self.cleanup();
@@ -663,7 +661,7 @@ impl Sv1Server {
                             if let LoopControl::Break = self.handle_error_action(
                                 "Sv1Server::spawn_vardiff_loop",
                                 &e,
-                                &cancellation_token,
+                                &mining_run,
                                 &fallback_token,
                             ).await {
                                 self.cleanup();
@@ -679,7 +677,7 @@ impl Sv1Server {
                             if let LoopControl::Break = self.handle_error_action(
                                 "Sv1Server::spawn_job_keepalive_loop",
                                 &e,
-                                &cancellation_token,
+                                &mining_run,
                                 &fallback_token,
                             ).await {
                                 self.cleanup();
@@ -1899,6 +1897,7 @@ impl Sv1Server {
 mod tests {
     use super::*;
     use crate::utils::OWN_CHANNEL_REQUEST_ID;
+    use stratum_apps::task_manager::TaskManager;
 
     fn set_test_channel_owner(
         server: &Sv1Server,
@@ -3023,14 +3022,14 @@ mod tests {
             MAX_QUEUED_SV1_HANDSHAKE_MESSAGES
         );
 
-        let cancellation_token = CancellationToken::new();
+        let mining_run = MiningRun::new(&TaskManager::default());
         let fallback_token = CancellationToken::new();
         assert_eq!(
             server
                 .handle_error_action(
                     "pre_channel_sv1_message_queue_disconnects_at_limit",
                     &error,
-                    &cancellation_token,
+                    &mining_run,
                     &fallback_token,
                 )
                 .await,
@@ -3093,13 +3092,13 @@ mod tests {
         assert!(matches!(error.action, Action::Disconnect(7)));
         assert!(server.request_id_to_downstream_id.is_empty());
 
-        let cancellation_token = CancellationToken::new();
+        let mining_run = MiningRun::new(&TaskManager::default());
         let fallback_token = CancellationToken::new();
         let control = server
             .handle_error_action(
                 "rejected open request",
                 &error,
-                &cancellation_token,
+                &mining_run,
                 &fallback_token,
             )
             .await;
@@ -4971,7 +4970,7 @@ mod tests {
                     .handle_error_action(
                         "admission test",
                         &error,
-                        &CancellationToken::new(),
+                        &MiningRun::new(&TaskManager::default()),
                         &CancellationToken::new(),
                     )
                     .await;
@@ -5676,9 +5675,8 @@ mod tests {
         server
             .clone()
             .start(
-                CancellationToken::new(),
+                MiningRun::new(&TaskManager::default()),
                 FallbackCoordinator::new(),
-                ChildTaskManager::default(),
             )
             .await
             .unwrap();
