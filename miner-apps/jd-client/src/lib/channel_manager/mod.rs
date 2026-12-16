@@ -786,6 +786,10 @@ pub struct ChannelManager {
     // The `OpenExtendedMiningChannel` JDC last sent upstream: while the upstream state is
     // `Pending`, the open JDC waits for an answer to.
     upstream_open: SharedLock<Option<OpenExtendedMiningChannelOwned>>,
+    // The `max_target` the upstream channel was last asked for, in its open or an `UpdateChannel`,
+    // `None` until that channel opens. Its lock also keeps the `UpdateChannel`s sent upstream in
+    // order (see `send_upstream_channel_update`).
+    upstream_max_target: SharedLock<Option<Target>>,
     // Factory used to create custom mining jobs, when available.
     pub job_factory: SharedLock<Option<JobFactory>>,
     // Mapping of `(downstream_id, channel_id)` -> vardiff controller.
@@ -946,6 +950,7 @@ impl ChannelManager {
             pool_tag_string: SharedLock::new(None),
             pending_downstream_requests: SharedLock::new(VecDeque::new()),
             upstream_open: SharedLock::new(None),
+            upstream_max_target: SharedLock::new(None),
             job_factory: SharedLock::new(None),
             vardiff: SharedMap::new(),
             negotiated_extensions: SharedLock::new(vec![]),
@@ -1407,10 +1412,8 @@ impl ChannelManager {
         Ok(())
     }
 
-    // Removes a downstream entry from the Channel Manager’s state.
-    //
-    // Given a `downstream_id`, this method:
-    // 1. Removes the corresponding downstream from the `downstream` map.
+    // Removes a downstream from the Channel Manager’s state: cancels it, drops its entry and what
+    // JDC keeps for its channels, and tells the upstream (see `send_upstream_channel_update`).
     #[allow(clippy::result_large_err)]
     pub fn remove_downstream(&self, downstream_id: DownstreamId) {
         if let Some((_, downstream)) = self.downstream.remove(&downstream_id) {
@@ -1425,6 +1428,12 @@ impl ChannelManager {
         self.channel_manager_io
             .downstream_sender
             .remove(&downstream_id);
+        // A failed update needs no action here: the send only fails once JDC has lost the upstream,
+        // is falling back or is shutting down, and a poisoned lock fails the next caller that takes
+        // it.
+        if let Err(e) = self.send_upstream_channel_update() {
+            debug!(error_kind = ?e.kind, "UpdateChannel after a downstream left was not sent");
+        }
     }
 
     // Releases what JDC keeps for `downstream`'s channel `channel_id` once the channel closes,
@@ -2221,36 +2230,6 @@ impl ChannelManager {
             }
         }
 
-        if !messages.is_empty() {
-            let (downstream_hashrate, min_target) =
-                upstream_channel_update(self.downstream_channels());
-
-            self.upstream_channel
-                .with(|maybe_upstream_channel| {
-                    if let Some(upstream_channel) = maybe_upstream_channel.as_mut() {
-                        debug!(
-                            "Checking upstream channel {} with hashrate {} and target {:?}",
-                            upstream_channel.get_channel_id(),
-                            upstream_channel.get_nominal_hashrate(),
-                            upstream_channel.get_target()
-                        );
-
-                        upstream_channel.set_nominal_hashrate(downstream_hashrate);
-
-                        info!("Sending update channel message upstream");
-                        messages.push(
-                            MiningOwned::UpdateChannel(UpdateChannelOwned {
-                                channel_id: upstream_channel.get_channel_id(),
-                                nominal_hash_rate: downstream_hashrate,
-                                max_target: min_target.to_le_bytes().into(),
-                            })
-                            .into(),
-                        );
-                    }
-                })
-                .map_err(JDCError::shutdown)?;
-        }
-
         for message in messages {
             // A send can only fail if the receiver side of the channel is closed.
             // Since this is an unbounded channel, it cannot fail due to capacity
@@ -2259,9 +2238,70 @@ impl ChannelManager {
                 tracing::error!("Failed to forward message {e:?}");
             }
         }
+        self.send_upstream_channel_update()?;
 
         info!("Vardiff update cycle complete");
         Ok(())
+    }
+
+    // Sends the upstream an `UpdateChannel` with the total nominal hashrate and the hardest target
+    // of the downstream channels as they are now, as the spec requires of a proxy whenever they
+    // change. Sends nothing while those are the nominal hashrate and `max_target` the upstream was
+    // last asked for, so a caller need not know whether anything changed. Does nothing without an
+    // upstream channel, as in solo mining.
+    //
+    // A downstream can leave on its own task while the channel manager's task changes channels, so
+    // `upstream_max_target` is held from reading the channels to sending: an older state cannot go
+    // out after a newer one. It is taken before the downstream and `upstream_channel` locks, so a
+    // caller must hold neither.
+    //
+    // The upstream sender is unbounded, so sending never waits and works in synchronous code.
+    #[allow(clippy::result_large_err)]
+    fn send_upstream_channel_update(&self) -> JDCResult<(), error::ChannelManager> {
+        self.upstream_max_target
+            .with(|last_max_target| {
+                let Some(last_max_target) = last_max_target.as_mut() else {
+                    return Ok(());
+                };
+                let (nominal_hash_rate, max_target) =
+                    upstream_channel_update(self.downstream_channels());
+                let update = self
+                    .upstream_channel
+                    .with(|upstream_channel| {
+                        let upstream_channel = upstream_channel.as_mut().filter(|channel| {
+                            channel.get_nominal_hashrate() != nominal_hash_rate
+                                || max_target != *last_max_target
+                        });
+                        upstream_channel.map(|upstream_channel| {
+                            upstream_channel.set_nominal_hashrate(nominal_hash_rate);
+                            UpdateChannelOwned {
+                                channel_id: upstream_channel.get_channel_id(),
+                                nominal_hash_rate,
+                                max_target: max_target.to_le_bytes().into(),
+                            }
+                        })
+                    })
+                    .map_err(JDCError::shutdown)?;
+                let Some(update) = update else {
+                    return Ok(());
+                };
+                info!(
+                    channel_id = update.channel_id,
+                    nominal_hash_rate,
+                    %max_target,
+                    "Sending UpdateChannel upstream"
+                );
+                *last_max_target = max_target;
+                let sv2_frame = OutboundFrame::from_message(AnyMessageOwned::Mining(
+                    MiningOwned::UpdateChannel(update),
+                ))
+                .map_err(JDCError::shutdown)?;
+                self.channel_manager_io
+                    .upstream_sender
+                    .try_send(sv2_frame)
+                    .map_err(|_| JDCError::fallback(JDCErrorKind::ChannelErrorSender))
+            })
+            .map_err(JDCError::shutdown)?
     }
 
     // The nominal hashrate and target of every downstream channel, standard and extended.

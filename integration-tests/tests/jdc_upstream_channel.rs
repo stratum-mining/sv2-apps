@@ -6,13 +6,14 @@ use integration_tests_sv2::{
 use std::time::Duration;
 use stratum_apps::{
     stratum_core::{
+        bitcoin::Target,
         codec_sv2::{EncodableFrame, SerializedFrame},
         common_messages_sv2::{
             MESSAGE_TYPE_SETUP_CONNECTION, MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS, Protocol,
         },
         framing_sv2::SV2_FRAME_HEADER_SIZE,
         mining_sv2::{
-            ERROR_CODE_OPEN_MINING_CHANNEL_INVALID_NOMINAL_HASHRATE,
+            CloseChannelOwned, ERROR_CODE_OPEN_MINING_CHANNEL_INVALID_NOMINAL_HASHRATE,
             ERROR_CODE_OPEN_MINING_CHANNEL_MAX_TARGET_OUT_OF_RANGE, MESSAGE_TYPE_CLOSE_CHANNEL,
             MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL,
             MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS,
@@ -543,67 +544,19 @@ async fn jdc_opens_the_channels_queued_behind_a_disconnected_requester() {
 }
 
 // An `UpdateChannel` naming a channel its downstream doesn't have, or one the channel refuses,
-// changes nothing: the downstream gets its `UpdateChannelError`, and the Pool hears nothing of it.
+// changes nothing: the downstream gets its `UpdateChannelError`, and the totals stay the ones the
+// Pool has, so it hears nothing of it.
 #[tokio::test]
 async fn jdc_answers_a_refused_update_channel_only_to_its_downstream() {
     integration_tests_sv2::start_tracing();
     let jdc = JdcWithMocks::start().await;
     jdc.send_chain_tip().await;
     let downstream = jdc.connect_downstream().await;
-    downstream
-        .send(AnyMessageOwned::Mining(
-            MiningOwned::OpenExtendedMiningChannel(OpenExtendedMiningChannelOwned {
-                request_id: 1,
-                user_identity: "mock-downstream".try_into().unwrap(),
-                nominal_hash_rate: 1_000.0,
-                max_target: [0xff; 32].into(),
-                min_extranonce_size: 0,
-            }),
-        ))
-        .await;
-    // JDC asks the Pool for its upstream channel.
-    jdc.pool
-        .wait_for_message_type(0, MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL)
-        .await;
-    let request = loop {
-        match jdc.pool.next_message(0) {
-            Some((_, AnyMessageOwned::Mining(MiningOwned::OpenExtendedMiningChannel(request)))) => {
-                break request;
-            }
-            Some(_) => continue,
-            None => panic!("OpenExtendedMiningChannel left the Pool's queue before it was read"),
-        }
-    };
-    jdc.pool
-        .send(
-            0,
-            AnyMessageOwned::Mining(MiningOwned::OpenExtendedMiningChannelSuccess(
-                OpenExtendedMiningChannelSuccessOwned {
-                    request_id: request.request_id,
-                    channel_id: 9,
-                    target: request.max_target.clone(),
-                    extranonce_size: request.min_extranonce_size,
-                    extranonce_prefix: vec![0; 4]
-                        .try_into()
-                        .expect("extranonce prefix must fit into B032"),
-                    group_channel_id: 1,
-                },
-            )),
-        )
-        .await;
-    downstream
-        .wait_for_message_type(MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS)
-        .await;
-    let channel_id = loop {
-        match downstream.next_message() {
-            Some((
-                _,
-                AnyMessageOwned::Mining(MiningOwned::OpenExtendedMiningChannelSuccess(success)),
-            )) => break success.channel_id,
-            Some(_) => continue,
-            None => panic!("OpenExtendedMiningChannel.Success left the queue before it was read"),
-        }
-    };
+    downstream.send(extended_open(1_000.0)).await;
+    jdc.accept_upstream_open(hard_upstream_target()).await;
+    let channel_id = next_open_success(&downstream).await.channel_id;
+    // The open itself is reported to the Pool, the refused updates below must add nothing to it.
+    jdc.next_update_channel().await;
 
     downstream
         .send(AnyMessageOwned::Mining(MiningOwned::UpdateChannel(
@@ -639,6 +592,98 @@ async fn jdc_answers_a_refused_update_channel_only_to_its_downstream() {
     );
 
     jdc.jdc.shutdown().await;
+}
+
+// JDC tells the Pool every change of its downstream channels: the first open, a second
+// downstream's open, a `CloseChannel` and a downstream disconnecting each send an `UpdateChannel`
+// with the total nominal hashrate and the hardest target of the channels still open, or 0 and the
+// easiest target once none is. A `CloseChannel` naming a channel its downstream doesn't have
+// closes nothing, and the totals stay the ones the Pool has, so it hears nothing of it.
+#[tokio::test]
+async fn jdc_tells_the_pool_when_its_downstream_channels_change() {
+    integration_tests_sv2::start_tracing();
+    let jdc = JdcWithMocks::start().await;
+    jdc.send_chain_tip().await;
+
+    let first = jdc.connect_downstream().await;
+    first.send(extended_open(1_000.0)).await;
+    jdc.accept_upstream_open(hard_upstream_target()).await;
+    let first_channel = next_open_success(&first).await;
+    assert_eq!(
+        jdc.next_update_channel().await,
+        (1_000.0, first_channel.target.to_array())
+    );
+
+    let second = jdc.connect_downstream().await;
+    second.send(extended_open(1_000_000.0)).await;
+    let second_channel = next_open_success(&second).await;
+    assert!(
+        Target::from_le_bytes(second_channel.target.to_array())
+            < Target::from_le_bytes(first_channel.target.to_array()),
+        "the second downstream must get the harder target for this test to show the hardest one"
+    );
+    assert_eq!(
+        jdc.next_update_channel().await,
+        (1_001_000.0, second_channel.target.to_array())
+    );
+
+    // An update for the first, unknown channel would reach the Pool before the second one's.
+    for channel_id in [second_channel.channel_id + 1, second_channel.channel_id] {
+        second
+            .send(AnyMessageOwned::Mining(MiningOwned::CloseChannel(
+                CloseChannelOwned {
+                    channel_id,
+                    reason_code: "".try_into().unwrap(),
+                },
+            )))
+            .await;
+    }
+    assert_eq!(
+        jdc.next_update_channel().await,
+        (1_000.0, first_channel.target.to_array())
+    );
+
+    first.close();
+    assert_eq!(jdc.next_update_channel().await, (0.0, [0xff; 32]));
+
+    jdc.jdc.shutdown().await;
+}
+
+// An `OpenExtendedMiningChannel` with `nominal_hash_rate`, accepting any target.
+fn extended_open(nominal_hash_rate: f32) -> AnyMessageOwned {
+    AnyMessageOwned::Mining(MiningOwned::OpenExtendedMiningChannel(
+        OpenExtendedMiningChannelOwned {
+            request_id: 1,
+            user_identity: "mock-downstream".try_into().unwrap(),
+            nominal_hash_rate,
+            max_target: [0xff; 32].into(),
+            min_extranonce_size: 0,
+        },
+    ))
+}
+
+// 2^200, a target harder than any downstream target in these tests.
+fn hard_upstream_target() -> [u8; 32] {
+    let mut target = [0; 32];
+    target[25] = 1;
+    target
+}
+
+// The `OpenExtendedMiningChannel.Success` JDC answers `downstream` with.
+async fn next_open_success(downstream: &MockClient) -> OpenExtendedMiningChannelSuccessOwned {
+    downstream
+        .wait_for_message_type(MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS)
+        .await;
+    loop {
+        match downstream.next_message() {
+            Some((
+                _,
+                AnyMessageOwned::Mining(MiningOwned::OpenExtendedMiningChannelSuccess(success)),
+            )) => break success,
+            Some(_) => continue,
+            None => panic!("OpenExtendedMiningChannel.Success left the queue before it was read"),
+        }
+    }
 }
 
 // A channel-open frame whose `nominal_hash_rate` is `nominal_hash_rate`. The request is framed
