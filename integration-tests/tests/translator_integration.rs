@@ -7,7 +7,7 @@ use integration_tests_sv2::{
     start_sv2_translator_with_user_identities,
     sv1_sniffer::SV1MessageFilter,
     template_provider::DifficultyLevel,
-    utils::get_available_address,
+    utils::{ABSENCE_WINDOW, get_available_address},
     *,
 };
 use stratum_apps::{
@@ -3433,6 +3433,50 @@ async fn translator_runs_without_mining_when_no_upstream_is_configured() {
     assert!(
         TcpStream::connect(tproxy_addr).await.is_err(),
         "tProxy accepts no miner with no upstream configured"
+    );
+
+    translator.shutdown().await;
+}
+
+// With `verify_payout` on, an upstream whose username holds no payout is not one tProxy can mine
+// on. With no other upstream tProxy is not configured: it keeps running, says why through its
+// monitoring API, and does not connect to that upstream.
+#[tokio::test]
+async fn translator_runs_without_mining_when_it_cannot_verify_any_payout() {
+    start_tracing();
+
+    let upstream_addr = get_available_address();
+    let upstream = upstream_answering_setup(upstream_addr).await;
+    let (translator, tproxy_addr, monitoring_addr) = start_sv2_translator_with_user_identity(
+        &[upstream_addr],
+        false,
+        vec![],
+        vec![],
+        None,
+        "no_payout".to_string(),
+        true,
+        true,
+    )
+    .await;
+    let monitoring =
+        MonitoringApi::builder(monitoring_addr.expect("monitoring is enabled")).build();
+
+    monitoring
+        .poll_until(
+            routes::STATE,
+            Duration::from_secs(15),
+            |state: &StateResponse| state.reason == Some(ReasonCode::NotConfigured),
+        )
+        .await;
+    assert!(
+        tokio::time::timeout(ABSENCE_WINDOW, upstream.wait_for_connection(0))
+            .await
+            .is_err(),
+        "tProxy connected to an upstream it cannot verify the payout of"
+    );
+    assert!(
+        TcpStream::connect(tproxy_addr).await.is_err(),
+        "tProxy accepts no miner with no upstream it can mine on"
     );
 
     translator.shutdown().await;

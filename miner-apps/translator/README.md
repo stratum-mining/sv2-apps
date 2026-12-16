@@ -453,7 +453,8 @@ tProxy runs until it is told to stop. Only an error at startup ends it before th
 that cannot be loaded, or a monitoring address that cannot be bound.
 
 - With no upstream configured, tProxy runs without mining: its SV1 port stays closed and it connects
-  to nothing.
+  to nothing. The same goes for `verify_payout = true` with no upstream whose `user_identity` holds a
+  payout to verify.
 - Only `downstream_address` and `downstream_port` are required, in the TOML file or as `TPROXY__*`
   environment variables. The other settings take their defaults when they are left out: no upstream,
   protocol version 2, `downstream_extranonce2_size = 4`, `aggregate_channels = false`, and in

@@ -47,7 +47,7 @@ Server and client endpoints return metadata only (counts, hashrate). Use `/chann
 | `reason` | Meaning |
 |----------|---------|
 | `starting` | Connecting, or waiting for the first block template |
-| `not_configured` | A setting the app cannot mine without is missing |
+| `not_configured` | A setting the app cannot mine without is missing, or cannot be used |
 | `template_provider_unreachable` | The Template Provider cannot be reached, or the connection to it was lost |
 | `no_server_available` | None of the configured servers can be used for now |
 | `listener_failed` | An address the app accepts clients on cannot be opened |

@@ -111,8 +111,9 @@ impl TranslatorSv2 {
     /// this returns. Then the translator mines, one [`TranslatorRuntime`] after the other: when one
     /// stops on an error, the next one builds everything anew, on the same downstream address.
     ///
-    /// With no upstream configured there is nothing to mine on: the translator accepts no miner
-    /// and connects to nothing, and only its monitoring server runs.
+    /// With no upstream configured, or none it can verify the payout of when it has to, there is
+    /// nothing to mine on: the translator accepts no miner and connects to nothing, and only its
+    /// monitoring server runs.
     pub async fn start(&self) -> Result<(), TproxyErrorKind> {
         info!("Starting Translator Proxy...");
 
@@ -130,8 +131,7 @@ impl TranslatorSv2 {
             }
         };
 
-        if self.config.upstreams.is_empty() {
-            let missing = "No upstream is configured";
+        if let Some(missing) = self.not_configured() {
             warn!("{missing}: not mining, and SV1 miners cannot connect");
             mining_run
                 .state()
@@ -253,6 +253,25 @@ impl TranslatorSv2 {
             let _ = self.monitoring_channel_manager.set(None);
             let _ = self.monitoring_sv1_server.set(None);
         }
+    }
+
+    // What the translator lacks to mine, if anything: an upstream whose `user_identity` it can work
+    // the expected payout out of, if it has to verify payouts. The monitoring API reports what
+    // this returns, so it names no `user_identity`: why an upstream cannot be used is in the log.
+    fn not_configured(&self) -> Option<&'static str> {
+        if self.config.upstreams.is_empty() {
+            return Some("No upstream is configured");
+        }
+        for upstream in &self.config.upstreams {
+            match self.payout_mode(&upstream.user_identity) {
+                Ok(_) => return None,
+                Err(kind) => error!("Cannot use {}:{}: {kind}", upstream.address, upstream.port),
+            }
+        }
+        Some(
+            "verify_payout is enabled, but no upstream has a user_identity with a payout it can \
+             verify: disable verify_payout, or use a user_identity with a payout address",
+        )
     }
 
     fn payout_mode(&self, user_identity: &str) -> Result<Option<PayoutMode>, TproxyErrorKind> {
