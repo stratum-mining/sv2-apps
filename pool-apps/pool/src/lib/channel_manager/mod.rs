@@ -13,7 +13,7 @@ use stratum_apps::stratum_core::{
 use async_channel::{Receiver, RecvError, Sender, unbounded};
 use core::sync::atomic::Ordering;
 use stratum_apps::{
-    bitcoin_core_sv2::CancellationToken,
+    app_state::{ReasonCode, StopHandle},
     channel_utils::ReceiverCleanup,
     coinbase_output_constraints::coinbase_output_constraints_message_with_offset,
     config_helpers::CoinbaseRewardScript,
@@ -138,9 +138,9 @@ impl ChannelManager {
         &self,
         context: &str,
         e: &PoolError<error::ChannelManager>,
-        cancellation_token: &CancellationToken,
+        stop_handle: &StopHandle,
     ) -> LoopControl {
-        if cancellation_token.is_cancelled() {
+        if stop_handle.is_cancelled() {
             debug!(
                 error_kind = ?e.kind,
                 "{context} returned an error after it was told to stop"
@@ -163,7 +163,7 @@ impl ChannelManager {
             }
             Action::StopMining => {
                 warn!(error_kind = ?e.kind, "{context} requested to stop mining");
-                cancellation_token.cancel();
+                stop_handle.fail(ReasonCode::InternalError, &e.kind);
                 LoopControl::Break
             }
         }
@@ -289,7 +289,7 @@ impl ChannelManager {
         credentials: ResponderCredentials,
         listening_address: SocketAddr,
         task_manager: Arc<TaskManager>,
-        cancellation_token: CancellationToken,
+        stop_handle: StopHandle,
         channel_manager_sender: Sender<(DownstreamId, MiningOwned, Option<Vec<Tlv>>)>,
     ) -> PoolResult<(), error::ChannelManager> {
         // todo: let start_downstream_server accept Arc, instead of clone.
@@ -315,7 +315,7 @@ impl ChannelManager {
             .map_err(PoolError::stop_mining)?;
 
         let task_manager_clone = task_manager.clone();
-        let cancellation_token_clone = cancellation_token.clone();
+        let stop_handle_clone = stop_handle.clone();
         task_manager.spawn(async move {
             // Wait for initial template and prevhash before accepting connections
             let ready = loop {
@@ -326,21 +326,26 @@ impl ChannelManager {
                     (Ok(has_template), Ok(has_prev_hash)) => has_template && has_prev_hash,
                     _ => {
                         error!("Channel Manager: shared state poisoned while waiting for templates");
-                        cancellation_token_clone.cancel();
+                        stop_handle_clone.fail(
+                            ReasonCode::InternalError,
+                            "Poisoned lock while waiting for templates",
+                        );
                         break false;
                     }
                 };
 
                 if has_required_data {
                     info!("Required template data received, ready to accept connections");
+                    stop_handle_clone.report_ready();
                     break true;
                 }
 
                 warn!("Waiting for initial template and prevhash from Template Provider...");
                 warn!("Is the Bitcoin node undergoing IBD?");
+                stop_handle_clone.state().waiting_for_template();
                 select! {
                     biased;
-                    _ = cancellation_token_clone.cancelled() => {
+                    _ = stop_handle_clone.cancelled() => {
                         info!("Channel Manager: received stop signal while waiting for templates");
                         break false;
                     }
@@ -355,7 +360,7 @@ impl ChannelManager {
             loop {
                 select! {
                     biased;
-                    _ = cancellation_token_clone.cancelled() => {
+                    _ = stop_handle_clone.cancelled() => {
                         info!("Channel Manager: received stop signal");
                         break;
                     }
@@ -365,16 +370,16 @@ impl ChannelManager {
                                 info!(%socket_address, "New downstream connection");
 
                                 let this = Arc::clone(&this);
-                                let cancellation_token_inner = cancellation_token_clone.clone();
+                                let stop_handle_inner = stop_handle_clone.clone();
                                 let channel_manager_sender_inner = channel_manager_sender.clone();
                                 let task_manager_inner = task_manager_clone.clone();
                                 let credentials_inner = credentials.clone();
 
                                 task_manager_clone.spawn(async move {
-                                    let cancellation_token_clone = cancellation_token_inner.clone();
+                                    let stop_handle_clone = stop_handle_inner.clone();
                                     let noise_stream = tokio::select! {
                                         biased;
-                                        _ = cancellation_token_inner.cancelled() => {
+                                        _ = stop_handle_inner.cancelled() => {
                                             info!("Stop signal received during handshake, dropping connection");
                                             return;
                                         }
@@ -406,7 +411,7 @@ impl ChannelManager {
                                             _ = this.handle_error_action(
                                                 "ChannelManager::bootstrap_group_channel",
                                                 &e,
-                                                &cancellation_token_clone,
+                                                &stop_handle_clone,
                                             );
                                             return;
                                         }
@@ -421,7 +426,7 @@ impl ChannelManager {
                                         channel_manager_sender_inner,
                                         channel_manager_receiver,
                                         noise_stream,
-                                        cancellation_token_inner.clone(),
+                                        (*stop_handle_inner).clone(),
                                         task_manager_inner.clone(),
                                         this.supported_extensions.clone(),
                                         this.required_extensions.clone(),
@@ -435,7 +440,7 @@ impl ChannelManager {
 
                                     downstream
                                         .start(
-                                            cancellation_token_inner,
+                                            stop_handle_inner,
                                             task_manager_inner,
                                             move |downstream_id| this.remove_downstream(downstream_id)
                                         )
@@ -466,7 +471,7 @@ impl ChannelManager {
     /// the internal state of the Channel Manager as needed.
     pub async fn start(
         self,
-        cancellation_token: CancellationToken,
+        stop_handle: StopHandle,
         task_manager: Arc<TaskManager>,
         coinbase_outputs: Vec<TxOut>,
     ) -> PoolResult<(), error::ChannelManager> {
@@ -486,7 +491,7 @@ impl ChannelManager {
                 // returns.
                 tokio::select! {
                     biased;
-                    _ = cancellation_token.cancelled() => {
+                    _ = stop_handle.cancelled() => {
                         info!("Channel Manager: received stop signal");
                         break;
                     }
@@ -502,7 +507,7 @@ impl ChannelManager {
                             if let LoopControl::Break = cm.handle_error_action(
                                 "ChannelManager::handle_message_from_template_provider",
                                 &e,
-                                &cancellation_token,
+                                &stop_handle,
                             ) {
                                 break;
                             }
@@ -514,7 +519,7 @@ impl ChannelManager {
                             if let LoopControl::Break = cm.handle_error_action(
                                 "ChannelManager::handle_message_from_downstream",
                                 &e,
-                                &cancellation_token,
+                                &stop_handle,
                             ) {
                                 break;
                             }
@@ -913,7 +918,7 @@ mod tests {
     // What a test drives a running channel manager with.
     struct Running {
         manager: ChannelManager,
-        cancellation_token: CancellationToken,
+        stop_handle: StopHandle,
         task_manager: Arc<TaskManager>,
         from_template_provider: Sender<TemplateDistributionOwned>,
         // Kept so the channel the downstreams send on stays open.
@@ -1140,15 +1145,11 @@ mod tests {
             .downstream_sender
             .insert(1, downstream_sender);
 
-        let cancellation_token = CancellationToken::new();
+        let stop_handle = StopHandle::default();
         let task_manager = Arc::new(TaskManager::new());
         manager
             .clone()
-            .start(
-                cancellation_token.clone(),
-                task_manager.clone(),
-                coinbase_outputs,
-            )
+            .start(stop_handle.clone(), task_manager.clone(), coinbase_outputs)
             .await
             .unwrap();
 
@@ -1185,7 +1186,7 @@ mod tests {
 
         Running {
             manager,
-            cancellation_token,
+            stop_handle,
             task_manager,
             from_template_provider,
             _from_downstreams: from_downstreams,
@@ -1287,7 +1288,7 @@ mod tests {
     #[tokio::test]
     async fn shutdown_lets_a_waiting_handler_finish() {
         let running = channel_manager_waiting_to_answer().await;
-        running.cancellation_token.cancel();
+        running.stop_handle.cancel();
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         let answer = answer_once_there_is_room(&running).await;

@@ -6,6 +6,7 @@ use stratum_apps::stratum_core::parsers_sv2::{AnyMessageOwned, MiningOwned};
 
 use async_channel::{Receiver, RecvError, Sender, unbounded};
 use stratum_apps::{
+    app_state::{ReasonCode, StopHandle},
     bitcoin_core_sv2::CancellationToken,
     channel_utils::ReceiverCleanup,
     config_helpers::CoinbaseRewardScript,
@@ -108,9 +109,9 @@ impl Downstream {
         &self,
         context: &str,
         e: &PoolError<error::Downstream>,
-        cancellation_token: &CancellationToken,
+        stop_handle: &StopHandle,
     ) -> LoopControl {
-        if cancellation_token.is_cancelled() {
+        if stop_handle.is_cancelled() {
             debug!(
                 error_kind = ?e.kind,
                 "{context} returned an error after it was told to stop"
@@ -141,7 +142,7 @@ impl Downstream {
                     error_kind = ?e.kind,
                     "{context} requested to stop mining"
                 );
-                cancellation_token.cancel();
+                stop_handle.fail(ReasonCode::InternalError, &e.kind);
                 LoopControl::Break
             }
         }
@@ -247,7 +248,7 @@ impl Downstream {
     /// - Forwards channel manager messages back to the downstream peer.
     pub async fn start(
         mut self,
-        cancellation_token: CancellationToken,
+        stop_handle: StopHandle,
         task_manager: Arc<TaskManager>,
         on_disconnect: impl FnOnce(DownstreamId) + Send + 'static,
     ) {
@@ -262,7 +263,7 @@ impl Downstream {
             _ = self.handle_error_action(
                 "Downstream::setup_connection_with_downstream",
                 &e,
-                &cancellation_token,
+                &stop_handle,
             );
             on_disconnect(self.downstream_id);
             self.downstream_io.close();
@@ -279,7 +280,7 @@ impl Downstream {
                 // returns.
                 tokio::select! {
                     biased;
-                    _ = cancellation_token.cancelled() => {
+                    _ = stop_handle.cancelled() => {
                         debug!("Downstream {downstream_id}: received stop signal");
                         break;
                     }
@@ -289,7 +290,7 @@ impl Downstream {
                             if let LoopControl::Break = self.handle_error_action(
                                 "Downstream::handle_message_from_downstream",
                                 &e,
-                                &cancellation_token,
+                                &stop_handle,
                             ) {
                                 break;
                             }
@@ -301,7 +302,7 @@ impl Downstream {
                             if let LoopControl::Break = self.handle_error_action(
                                 "Downstream::handle_message_from_channel_manager",
                                 &e,
-                                &cancellation_token,
+                                &stop_handle,
                             ) {
                                 break;
                             }
@@ -522,11 +523,7 @@ mod tests {
             .await
             .unwrap();
         downstream
-            .start(
-                CancellationToken::new(),
-                Arc::new(TaskManager::new()),
-                |_| {},
-            )
+            .start(StopHandle::default(), Arc::new(TaskManager::new()), |_| {})
             .await;
         downstream_outbox
             .recv()

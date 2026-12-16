@@ -24,6 +24,7 @@ use std::{
     time::Instant,
 };
 use stratum_apps::{
+    app_state::{ReasonCode, StopHandle},
     bitcoin_core_sv2::CancellationToken,
     config_helpers::CoinbaseRewardScript,
     network_helpers::{ResponderCredentials, accept_noise_connection},
@@ -164,7 +165,7 @@ impl JobDeclarator {
         &self,
         context: &str,
         e: &JDSError<error::JobDeclarator>,
-        cancellation_token: &CancellationToken,
+        stop_handle: &StopHandle,
     ) -> LoopControl {
         match e.action {
             error::Action::Log => {
@@ -182,7 +183,10 @@ impl JobDeclarator {
             }
             error::Action::StopMining => {
                 warn!(error_kind = ?e.kind, "{context} requested to stop mining");
-                cancellation_token.cancel();
+                stop_handle.fail(
+                    ReasonCode::InternalError,
+                    format_args!("The Job Declaration Server stopped: {:?}", e.kind),
+                );
                 LoopControl::Break
             }
         }
@@ -313,7 +317,7 @@ impl JobDeclarator {
     /// - The cancellation token, which it cancels itself on an error it cannot go on from.
     pub async fn start(
         mut self,
-        cancellation_token: CancellationToken,
+        stop_handle: StopHandle,
         task_manager: Arc<TaskManager>,
     ) -> JDSResult<(), error::JobDeclarator> {
         task_manager.spawn(async move {
@@ -321,7 +325,7 @@ impl JobDeclarator {
                 // The message arm only receives. The handler runs in the arm's body, where shutdown
                 // cannot stop it, and shutdown is looked at again once it returns.
                 tokio::select! {
-                    _ = cancellation_token.cancelled() => {
+                    _ = stop_handle.cancelled() => {
                         info!("Job Declarator: cancellation token triggered");
                         break;
                     }
@@ -331,7 +335,7 @@ impl JobDeclarator {
                             if let LoopControl::Break = self.handle_error_action(
                                 "JobDeclarator::handle_message_from_downstream",
                                 &e,
-                                &cancellation_token,
+                                &stop_handle,
                             ) {
                                 break;
                             }
@@ -757,10 +761,10 @@ mod tests {
             .downstream_client_senders
             .insert(0, client_sender);
 
-        let cancellation_token = CancellationToken::new();
+        let stop_handle = StopHandle::default();
         let task_manager = Arc::new(TaskManager::new());
         jd.clone()
-            .start(cancellation_token.clone(), task_manager.clone())
+            .start(stop_handle.clone(), task_manager.clone())
             .await
             .unwrap();
 
@@ -790,7 +794,7 @@ mod tests {
         })
         .await
         .expect("the loop never took the message off its queue");
-        cancellation_token.cancel();
+        stop_handle.cancel();
         jd.shutdown();
         tokio::time::sleep(Duration::from_millis(100)).await;
 
@@ -815,16 +819,20 @@ mod tests {
     #[tokio::test]
     async fn the_loop_cancels_its_token_on_an_error_it_cannot_go_on_from() {
         let jd = new_test_job_declarator(Arc::new(CountingEngine::default())).await;
-        let cancellation_token = CancellationToken::new();
+        let stop_handle = StopHandle::default();
         jd.clone()
-            .start(cancellation_token.clone(), Arc::new(TaskManager::new()))
+            .start(stop_handle.clone(), Arc::new(TaskManager::new()))
             .await
             .unwrap();
 
         // The channel the messages of the clients come from.
         jd.job_declarator_io.job_declarator_sender.close();
-        tokio::time::timeout(Duration::from_secs(5), cancellation_token.cancelled())
+        tokio::time::timeout(Duration::from_secs(5), stop_handle.cancelled())
             .await
             .expect("the loop ended without cancelling its token");
+        assert_eq!(
+            stop_handle.state().current().reason,
+            Some(ReasonCode::InternalError)
+        );
     }
 }

@@ -14,7 +14,7 @@ use integration_tests_sv2::{
 };
 use std::time::Duration;
 use stratum_apps::{
-    monitoring::{HealthResponse, routes},
+    monitoring::{HealthResponse, ReasonCode, StateResponse, routes},
     stratum_core::{
         binary_sv2::Seq0255Owned,
         common_messages_sv2::{Protocol, has_work_selection, *},
@@ -23,7 +23,7 @@ use stratum_apps::{
         template_distribution_sv2::*,
     },
 };
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 
 // This test starts a Template Provider and a Pool, and checks if they exchange the correct
 // messages upon connection.
@@ -1155,6 +1155,13 @@ async fn pool_starts_mining_once_its_template_provider_answers() {
         health.status, "ok",
         "the monitoring API answers while the Pool has no Template Provider"
     );
+    monitoring
+        .poll_until(
+            routes::STATE,
+            Duration::from_secs(15),
+            |state: &StateResponse| state.reason == Some(ReasonCode::TemplateProviderUnreachable),
+        )
+        .await;
     assert!(
         TcpStream::connect(pool_addr).await.is_err(),
         "the Pool accepts no downstream while it has no Template Provider"
@@ -1209,6 +1216,13 @@ async fn pool_starts_mining_again_once_its_template_provider_is_back() {
         health.status, "ok",
         "the monitoring API answers while the Pool mines"
     );
+    monitoring
+        .poll_until(
+            routes::STATE,
+            Duration::from_secs(15),
+            |state: &StateResponse| state.ready,
+        )
+        .await;
 
     drop(tp);
     downstream.wait_for_close().await;
@@ -1223,6 +1237,13 @@ async fn pool_starts_mining_again_once_its_template_provider_is_back() {
         health.status, "ok",
         "the monitoring API answers once the Pool lost its Template Provider"
     );
+    monitoring
+        .poll_until(
+            routes::STATE,
+            Duration::from_secs(15),
+            |state: &StateResponse| state.reason == Some(ReasonCode::TemplateProviderUnreachable),
+        )
+        .await;
 
     let tp = MockServer::new(
         tp_addr,
@@ -1247,8 +1268,18 @@ async fn pool_starts_mining_again_once_its_template_provider_is_back() {
     let health: HealthResponse = monitoring.fetch_typed(routes::HEALTH).await;
     assert_eq!(
         health.status, "ok",
-        "the monitoring API answers once the Pool mines again"
+        "the monitoring API answers once the Pool has a Template Provider again"
     );
+    // This Template Provider sends no template, which is what the application says it waits for.
+    monitoring
+        .poll_until(
+            routes::STATE,
+            Duration::from_secs(15),
+            |state: &StateResponse| {
+                state.reason == Some(ReasonCode::Starting) && state.message.is_some()
+            },
+        )
+        .await;
 
     pool.shutdown().await;
 }
@@ -1273,6 +1304,13 @@ async fn pool_runs_without_serving_while_bitcoin_core_cannot_be_reached() {
         health.status, "ok",
         "the monitoring API answers while Bitcoin Core cannot be reached"
     );
+    monitoring
+        .poll_until(
+            routes::STATE,
+            Duration::from_secs(15),
+            |state: &StateResponse| state.reason == Some(ReasonCode::TemplateProviderUnreachable),
+        )
+        .await;
     assert!(
         TcpStream::connect(pool_addr).await.is_err(),
         "the Pool accepts no downstream while Bitcoin Core cannot be reached"
@@ -1326,6 +1364,13 @@ async fn pool_stops_serving_when_bitcoin_core_goes_away() {
         downstream
             .wait_for_message_type(MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS)
             .await;
+        monitoring
+            .poll_until(
+                routes::STATE,
+                Duration::from_secs(15),
+                |state: &StateResponse| state.ready,
+            )
+            .await;
 
         drop(bitcoin_core);
         downstream.wait_for_close().await;
@@ -1342,7 +1387,202 @@ async fn pool_stops_serving_when_bitcoin_core_goes_away() {
             health.status, "ok",
             "the monitoring API answers once Bitcoin Core is gone, {what}"
         );
+        monitoring
+            .poll_until(
+                routes::STATE,
+                Duration::from_secs(15),
+                |state: &StateResponse| {
+                    state.reason == Some(ReasonCode::TemplateProviderUnreachable)
+                },
+            )
+            .await;
 
         pool.shutdown().await;
     }
+}
+
+// A Pool that cannot open its downstream port keeps running and tries again: each attempt connects
+// to the Template Provider anew. Once the port is free the Pool opens it. The Pool opens that port
+// only once its Template Provider has answered its `SetupConnection`, so the test takes the
+// address before the Template Provider answers.
+#[tokio::test]
+async fn pool_serves_downstreams_once_its_listening_address_is_free() {
+    start_tracing();
+
+    let tp_addr = get_available_address();
+    let tp = MockServer::new(tp_addr, None).await;
+    let (pool, pool_addr, monitoring_addr) =
+        start_pool(sv2_tp_config(tp_addr), vec![], vec![], true, 1).await;
+    let monitoring =
+        MonitoringApi::builder(monitoring_addr.expect("monitoring is enabled")).build();
+    // Each attempt connects to the Template Provider again. The first two cannot open the port.
+    let mut taken = None;
+    for connection in 0..3 {
+        tp.wait_for_message_type(connection, MESSAGE_TYPE_SETUP_CONNECTION)
+            .await;
+        if connection == 0 {
+            taken = Some(
+                TcpListener::bind(pool_addr)
+                    .await
+                    .expect("the downstream address is free"),
+            );
+        }
+        if connection == 2 {
+            monitoring
+                .poll_until(
+                    routes::STATE,
+                    Duration::from_secs(15),
+                    |state: &StateResponse| state.reason == Some(ReasonCode::ListenerFailed),
+                )
+                .await;
+            drop(taken.take());
+        }
+        tp.send(
+            connection,
+            AnyMessageOwned::Common(CommonMessagesOwned::SetupConnectionSuccess(
+                SetupConnectionSuccessOwned {
+                    used_version: 2,
+                    flags: 0,
+                },
+            )),
+        )
+        .await;
+    }
+    tokio::task::spawn_blocking(move || {
+        wait_for_listener(
+            pool_addr,
+            Duration::from_secs(15),
+            "the Pool's downstream port",
+        )
+    })
+    .await
+    .expect("the Pool opens its downstream port once the address is free");
+    // The port is no longer what keeps the Pool from being ready. This Template Provider sends no
+    // template, which is what the application says it waits for.
+    monitoring
+        .poll_until(
+            routes::STATE,
+            Duration::from_secs(15),
+            |state: &StateResponse| {
+                state.reason == Some(ReasonCode::Starting) && state.message.is_some()
+            },
+        )
+        .await;
+
+    pool.shutdown().await;
+}
+
+// A component of the Pool that stops on an error ends mining as it stands, not the Pool: its
+// downstreams are disconnected, and it starts mining again, connecting to the Template Provider
+// anew. Here the error is a template whose coinbase prefix leaves no room in the scriptSig, which
+// a downstream's jobs cannot be built from.
+#[tokio::test]
+async fn pool_starts_mining_again_after_a_component_stopped_on_an_error() {
+    start_tracing();
+
+    let tp_addr = get_available_address();
+    let tp = MockServer::new(
+        tp_addr,
+        Some(ServerSetupConnection::new([(
+            Protocol::TemplateDistributionProtocol,
+            0,
+        )])),
+    )
+    .await;
+    let (pool, pool_addr, monitoring_addr) =
+        start_pool(sv2_tp_config(tp_addr), vec![], vec![], true, 1).await;
+    let monitoring =
+        MonitoringApi::builder(monitoring_addr.expect("monitoring is enabled")).build();
+    tp.wait_for_message_type_and_clean_queue(0, MESSAGE_TYPE_COINBASE_OUTPUT_CONSTRAINTS)
+        .await;
+
+    // The Template Provider sends future template 1 and the prevhash activating it, which the
+    // Pool accepts downstreams from.
+    let template = NewTemplateOwned {
+        template_id: 1,
+        future_template: true,
+        version: 536_870_912,
+        coinbase_tx_version: 2,
+        coinbase_prefix: vec![82, 0]
+            .try_into()
+            .expect("coinbase prefix must fit into B0255"),
+        coinbase_tx_input_sequence: u32::MAX,
+        coinbase_tx_value_remaining: 5_000_000_000,
+        coinbase_tx_outputs_count: 1,
+        coinbase_tx_outputs: vec![
+            0, 0, 0, 0, 0, 0, 0, 0, 38, 106, 36, 170, 33, 169, 237, 226, 246, 28, 63, 113, 209,
+            222, 253, 63, 169, 153, 223, 163, 105, 83, 117, 92, 105, 6, 137, 121, 153, 98, 180,
+            139, 235, 216, 54, 151, 78, 140, 249,
+        ]
+        .try_into()
+        .expect("coinbase outputs must fit into B064K"),
+        coinbase_tx_locktime: 0,
+        merkle_path: vec![].try_into().expect("empty merkle path must be valid"),
+    };
+    tp.send(
+        0,
+        AnyMessageOwned::TemplateDistribution(TemplateDistributionOwned::NewTemplate(
+            template.clone(),
+        )),
+    )
+    .await;
+    tp.send(
+        0,
+        AnyMessageOwned::TemplateDistribution(TemplateDistributionOwned::SetNewPrevHash(
+            stratum_apps::stratum_core::template_distribution_sv2::SetNewPrevHashOwned {
+                template_id: 1,
+                prev_hash: [1; 32].into(),
+                ntime_start: 1_700_000_000,
+                n_bits: 0x1d00ffff,
+                target: [0xff; 32].into(),
+            },
+        )),
+    )
+    .await;
+    let downstream = MockClient::new(
+        pool_addr,
+        Some(ClientSetupConnection::new(Protocol::MiningProtocol)),
+    )
+    .await;
+    downstream
+        .wait_for_message_type(MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS)
+        .await;
+    monitoring
+        .poll_until(
+            routes::STATE,
+            Duration::from_secs(15),
+            |state: &StateResponse| state.ready,
+        )
+        .await;
+
+    tp.send(
+        0,
+        AnyMessageOwned::TemplateDistribution(TemplateDistributionOwned::NewTemplate(
+            NewTemplateOwned {
+                template_id: 2,
+                coinbase_prefix: vec![0; 100]
+                    .try_into()
+                    .expect("coinbase prefix must fit into B0255"),
+                ..template
+            },
+        )),
+    )
+    .await;
+    downstream.wait_for_close().await;
+    tp.wait_for_message_type(1, MESSAGE_TYPE_COINBASE_OUTPUT_CONSTRAINTS)
+        .await;
+    let health: HealthResponse = monitoring.fetch_typed(routes::HEALTH).await;
+    assert_eq!(
+        health.status, "ok",
+        "the monitoring API answers once a component stopped on an error"
+    );
+    monitoring
+        .poll_until(
+            routes::STATE,
+            Duration::from_secs(15),
+            |state: &StateResponse| state.reason == Some(ReasonCode::InternalError),
+        )
+        .await;
+
+    pool.shutdown().await;
 }
