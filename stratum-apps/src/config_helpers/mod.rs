@@ -10,6 +10,9 @@
 mod coinbase_output;
 pub use coinbase_output::{CoinbaseRewardScript, Error as CoinbaseOutputError};
 
+mod defaults;
+pub use defaults::{DEFAULT_SHARES_PER_MINUTE, default_protocol_version};
+
 pub mod logging;
 
 mod loader;
