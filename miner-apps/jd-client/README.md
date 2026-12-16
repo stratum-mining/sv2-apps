@@ -90,6 +90,8 @@ The configuration file contains the following information:
 
 Make sure the machine running the JDC has its clock synced with an NTP server. Certificate validation is time-sensitive, and even a small drift of a few seconds can trigger an `InvalidCertificate` error.
 
+`jdc_signature` is the miner tag written into every coinbase scriptSig. It is refused when the config is loaded if it leaves no room for a scriptSig that also holds a full extranonce of the protocol maximum, 32 bytes.
+
 ### Upstreams
 
 The `[[upstreams]]` array lists the Pool + JDS pairs JDC connects to, tried in the order they appear

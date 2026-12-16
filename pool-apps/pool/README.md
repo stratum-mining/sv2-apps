@@ -52,7 +52,7 @@ The configuration file contains the following information:
 1. The keys the Pool presents to downstreams in the Noise handshake, see [Server keys](#server-keys).
 2. The address which it will use to listen to new connection from downstream roles (`listen_address`)
 3. The coinbase reward script specified as a descriptor (`coinbase_reward_script`)
-4. A string that serves as signature on the coinbase tx (`pool_signature`).
+4. A string that serves as signature on the coinbase tx (`pool_signature`). It is refused when the config is loaded if it leaves no room for a coinbase scriptSig.
 5. The `template_provider_type` section, which determines how the pool obtains block templates. There are two options:
    - `[template_provider_type.Sv2Tp]` - Connects to an SV2 Template Provider, with the following parameters:
      - `address` - The Template Provider's network address
