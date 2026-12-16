@@ -79,9 +79,35 @@ pub enum TemplateProviderType {
         /// Custom Bitcoin data directory. Uses OS default if not set.
         #[serde(default, deserialize_with = "opt_path_from_toml")]
         data_dir: Option<PathBuf>,
+        /// How much the fees of a new template must exceed those of the last one sent, in
+        /// satoshis, for it to be sent while the chain tip stays the same. Defaults to 100.
+        #[serde(default = "default_fee_threshold")]
         fee_threshold: u64,
+        /// The least time between two templates sent on the same chain tip, in seconds. Defaults
+        /// to 5.
+        #[serde(default = "default_min_interval")]
         min_interval: u8,
     },
+}
+
+/// Default value used by `fee_threshold` of [`TemplateProviderType::BitcoinCoreIpc`] when the
+/// config file does not specify one.
+#[cfg(feature = "bitcoin-core-sv2")]
+pub const DEFAULT_FEE_THRESHOLD: u64 = 100;
+
+#[cfg(feature = "bitcoin-core-sv2")]
+fn default_fee_threshold() -> u64 {
+    DEFAULT_FEE_THRESHOLD
+}
+
+/// Default value used by `min_interval` of [`TemplateProviderType::BitcoinCoreIpc`] when the
+/// config file does not specify one.
+#[cfg(feature = "bitcoin-core-sv2")]
+pub const DEFAULT_MIN_INTERVAL: u8 = 5;
+
+#[cfg(feature = "bitcoin-core-sv2")]
+fn default_min_interval() -> u8 {
+    DEFAULT_MIN_INTERVAL
 }
 
 #[cfg(test)]
@@ -113,6 +139,22 @@ mod tests {
         let result =
             resolve_ipc_socket_path(&BitcoinNetwork::Testnet4, Some(PathBuf::from("/data")));
         assert_eq!(result, Some(PathBuf::from("/data/testnet4/node.sock")));
+    }
+
+    #[cfg(feature = "bitcoin-core-sv2")]
+    #[test]
+    fn bitcoin_core_ipc_template_settings_left_out_take_their_defaults() {
+        let tp: TemplateProviderType =
+            toml::from_str("[BitcoinCoreIpc]\nnetwork = \"regtest\"").unwrap();
+        let TemplateProviderType::BitcoinCoreIpc {
+            fee_threshold,
+            min_interval,
+            ..
+        } = tp
+        else {
+            panic!("expected BitcoinCoreIpc, got {tp:?}");
+        };
+        assert_eq!((fee_threshold, min_interval), (100, 5));
     }
 
     #[test]
