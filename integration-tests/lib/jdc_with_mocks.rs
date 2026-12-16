@@ -10,8 +10,9 @@ use stratum_apps::stratum_core::{
         MESSAGE_TYPE_SETUP_CONNECTION, MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS, Protocol,
     },
     mining_sv2::{
+        ERROR_CODE_UPDATE_CHANNEL_MAX_TARGET_OUT_OF_RANGE,
         MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL, MESSAGE_TYPE_UPDATE_CHANNEL,
-        OpenExtendedMiningChannelSuccessOwned, SetTargetOwned,
+        OpenExtendedMiningChannelSuccessOwned, SetTargetOwned, UpdateChannelErrorOwned,
     },
     parsers_sv2::{AnyMessageOwned, MiningOwned, TemplateDistributionOwned},
     template_distribution_sv2::{NewTemplateOwned, SetNewPrevHashOwned},
@@ -193,6 +194,21 @@ impl JdcWithMocks {
                 AnyMessageOwned::Mining(MiningOwned::SetTarget(SetTargetOwned {
                     channel_id: 9,
                     target: target.into(),
+                })),
+            )
+            .await;
+    }
+
+    /// Has the Pool reject an `UpdateChannel` for channel 9.
+    pub async fn reject_update_channel(&self) {
+        self.pool
+            .send(
+                0,
+                AnyMessageOwned::Mining(MiningOwned::UpdateChannelError(UpdateChannelErrorOwned {
+                    channel_id: 9,
+                    error_code: ERROR_CODE_UPDATE_CHANNEL_MAX_TARGET_OUT_OF_RANGE
+                        .try_into()
+                        .unwrap(),
                 })),
             )
             .await;

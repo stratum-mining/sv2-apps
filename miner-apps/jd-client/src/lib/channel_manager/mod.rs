@@ -7,6 +7,7 @@ use std::{
         Arc, OnceLock,
         atomic::{AtomicU32, AtomicUsize, Ordering},
     },
+    time::Instant,
 };
 use stratum_apps::stratum_core::{
     job_declaration_sv2::{AllocateMiningJobTokenOwned, AllocateMiningJobTokenSuccessOwned},
@@ -52,7 +53,7 @@ use stratum_apps::{
     },
     sync::{SharedLock, SharedMap},
     task_manager::TaskManager,
-    upstream_channel::upstream_channel_update,
+    upstream_channel::{MAX_TARGET_GRACE_PERIOD, UpstreamMaxTarget, upstream_channel_update},
     utils::{
         protocol_message_type::{MessageType, protocol_message_type},
         types::{
@@ -786,10 +787,10 @@ pub struct ChannelManager {
     // The `OpenExtendedMiningChannel` JDC last sent upstream: while the upstream state is
     // `Pending`, the open JDC waits for an answer to.
     upstream_open: SharedLock<Option<OpenExtendedMiningChannelOwned>>,
-    // The `max_target` the upstream channel was last asked for, in its open or an `UpdateChannel`,
-    // `None` until that channel opens. Its lock also keeps the `UpdateChannel`s sent upstream in
-    // order (see `send_upstream_channel_update`).
-    upstream_max_target: SharedLock<Option<Target>>,
+    // The `max_target` bound on the upstream channel's `SetTarget`, `None` until that channel
+    // opens. Its lock also keeps the `UpdateChannel`s sent upstream in order (see
+    // `send_upstream_channel_update`).
+    upstream_max_target: SharedLock<Option<UpstreamMaxTarget>>,
     // Factory used to create custom mining jobs, when available.
     pub job_factory: SharedLock<Option<JobFactory>>,
     // Mapping of `(downstream_id, channel_id)` -> vardiff controller.
@@ -2271,44 +2272,65 @@ impl ChannelManager {
     }
 
     // Sends the upstream an `UpdateChannel` with the total nominal hashrate and the hardest
-    // hashrate target of the downstream channels as they are now, as the spec requires of a proxy
-    // whenever they change. Sends nothing while those are the nominal hashrate and `max_target` the
-    // upstream was last asked for, so a caller need not know whether anything changed. Does nothing
-    // without an upstream channel, as in solo mining.
+    // hashrate target of the downstream channels as they are now, as the spec requires of a
+    // proxy whenever they change. Sends nothing while those are the nominal hashrate and
+    // `max_target` the upstream was last asked for, so a caller need not know whether anything
+    // changed. After a rejection the `max_target` last asked for is the one in force (see
+    // `UpstreamMaxTarget::latest`), so the next call asks again for a `max_target` that differs
+    // from it. A rejected hashrate is not asked for again. Does nothing without an upstream
+    // channel, as in solo mining.
+    //
+    // At a total hashrate of 0 the `max_target` gets no easier than the upstream channel's target,
+    // nor than the last one sent, or the one in force after a rejection. That is the case with no
+    // channel open, and with only a proxy's channel that has no miner left. The hashrate target for
+    // no hashrate is the easiest there is, and a Pool may answer with it: the next channel would
+    // open there, and its miner send every hash as a share until its next job. The last one sent
+    // alone does not rule that out: until the first update it is the `max_target` of the downstream
+    // that had the upstream channel opened, which may be the easiest too.
     //
     // A downstream can leave on its own task while the channel manager's task changes channels, so
     // `upstream_max_target` is held from reading the channels to sending: an older state cannot go
-    // out after a newer one. It is taken before the downstream and `upstream_channel` locks, so a
-    // caller must hold neither.
+    // out after a newer one, and the upstream's answer is only checked once the `max_target` sent
+    // is recorded. It is taken before the downstream and `upstream_channel` locks, so a caller must
+    // hold none of the three.
     //
     // The upstream sender is unbounded, so sending never waits and works in synchronous code.
     #[allow(clippy::result_large_err)]
     fn send_upstream_channel_update(&self) -> JDCResult<(), error::ChannelManager> {
         self.upstream_max_target
-            .with(|last_max_target| {
-                let Some(last_max_target) = last_max_target.as_mut() else {
+            .with(|bound| {
+                let Some(bound) = bound.as_mut() else {
                     return Ok(());
                 };
                 let (nominal_hash_rate, max_target) =
                     upstream_channel_update(self.downstream_channels());
+                let last_max_target = bound.latest();
                 let update = self
                     .upstream_channel
                     .with(|upstream_channel| {
-                        let upstream_channel = upstream_channel.as_mut().filter(|channel| {
-                            channel.get_nominal_hashrate() != nominal_hash_rate
-                                || max_target != *last_max_target
-                        });
-                        upstream_channel.map(|upstream_channel| {
-                            upstream_channel.set_nominal_hashrate(nominal_hash_rate);
-                            UpdateChannelOwned {
-                                channel_id: upstream_channel.get_channel_id(),
-                                nominal_hash_rate,
-                                max_target: max_target.to_le_bytes().into(),
-                            }
-                        })
+                        let upstream_channel = upstream_channel.as_mut()?;
+                        let max_target = if nominal_hash_rate == 0.0 {
+                            max_target
+                                .min(last_max_target)
+                                .min(*upstream_channel.get_target())
+                        } else {
+                            max_target
+                        };
+                        if upstream_channel.get_nominal_hashrate() == nominal_hash_rate
+                            && max_target == last_max_target
+                        {
+                            return None;
+                        }
+                        upstream_channel.set_nominal_hashrate(nominal_hash_rate);
+                        let update = UpdateChannelOwned {
+                            channel_id: upstream_channel.get_channel_id(),
+                            nominal_hash_rate,
+                            max_target: max_target.to_le_bytes().into(),
+                        };
+                        Some((update, max_target))
                     })
                     .map_err(JDCError::shutdown)?;
-                let Some(update) = update else {
+                let Some((update, max_target)) = update else {
                     return Ok(());
                 };
                 info!(
@@ -2317,7 +2339,7 @@ impl ChannelManager {
                     %max_target,
                     "Sending UpdateChannel upstream"
                 );
-                *last_max_target = max_target;
+                bound.on_update_channel(max_target, Instant::now(), MAX_TARGET_GRACE_PERIOD);
                 let sv2_frame = OutboundFrame::from_message(AnyMessageOwned::Mining(
                     MiningOwned::UpdateChannel(update),
                 ))

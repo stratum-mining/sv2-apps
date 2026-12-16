@@ -599,9 +599,10 @@ async fn jdc_answers_a_refused_update_channel_only_to_its_downstream() {
 // JDC tells the Pool every change of its downstream channels: the first open, a second
 // downstream's open, a `CloseChannel` and a downstream disconnecting each send an `UpdateChannel`
 // with the total nominal hashrate and the hardest vardiff target of the channels still open, or 0
-// and the easiest target once none is. At `hard_upstream_target` each channel opens at its vardiff
-// target. A `CloseChannel` naming a channel its downstream doesn't have closes nothing, and the
-// totals stay the ones the Pool has, so it hears nothing of it.
+// and the harder of the upstream channel's target and the `max_target` last sent once none is. At
+// `hard_upstream_target` each channel opens at its vardiff target. A `CloseChannel` naming a
+// channel its downstream doesn't have closes nothing, and the totals stay the ones the Pool has, so
+// it hears nothing of it.
 #[tokio::test]
 async fn jdc_tells_the_pool_when_its_downstream_channels_change() {
     integration_tests_sv2::start_tracing();
@@ -647,9 +648,114 @@ async fn jdc_tells_the_pool_when_its_downstream_channels_change() {
     );
 
     first.close();
-    assert_eq!(jdc.next_update_channel().await, (0.0, [0xff; 32]));
+    assert_eq!(
+        jdc.next_update_channel().await,
+        (0.0, hard_upstream_target())
+    );
 
     jdc.jdc.shutdown().await;
+}
+
+// A proxy whose last miner left keeps its channel open at a hashrate of 0 and may accept any
+// target. JDC then asks the Pool for no easier target than the last one, also where the upstream
+// channel's target is easier. Once that
+// channel closes too, the totals are the ones the Pool has, and JDC sends nothing.
+#[tokio::test]
+async fn jdc_asks_for_no_easier_target_without_hashrate() {
+    integration_tests_sv2::start_tracing();
+    let jdc = JdcWithMocks::start().await;
+    jdc.send_chain_tip().await;
+
+    let proxy = jdc.connect_downstream().await;
+    proxy.send(extended_open(1_000_000.0)).await;
+    jdc.accept_upstream_open(easy_upstream_target()).await;
+    let channel_id = next_open_success(&proxy).await.channel_id;
+    let (_, max_target) = jdc.next_update_channel().await;
+    assert!(
+        Target::from_le_bytes(max_target) < Target::from_le_bytes(easy_upstream_target()),
+        "the `max_target` last sent must be the harder one for this test to show it is kept"
+    );
+
+    proxy.send(update_channel(channel_id, 0.0)).await;
+    assert_eq!(jdc.next_update_channel().await, (0.0, max_target));
+
+    proxy.close();
+    assert!(
+        jdc.pool
+            .assert_message_not_present(0, MESSAGE_TYPE_UPDATE_CHANNEL, ABSENCE_WINDOW)
+            .await,
+        "the Pool already has these totals"
+    );
+
+    jdc.jdc.shutdown().await;
+}
+
+// The upstream channel opens with the `max_target` of the downstream that asked first. If that one
+// left before the Pool answered, no channel opens, and the Pool is asked for no easier target than
+// the one it opened the channel at.
+#[tokio::test]
+async fn jdc_asks_for_no_easier_target_once_its_only_waiting_downstream_left() {
+    integration_tests_sv2::start_tracing();
+    let jdc = JdcWithMocks::start().await;
+    jdc.send_chain_tip().await;
+    let gone = jdc.connect_downstream().await;
+    gone.send(extended_open(1_000.0)).await;
+    jdc.pool
+        .wait_for_message_type(0, MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL)
+        .await;
+
+    // Nothing JDC sends shows when it has noticed the downstream is gone, so the test gives it a
+    // moment before the Pool answers.
+    gone.close();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    jdc.accept_upstream_open(hard_upstream_target()).await;
+
+    assert_eq!(
+        jdc.next_update_channel().await,
+        (0.0, hard_upstream_target())
+    );
+
+    jdc.jdc.shutdown().await;
+}
+
+// After a rejection the Pool has the previous `max_target`, so JDC asks for the rejected one again
+// the next time it looks at its downstream channels, here on a `CloseChannel` that closes nothing.
+#[tokio::test]
+async fn jdc_asks_again_for_a_max_target_the_pool_rejected() {
+    integration_tests_sv2::start_tracing();
+    let jdc = JdcWithMocks::start().await;
+    jdc.send_chain_tip().await;
+    let downstream = jdc.connect_downstream().await;
+    downstream.send(extended_open(1_000_000.0)).await;
+    jdc.accept_upstream_open(hard_upstream_target()).await;
+    let channel_id = next_open_success(&downstream).await.channel_id;
+    let update = jdc.next_update_channel().await;
+
+    // The `SetTarget` after the rejection shows JDC has handled it.
+    jdc.reject_update_channel().await;
+    jdc.set_upstream_target(easy_upstream_target()).await;
+    assert_eq!(next_set_target(&downstream).await, easy_upstream_target());
+    downstream
+        .send(AnyMessageOwned::Mining(MiningOwned::CloseChannel(
+            CloseChannelOwned {
+                channel_id: channel_id + 1,
+                reason_code: "".try_into().unwrap(),
+            },
+        )))
+        .await;
+
+    assert_eq!(jdc.next_update_channel().await, update);
+
+    jdc.jdc.shutdown().await;
+}
+
+// An `UpdateChannel` with `nominal_hash_rate`, accepting any target.
+fn update_channel(channel_id: u32, nominal_hash_rate: f32) -> AnyMessageOwned {
+    AnyMessageOwned::Mining(MiningOwned::UpdateChannel(UpdateChannelOwned {
+        channel_id,
+        nominal_hash_rate,
+        max_target: [0xff; 32].into(),
+    }))
 }
 
 // An `OpenExtendedMiningChannel` with `nominal_hash_rate`, accepting any target.
@@ -721,6 +827,95 @@ async fn jdc_never_gives_a_downstream_a_target_harder_than_the_upstream_channel(
     assert_eq!(next_set_target(&standard).await, easy_upstream_target());
 
     jdc.jdc.shutdown().await;
+}
+
+// JDC follows a `SetTarget` up to the `max_target` the Pool may still be bound by, and falls back
+// above it. Here that is the open's `max_target`: the harder one in the `UpdateChannel` after the
+// open is still within its grace period.
+#[tokio::test]
+async fn jdc_falls_back_from_a_pool_setting_a_target_above_the_max_target() {
+    integration_tests_sv2::start_tracing();
+    let jdc = JdcWithMocks::start().await;
+    let (downstream, _) = open_with_max_target(&jdc, bounding_max_target()).await;
+
+    jdc.set_upstream_target(bounding_max_target()).await;
+    assert_eq!(next_set_target(&downstream).await, bounding_max_target());
+    assert!(
+        jdc.next_pool
+            .assert_message_not_present(0, MESSAGE_TYPE_SETUP_CONNECTION, ABSENCE_WINDOW)
+            .await,
+        "a SetTarget at the max_target must not make JDC fall back"
+    );
+
+    jdc.set_upstream_target([0xff; 32]).await;
+    jdc.wait_for_fallback().await;
+
+    jdc.jdc.shutdown().await;
+}
+
+// An `UpdateChannel` with an easier `max_target` lets the Pool set an easier target, until the Pool
+// rejects it: then the same `SetTarget` makes JDC fall back.
+#[tokio::test]
+async fn jdc_takes_back_the_max_target_of_an_update_the_pool_rejects() {
+    integration_tests_sv2::start_tracing();
+    let jdc = JdcWithMocks::start().await;
+    let (downstream, channel_id) = open_with_max_target(&jdc, bounding_max_target()).await;
+    // The Pool rejects the open's update too, so the next one is the only one it can reject. The
+    // `SetTarget` after it shows JDC has handled the rejection.
+    jdc.reject_update_channel().await;
+    jdc.set_upstream_target(easy_upstream_target()).await;
+    assert_eq!(next_set_target(&downstream).await, easy_upstream_target());
+
+    // The vardiff target of 1 H/s is easier than the open's `max_target`.
+    downstream.send(update_channel(channel_id, 1.0)).await;
+    let (_, easier_max_target) = jdc.next_update_channel().await;
+    assert!(
+        Target::from_le_bytes(easier_max_target) > Target::from_le_bytes(bounding_max_target()),
+        "JDC must ask for an easier max_target for the Pool to reject one"
+    );
+    jdc.set_upstream_target(easier_max_target).await;
+    assert!(
+        jdc.next_pool
+            .assert_message_not_present(0, MESSAGE_TYPE_SETUP_CONNECTION, ABSENCE_WINDOW)
+            .await,
+        "a SetTarget within the max_target JDC last sent must not make it fall back"
+    );
+
+    jdc.reject_update_channel().await;
+    jdc.set_upstream_target(easier_max_target).await;
+    jdc.wait_for_fallback().await;
+
+    jdc.jdc.shutdown().await;
+}
+
+// 2^248 - 1, a `max_target` harder than the easiest target.
+fn bounding_max_target() -> [u8; 32] {
+    let mut max_target = [0xff; 32];
+    max_target[31] = 0;
+    max_target
+}
+
+// Connects a downstream hashing 1 MH/s that opens the first channel with `max_target`, which is
+// then also the upstream channel's, and reads the `UpdateChannel` JDC sends for it. Returns the
+// downstream and its channel.
+async fn open_with_max_target(jdc: &JdcWithMocks, max_target: [u8; 32]) -> (MockClient, u32) {
+    jdc.send_chain_tip().await;
+    let downstream = jdc.connect_downstream().await;
+    downstream
+        .send(AnyMessageOwned::Mining(
+            MiningOwned::OpenExtendedMiningChannel(OpenExtendedMiningChannelOwned {
+                request_id: 1,
+                user_identity: "mock-downstream".try_into().unwrap(),
+                nominal_hash_rate: 1_000_000.0,
+                max_target: max_target.into(),
+                min_extranonce_size: 0,
+            }),
+        ))
+        .await;
+    jdc.accept_upstream_open(hard_upstream_target()).await;
+    let channel_id = next_open_success(&downstream).await.channel_id;
+    jdc.next_update_channel().await;
+    (downstream, channel_id)
 }
 
 // 2^200, a target harder than the vardiff target of any downstream in these tests, so a
