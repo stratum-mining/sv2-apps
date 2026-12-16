@@ -47,7 +47,6 @@ use super::{
 };
 use std::time::{Duration, Instant};
 use stratum_apps::{
-    bitcoin_core_sv2::CancellationToken,
     sync::SharedMap,
     task_manager::ChildTaskManager,
     utils::types::{DownstreamId, JdToken, RequestId},
@@ -97,21 +96,17 @@ pub struct Activated {
 pub struct TokenManager {
     allocated_tokens: SharedMap<JdToken, AllocatedTokenData>,
     active_tokens: SharedMap<JdToken, ActiveTokenData>,
-    cancellation_token: CancellationToken,
     task_manager: ChildTaskManager,
 }
 
 #[cfg_attr(not(test), hotpath::measure_all)]
 impl TokenManager {
-    /// Constructor of [`TokenManager`]. Also spawns the janitor task.
-    ///
-    /// Please note that "token" in `CancellationToken` has a different meaning in this context.
-    /// It is meant to kill the janitor tasks, and has nothing to do with the `JdToken`s.
-    pub fn new(cancellation_token: CancellationToken, task_manager: ChildTaskManager) -> Self {
+    /// Constructor of [`TokenManager`]. Also spawns the janitor task, which runs on `task_manager`
+    /// until that is cancelled.
+    pub fn new(task_manager: ChildTaskManager) -> Self {
         let token_manager = Self {
             allocated_tokens: SharedMap::new(),
             active_tokens: SharedMap::new(),
-            cancellation_token,
             task_manager,
         };
         token_manager.spawn_janitor_task();
@@ -334,7 +329,7 @@ impl TokenManager {
 
     /// Spawns a janitor task that removes expired allocated and active tokens.
     fn spawn_janitor_task(&self) {
-        let cancellation_token = self.cancellation_token.clone();
+        let task_manager = self.task_manager.clone();
         let allocated_tokens = self.allocated_tokens.clone();
         let active_tokens = self.active_tokens.clone();
         let allocated_token_timeout = Duration::from_secs(ALLOCATED_TOKEN_TIMEOUT_SECS);
@@ -343,7 +338,7 @@ impl TokenManager {
         self.task_manager.spawn(async move {
             loop {
                 tokio::select! {
-                    _ = cancellation_token.cancelled() => {
+                    _ = task_manager.cancelled() => {
                         break;
                     }
                     _ = tokio::time::sleep(janitor_interval) => {
@@ -389,7 +384,7 @@ mod tests {
     use super::*;
 
     fn token_manager() -> TokenManager {
-        TokenManager::new(CancellationToken::new(), ChildTaskManager::default())
+        TokenManager::new(ChildTaskManager::default())
     }
 
     #[tokio::test]

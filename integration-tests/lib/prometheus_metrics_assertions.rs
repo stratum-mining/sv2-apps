@@ -7,7 +7,7 @@
 //! functions below.
 
 use std::{collections::HashMap, fmt, net::SocketAddr, time::Duration};
-use stratum_apps::monitoring::routes;
+use stratum_apps::monitoring::{StateResponse, routes};
 
 // `minreq` is a synchronous HTTP client with no async variant, so all fetch
 // helpers wrap it in `spawn_blocking` to avoid stalling the tokio runtime.
@@ -210,6 +210,16 @@ impl MonitoringApi {
             }
             tokio::time::sleep(crate::utils::POLL_INTERVAL).await;
         }
+    }
+
+    /// Poll `/api/v1/state` until `predicate` holds for the state the application reports, and
+    /// return that state. Waits 15 seconds at most, and panics as [`Self::poll_until`] does.
+    pub async fn wait_for_state(
+        &self,
+        predicate: impl Fn(&StateResponse) -> bool,
+    ) -> StateResponse {
+        self.poll_until(routes::STATE, Duration::from_secs(15), predicate)
+            .await
     }
 
     /// Poll `/metrics` until a line matching `metric` has value >= `min`, or panic

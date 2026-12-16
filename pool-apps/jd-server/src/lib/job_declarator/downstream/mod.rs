@@ -326,7 +326,6 @@ impl Downstream {
     }
 
     /// Creates a new [`Downstream`] and spawns its Noise I/O tasks.
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         downstream_id: DownstreamId,
         noise_stream: NoiseTcpStream,
@@ -335,13 +334,12 @@ impl Downstream {
         supported_extensions: Vec<u16>,
         required_extensions: Vec<u16>,
         task_manager: ChildTaskManager,
-        global_cancellation_token: CancellationToken,
     ) -> Self {
         let (noise_stream_reader, noise_stream_writer) = noise_stream.into_split();
         let (inbound_tx, inbound_rx) = unbounded::<InboundFrame>();
         let (outbound_tx, outbound_rx) = unbounded::<OutboundFrame>();
 
-        let downstream_cancellation_token = global_cancellation_token.child_token();
+        let downstream_cancellation_token = task_manager.child_token();
 
         spawn_io_tasks(
             task_manager,

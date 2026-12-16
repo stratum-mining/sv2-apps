@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 use stratum_apps::{
+    app_state::ReasonCode,
     bitcoin_core_sv2::CancellationToken,
     mining_run::MiningRun,
     task_manager::TaskManager,
@@ -93,7 +94,7 @@ impl PoolSv2 {
         let task_manager = TaskManager::new(self.cancellation_token.clone());
         let mut mining_run = MiningRun::new(&task_manager);
 
-        if let Err(kind) = self.initialize(&task_manager).await {
+        if let Err(kind) = self.initialize(&task_manager, &mining_run).await {
             self.mark_stopped();
             return Err(kind);
         }
@@ -107,6 +108,9 @@ impl PoolSv2 {
                 if !self.cancellation_token.is_cancelled() {
                     error!("Failed to start mining: {kind}; trying again");
                 }
+                // A stage whose error has a reason of its own has ended the run already, for that
+                // reason.
+                mining_run.fail(ReasonCode::InternalError, &kind);
             }
             #[cfg(feature = "monitoring")]
             let _ = self.monitoring_source.set(None);
@@ -134,6 +138,7 @@ impl PoolSv2 {
     async fn initialize(
         &self,
         #[cfg_attr(not(feature = "monitoring"), allow(unused))] task_manager: &TaskManager,
+        #[cfg_attr(not(feature = "monitoring"), allow(unused))] mining_run: &MiningRun,
     ) -> Result<(), PoolErrorKind> {
         // Each mining run checks the keys again, as they can expire, or be replaced in their file.
         self.config.responder_credentials().check().await?;
@@ -173,6 +178,7 @@ impl PoolSv2 {
                     "Failed to initialize monitoring server: {err}"
                 ))
             })?
+            .with_app_state(mining_run.state().clone())
             .bind()
             .await
             .map_err(|err| {

@@ -14,10 +14,12 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use stratum_apps::{
+    app_state::ReasonCode,
     bitcoin_core_sv2::runtime_api::job_declaration_protocol::{
         self, CancellationToken,
         io::{JdRequest, JdResponse, ValidationContext},
     },
+    mining_run::MiningRun,
     stratum_core::{
         bitcoin::{
             self, Amount, Block, BlockHash, CompactTarget, Script, Transaction, TxMerkleNode,
@@ -352,10 +354,14 @@ impl BitcoinCoreIPCEngine {
     /// the !Send Cap'n Proto client.
     ///
     /// Blocks until the JDP runtime has bootstrapped and is ready to process requests.
+    ///
+    /// The connection and `mining_run` end together: the run fails with
+    /// [`ReasonCode::TemplateProviderUnreachable`] when the connection cannot be made or Bitcoin
+    /// Core goes away, and stopping the run ends the connection.
     pub async fn new(
         network: BitcoinNetwork,
         data_dir: Option<PathBuf>,
-        cancellation_token: CancellationToken,
+        mining_run: &MiningRun,
     ) -> Result<Self, JDSErrorKind> {
         let unix_socket_path = resolve_ipc_socket_path(&network, data_dir).ok_or_else(|| {
             JDSErrorKind::InvalidConfig(
@@ -370,7 +376,10 @@ impl BitcoinCoreIPCEngine {
         // Create oneshot channel for readiness signaling
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
 
+        // Stopping the run ends the connection, as it cancels this child of its token.
+        let cancellation_token = mining_run.child_token();
         let cancellation_token_clone = cancellation_token.clone();
+        let mining_run_clone = mining_run.clone();
 
         // Spawn dedicated thread for BitcoinCoreSv2JDP (requires !Send Cap'n Proto client)
         let jdp_thread_handle = std::thread::spawn(move || {
@@ -398,6 +407,10 @@ impl BitcoinCoreIPCEngine {
                                     );
                                 } else {
                                     tracing::error!("Failed to create BitcoinCoreSv2JDP: {:?}", e);
+                                    mining_run_clone.fail(
+                                        ReasonCode::TemplateProviderUnreachable,
+                                        format_args!("JDS cannot use Bitcoin Core: {e}"),
+                                    );
                                 }
                                 // ready_tx dropped here, signaling failure to ready_rx
                                 return;
@@ -443,9 +456,25 @@ impl BitcoinCoreIPCEngine {
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {
                     tracing::warn!("Waiting for initial template and prevhash from Template Provider...");
                     tracing::warn!("Is the Bitcoin node undergoing IBD?");
+                    // A Bitcoin Core that cannot be reached fails the bootstrap at once, so what
+                    // is awaited by now is its first template.
+                    mining_run.report_recovered_from(ReasonCode::TemplateProviderUnreachable);
+                    mining_run.report_waiting_for_template();
                 }
             }
         }
+
+        // BitcoinCoreSv2JDP cancels its token when it loses Bitcoin Core, which ends the run.
+        mining_run.spawn({
+            let (mining_run, cancellation_token) = (mining_run.clone(), cancellation_token.clone());
+            async move {
+                cancellation_token.cancelled().await;
+                mining_run.fail(
+                    ReasonCode::TemplateProviderUnreachable,
+                    "JDS lost its connection to Bitcoin Core",
+                );
+            }
+        });
 
         let downstream_states = SharedMap::<DownstreamId, DownstreamState>::new();
 

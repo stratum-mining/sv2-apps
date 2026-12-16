@@ -24,8 +24,9 @@ use std::{
     time::Instant,
 };
 use stratum_apps::{
-    bitcoin_core_sv2::CancellationToken,
+    app_state::ReasonCode,
     config_helpers::CoinbaseRewardScript,
+    mining_run::MiningRun,
     network_helpers::{ResponderCredentials, accept_noise_connection},
     stratum_core::{
         handlers_sv2::HandleJobDeclarationMessagesFromClientOwnedAsync,
@@ -151,7 +152,6 @@ pub struct JobDeclarator {
 impl JobDeclarator {
     pub async fn new(
         engine: Arc<dyn JobValidationEngine>,
-        cancellation_token: CancellationToken,
         coinbase_reward_script: CoinbaseRewardScript,
         task_manager: ChildTaskManager,
     ) -> Result<Self, JDSErrorKind> {
@@ -166,7 +166,7 @@ impl JobDeclarator {
             downstream_client_senders: SharedMap::new(),
         });
 
-        let token_manager = TokenManager::new(cancellation_token, task_manager.clone());
+        let token_manager = TokenManager::new(task_manager.clone());
 
         Ok(Self {
             token_manager,
@@ -182,14 +182,14 @@ impl JobDeclarator {
 
 /// Generic implementation for all [`JobValidationEngine`] types.
 impl JobDeclarator {
-    // Acts on an error of the message loop. An error that asks to stop mining cancels
-    // `cancellation_token`, the one the loop was started with, so the whole server stops with
-    // the loop.
+    // Acts on an error of the message loop. An error that asks to stop mining ends `mining_run`,
+    // the one the loop was started with, and is the reason the run reports, so the whole server
+    // stops with the loop.
     fn handle_error_action(
         &self,
         context: &str,
         e: &JDSError<error::JobDeclarator>,
-        cancellation_token: &CancellationToken,
+        mining_run: &MiningRun,
     ) -> LoopControl {
         match e.action {
             error::Action::Log => {
@@ -207,7 +207,10 @@ impl JobDeclarator {
             }
             error::Action::StopMining => {
                 warn!(error_kind = ?e.kind, "{context} requested to stop mining");
-                cancellation_token.cancel();
+                mining_run.fail(
+                    ReasonCode::InternalError,
+                    format_args!("The Job Declaration Server stopped: {:?}", e.kind),
+                );
                 LoopControl::Break
             }
         }
@@ -221,7 +224,6 @@ impl JobDeclarator {
         credentials: ResponderCredentials,
         listening_address: SocketAddr,
         task_manager: ChildTaskManager,
-        cancellation_token: CancellationToken,
         supported_extensions: Vec<u16>,
         required_extensions: Vec<u16>,
     ) -> JDSResult<(), error::JobDeclarator> {
@@ -242,11 +244,10 @@ impl JobDeclarator {
             .map_err(JDSError::stop_mining)?;
 
         let task_manager_clone = task_manager.clone();
-        let cancellation_token_clone = cancellation_token.clone();
         task_manager.spawn(async move {
             loop {
                 tokio::select! {
-                    _ = cancellation_token_clone.cancelled() => {
+                    _ = task_manager_clone.cancelled() => {
                         info!("Job Declarator: cancellation token triggered");
                         break;
                     }
@@ -256,7 +257,6 @@ impl JobDeclarator {
                                 info!(%socket_address, "New downstream connection");
 
                                 let this = self.clone();
-                                let cancellation_token_inner = cancellation_token_clone.clone();
                                 let task_manager_inner = task_manager_clone.clone();
                                 let supported_extensions_inner = supported_extensions.clone();
                                 let required_extensions_inner = required_extensions.clone();
@@ -273,7 +273,7 @@ impl JobDeclarator {
                                                 }
                                             }
                                         }
-                                        _ = cancellation_token_inner.cancelled() => {
+                                        _ = task_manager_inner.cancelled() => {
                                             info!("Stop signal received during handshake, dropping connection");
                                             return;
                                         }
@@ -296,7 +296,6 @@ impl JobDeclarator {
                                         supported_extensions_inner,
                                         required_extensions_inner,
                                         task_manager_inner.clone(),
-                                        cancellation_token_inner.clone(),
                                     );
 
                                     this.downstream_clients
@@ -336,7 +335,7 @@ impl JobDeclarator {
     /// Spawns the central JDP message loop.
     ///
     /// The loop multiplexes over:
-    /// - The global cancellation token.
+    /// - The mining run being stopped.
     /// - Disconnect notifications from individual clients.
     /// - Incoming JDP messages from all clients.
     ///
@@ -347,20 +346,16 @@ impl JobDeclarator {
     /// is gone. A disconnect is taken ahead of the messages waiting, and the ones the
     /// client still has among them are dropped when their turn comes.
     ///
-    /// An error that asks to stop mining cancels `cancellation_token`, so the loop takes with it
-    /// whatever else runs on that token.
-    pub async fn start(
-        mut self,
-        cancellation_token: CancellationToken,
-        task_manager: ChildTaskManager,
-    ) -> JDSResult<(), error::JobDeclarator> {
-        task_manager.spawn(async move {
+    /// An error that asks to stop mining ends `mining_run` with that error as its reason, so the
+    /// loop takes with it whatever else runs on the run.
+    pub async fn start(mut self, mining_run: MiningRun) -> JDSResult<(), error::JobDeclarator> {
+        mining_run.clone().spawn(async move {
             loop {
                 // The message arm only receives. The handler runs in the arm's body, where shutdown
                 // cannot stop it, and shutdown is looked at again once it returns.
                 tokio::select! {
                     biased;
-                    _ = cancellation_token.cancelled() => {
+                    _ = mining_run.cancelled() => {
                         info!("Job Declarator: cancellation token triggered");
                         break;
                     }
@@ -373,7 +368,7 @@ impl JobDeclarator {
                             if let LoopControl::Break = self.handle_error_action(
                                 "JobDeclarator::handle_message_from_downstream",
                                 &e,
-                                &cancellation_token,
+                                &mining_run,
                             ) {
                                 break;
                             }
@@ -390,7 +385,7 @@ impl JobDeclarator {
     ///
     /// Closes internal fan-in/fan-out channels and clears downstream maps so spawned
     /// JDS tasks can drain quickly. A message loop that is still running takes its closed
-    /// channel for an error that asks to stop mining, and cancels its token. The token manager
+    /// channel for an error that asks to stop mining, and ends its mining run. The token manager
     /// is intentionally left untouched here, because clearing it can contend with concurrent
     /// downstream cleanup during shutdown.
     pub fn shutdown(&self) {
@@ -695,7 +690,6 @@ mod tests {
     async fn new_test_job_declarator(engine: Arc<CountingEngine>) -> JobDeclarator {
         JobDeclarator::new(
             engine,
-            CancellationToken::new(),
             CoinbaseRewardScript::from_descriptor(
                 "addr(tb1qa0sm0hxzj0x25rh8gw5xlzwlsfvvyz8u96w3p8)",
             )
@@ -903,7 +897,7 @@ mod tests {
             error.kind,
             error::JDSErrorKind::TooManyPendingDeclarations(0)
         ));
-        jd.handle_error_action("test", &error, &CancellationToken::new());
+        jd.handle_error_action("test", &error, &MiningRun::new(&TaskManager::default()));
         assert!(!jd.downstream_clients.contains_key(&0));
         for (request_id, token) in tokens.into_iter().enumerate() {
             assert!(
@@ -1158,12 +1152,9 @@ mod tests {
             .insert(0, client_sender);
         jd.downstream_clients.insert(0, Downstream::disconnected(0));
 
-        let cancellation_token = CancellationToken::new();
         let task_manager = TaskManager::default();
-        jd.clone()
-            .start(cancellation_token.clone(), task_manager.child())
-            .await
-            .unwrap();
+        let mining_run = MiningRun::new(&task_manager);
+        jd.clone().start(mining_run.clone()).await.unwrap();
 
         let declaration = DeclareMiningJobOwned {
             request_id: 7,
@@ -1191,7 +1182,7 @@ mod tests {
         })
         .await
         .expect("the loop never took the message off its queue");
-        cancellation_token.cancel();
+        mining_run.cancel();
         jd.shutdown();
         tokio::time::sleep(Duration::from_millis(100)).await;
 
@@ -1206,7 +1197,7 @@ mod tests {
             JobDeclarationOwned::DeclareMiningJobSuccess(m) if m.request_id == 7
         ));
         assert!(
-            task_manager.finish().await,
+            mining_run.finish(&task_manager).await,
             "the loop did not exit after shutdown"
         );
         assert!(client_inbox.is_empty());
@@ -1217,17 +1208,18 @@ mod tests {
     #[tokio::test]
     async fn an_error_that_asks_to_stop_mining_cancels_the_server() {
         let jd = new_test_job_declarator(Arc::new(CountingEngine::default())).await;
-        let cancellation_token = CancellationToken::new();
-        jd.clone()
-            .start(cancellation_token.clone(), ChildTaskManager::default())
-            .await
-            .unwrap();
+        let mining_run = MiningRun::new(&TaskManager::default());
+        jd.clone().start(mining_run.clone()).await.unwrap();
 
         jd.job_declarator_io.job_declarator_sender.close();
 
-        tokio::time::timeout(Duration::from_secs(5), cancellation_token.cancelled())
+        tokio::time::timeout(Duration::from_secs(5), mining_run.cancelled())
             .await
             .expect("the server was not told to shut down");
+        assert_eq!(
+            mining_run.state().current().reason,
+            Some(ReasonCode::InternalError)
+        );
     }
 
     // A client that disconnects while the validator is at work on its declaration is torn
@@ -1249,7 +1241,7 @@ mod tests {
         jd.downstream_clients.insert(0, Downstream::disconnected(0));
         let token = jd.token_manager.allocate(0, "farm_01".to_string());
         jd.clone()
-            .start(CancellationToken::new(), ChildTaskManager::default())
+            .start(MiningRun::new(&TaskManager::default()))
             .await
             .unwrap();
 

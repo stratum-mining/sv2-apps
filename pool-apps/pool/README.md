@@ -185,7 +185,7 @@ that cannot be bound.
 - Pool starts mining again no sooner than 10 seconds after the attempt that ended on the error
   started.
 - The monitoring API, when an address is configured for it, answers the whole time. While Pool is
-  not mining it reports no clients.
+  not mining it reports no clients, and `/api/v1/state` says why.
 
 ## Solo Mining Mode
 
