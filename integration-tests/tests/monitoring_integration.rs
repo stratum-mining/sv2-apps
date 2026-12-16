@@ -10,8 +10,8 @@ use integration_tests_sv2::{
 use stratum_apps::{
     monitoring::{
         ErrorResponse, GlobalInfo, HealthResponse, RootResponse, ServerChannelsResponse,
-        ServerResponse, Sv1ClientInfo, Sv1ClientsResponse, Sv2ClientChannelsResponse,
-        Sv2ClientResponse, Sv2ClientsResponse, routes,
+        ServerResponse, Sv1ClientInfo, Sv1ClientsResponse, Sv2ChannelsResponse,
+        Sv2ClientChannelsResponse, Sv2ClientResponse, Sv2ClientsResponse, routes,
     },
     stratum_core::mining_sv2::*,
 };
@@ -24,6 +24,19 @@ async fn check_health(api: MonitoringApi) {
         "health endpoint should report ok, got {:?}",
         h
     );
+}
+
+// Each fixture has one active downstream. The shared list must expose its channels
+// without including the identity fields available on the detailed route.
+async fn check_channel_list(api: &MonitoringApi, client: &Sv2ClientChannelsResponse) {
+    let body = api.fetch(routes::CHANNELS).await;
+    let page: Sv2ChannelsResponse = serde_json::from_str(&body).unwrap();
+    assert!(!page.snapshot.is_empty());
+    assert_eq!(page.total, client.total_standard + client.total_extended);
+    assert_eq!(page.items.len(), page.total);
+    assert!(page.items.iter().all(|c| c.client_id == client.client_id));
+    assert!(!body.contains("user_identity"));
+    assert!(!body.contains("extranonce"));
 }
 
 /// Timeout for polling metric assertions. Generous enough for slow CI.
@@ -377,7 +390,7 @@ async fn pool_api_endpoints_static() {
 // ---------------------------------------------------------------------------
 // 6. Pool JSON API endpoints — with active SV2 miner.
 // Covers: /api/v1/global, /api/v1/clients (paginated list), /api/v1/clients/{id},
-//         /api/v1/clients/{id}/channels, plus 404s for unknown ids.
+//         /api/v1/channels, /api/v1/clients/{id}/channels, plus 404s for unknown ids.
 // Also cross-validates that the JSON API and Prometheus surface report
 // consistent share data for the same (client, channel, user).
 // ---------------------------------------------------------------------------
@@ -463,6 +476,8 @@ async fn pool_api_endpoints_with_miner() {
         channels.total_standard,
         channels.total_extended,
     );
+
+    check_channel_list(&pool_mon, &channels).await;
 
     // 404 paths for unknown client id.
     for path in [routes::client_by_id(99999), routes::client_channels(99999)] {
@@ -659,7 +674,7 @@ async fn tproxy_api_endpoints_with_miner() {
 // populated). JDC has no SV1 surface.
 // Covers: root, /api/v1/global, /api/v1/server, /api/v1/server/channels,
 //         /api/v1/clients, /api/v1/clients/{id}, /api/v1/clients/{id}/channels,
-//         /api/v1/sv1/clients (404).
+//         /api/v1/channels, /api/v1/sv1/clients (404).
 // ---------------------------------------------------------------------------
 #[tokio::test]
 async fn jdc_api_endpoints_with_miner() {
@@ -779,6 +794,8 @@ async fn jdc_api_endpoints_with_miner() {
         "tproxy should open an extended channel via JDC, got total_extended={}",
         channels.total_extended,
     );
+
+    check_channel_list(&jdc_mon, &channels).await;
 
     // /api/v1/sv1/clients — JDC has no SV1 surface.
     let (status, err): (i32, ErrorResponse) = jdc_mon.fetch_with_status(routes::SV1_CLIENTS).await;

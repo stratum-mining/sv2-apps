@@ -16,6 +16,7 @@ Endpoints returning lists support pagination via `?offset=N&limit=M` query param
 | `/api/v1/global` | Global statistics |
 | `/api/v1/server` | Server metadata |
 | `/api/v1/server/channels` | Server channels (paginated) |
+| `/api/v1/channels` | Channel counters across all downstream Sv2 clients (Pool and JDC) |
 | `/api/v1/clients` | All Sv2 clients metadata (paginated) |
 | `/api/v1/clients/{id}` | Single Sv2 client metadata |
 | `/api/v1/clients/{id}/channels` | Sv2 client channels (paginated) |
@@ -24,6 +25,28 @@ Endpoints returning lists support pagination via `?offset=N&limit=M` query param
 | `/metrics` | Prometheus metrics |
 
 Server and client endpoints return metadata only (counts, hashrate). Use `/channels` sub-resource for channel details.
+
+### Reading all downstream Sv2 channels
+
+Start with `GET /api/v1/channels?limit=100`. The response contains `snapshot`, `offset`, `limit`,
+`total` and `items`. The default page size is 25 and the maximum is 100 across both channel kinds.
+Each item reports numeric counters and nominal hashrate, keyed by `client_id`, `kind` and
+`channel_id`. These IDs can change when a miner reconnects. Channel summaries exclude worker
+names, extranonces, IP addresses and telemetry.
+
+Use the returned token for subsequent pages, for example
+`GET /api/v1/channels?offset=100&limit=100&snapshot=<token>`. A nonzero offset requires a token.
+For matching client metadata, pass the same token to `GET /api/v1/clients`, including its first page.
+Without a token, `/clients` continues to read the latest snapshot. Its existing metadata fields,
+including optional miner telemetry, are unchanged.
+
+The cache indexes channel positions once per refresh. Once paging starts, the cache retains that
+snapshot through the next refresh. All readers share it. Until the snapshot expires, a request to
+`/clients` with its token can still return a disconnected miner's management IP and telemetry
+if they were present in that snapshot.
+
+After a second refresh or a server restart, requests with the old token return HTTP 409. Discard
+the partial result and restart at offset zero without a token. The token grants no access privileges.
 
 ## OpenAPI Schema
 
