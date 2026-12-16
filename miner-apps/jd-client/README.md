@@ -173,6 +173,29 @@ The specification recommends not changing `max_target` again within those 30 sec
 every change right away instead, and accepts a `SetTarget` within any value the Pool may still be
 bound by, as [tProxy's README](../translator/README.md) explains in more detail.
 
+### Running Without Mining
+
+JDC runs until it is told to stop. Besides that, only an error in its configuration ends it: one
+that cannot be loaded, server keys that fail their check at startup, a Bitcoin Core data directory
+that cannot be worked out, or a monitoring address that cannot be bound.
+
+- `upstreams` and `coinbase_reward_script` may be left out. JDC is not configured while it has no
+  `coinbase_reward_script`, or while it has no upstream and `mode` is not `SOLOMINING`. It then runs
+  without mining: its downstream port stays closed and it connects to nothing, neither an upstream
+  nor the Template Provider.
+- While the Template Provider cannot be reached, at startup or after it was lost, JDC runs without
+  mining: its downstream port is closed, so that miners can go elsewhere, and it is connected to no
+  upstream. It tries the Template Provider again no sooner than 10 seconds after the last attempt
+  started. Once the Template Provider is back JDC mines again, on the upstream it had: losing the
+  Template Provider does not count against it.
+- Any other error JDC cannot go on from, such as a custom job that cannot be built, ends mining the
+  way a fallback does. Every downstream is disconnected, the upstream JDC was connected to is
+  treated as one that dropped, and JDC starts mining again, on an upstream or solo. It does so no
+  sooner than 10 seconds after the attempt that ended on the error started. A downstream port that
+  cannot be opened ends mining in the same way, but does not count against the upstream.
+- The monitoring API, when an address is configured for it, answers the whole time. While JDC is
+  not mining it reports no channels and no clients, and `/api/v1/state` says why.
+
 ### Miner Telemetry
 
 JDC can enrich the monitoring API with telemetry from SV2 ASIC miners that connect directly to JDC.

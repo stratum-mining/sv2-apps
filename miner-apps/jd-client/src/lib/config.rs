@@ -34,10 +34,14 @@ pub struct JobDeclaratorClientConfig {
     /// The template provider type that this JDC will use.
     template_provider_type: TemplateProviderType,
     /// A list of upstream Job Declarator Servers (JDS) that this JDC can connect to.
-    /// JDC can fallover between these upstreams.
+    /// JDC can fallover between these upstreams. With none, JDC mines only in solo mode.
+    #[serde(default)]
     upstreams: Vec<Upstream>,
-    /// This is only used during solo-mining.
-    pub coinbase_reward_script: CoinbaseRewardScript,
+    /// The script the block reward is paid to while JDC mines solo, which includes the solo
+    /// fallback of a JDC set up for a pool. Without one JDC is not configured, and runs without
+    /// mining.
+    #[serde(default)]
+    pub coinbase_reward_script: Option<CoinbaseRewardScript>,
     /// A signature string identifying this JDC instance.
     jdc_signature: String,
     /// The path to the log file where JDC will write logs.
@@ -151,7 +155,7 @@ impl JobDeclaratorClientConfig {
             credentials,
             template_provider_type,
             upstreams,
-            coinbase_reward_script: protocol_config.coinbase_reward_script,
+            coinbase_reward_script: Some(protocol_config.coinbase_reward_script),
             jdc_signature,
             log_file: None,
             shares_per_minute,
@@ -224,11 +228,12 @@ impl JobDeclaratorClientConfig {
         &self.jdc_signature
     }
 
-    pub fn get_txout(&self) -> TxOut {
-        TxOut {
+    /// The coinbase output that pays the configured payout script, if one is configured.
+    pub fn get_txout(&self) -> Option<TxOut> {
+        self.coinbase_reward_script.as_ref().map(|script| TxOut {
             value: Amount::from_sat(0),
-            script_pubkey: self.coinbase_reward_script.script_pubkey(),
-        }
+            script_pubkey: script.script_pubkey(),
+        })
     }
 
     pub fn log_file(&self) -> Option<&Path> {
@@ -418,6 +423,30 @@ mod tests {
         assert_eq!(config.reserved_downstream_rollable_extranonce_size(), 30);
         let error = load(31).unwrap_err().to_string();
         assert!(error.contains("expected at most 30"), "{error}");
+    }
+
+    #[test]
+    fn upstreams_and_payout_script_may_be_left_out() {
+        let toml = format!(
+            r#"
+            listening_address = "127.0.0.1:34265"
+            max_supported_version = 2
+            min_supported_version = 2
+            static_private_key = "2Zdzjqd9c7EB4C9FBuqyDNzErruL4DNrJHoL5jhdE6QVArUTR8"
+            certificate = "11HpWbvGUzBwSTTVZMX6Dc1bVAupxFfvzkFqWfcQzXwVWWeCFQ6rQTDtrNbv4ncSx11gBb1trRbuhuCuXNptqbQBHnyx4VJKULV9e4AWew"
+            jdc_signature = "Sv2MinerSignature"
+            shares_per_minute = 6.0
+            share_batch_size = 10
+
+            [template_provider_type.Sv2Tp]
+            address = "127.0.0.1:8442"
+            public_key = "{TEST_PUBKEY}"
+            "#
+        );
+        let config: JobDeclaratorClientConfig = toml::from_str(&toml).unwrap();
+        assert!(config.upstreams().is_empty());
+        assert!(config.coinbase_reward_script.is_none());
+        assert!(config.get_txout().is_none());
     }
 
     #[test]

@@ -1,11 +1,13 @@
-use std::{net::SocketAddr, sync::Arc};
+use std::net::SocketAddr;
 use stratum_apps::stratum_core::parsers_sv2::{AnyMessageOwned, JobDeclarationOwned};
 
 use async_channel::{Receiver, RecvError, Sender, unbounded};
 use stratum_apps::{
+    app_state::ReasonCode,
     bitcoin_core_sv2::CancellationToken,
     channel_utils::ReceiverCleanup,
     fallback_coordinator::FallbackCoordinator,
+    mining_run::MiningRun,
     network_helpers::{TCP_CONNECT_TIMEOUT, connect_with_noise, resolve_host},
     stratum_core::{
         common_messages_sv2::{
@@ -14,7 +16,6 @@ use stratum_apps::{
         handlers_sv2::HandleCommonMessagesFromServerOwnedAsync,
         parsers_sv2::JobDeclaration,
     },
-    task_manager::TaskManager,
     utils::{
         protocol_message_type::{MessageType, protocol_message_type},
         types::{InboundFrame, Message, OutboundFrame},
@@ -66,10 +67,10 @@ impl JobDeclarator {
     fn handle_error_action(
         context: &str,
         e: &JDCError<error::JobDeclarator>,
-        cancellation_token: &CancellationToken,
+        mining_run: &MiningRun,
         fallback_token: &CancellationToken,
     ) -> LoopControl {
-        if cancellation_token.is_cancelled() {
+        if mining_run.is_cancelled() {
             debug!(
                 error_kind = ?e.kind,
                 "{context} returned an error after it was told to stop"
@@ -106,7 +107,7 @@ impl JobDeclarator {
                     error_kind = ?e.kind,
                     "{context} requested to stop mining"
                 );
-                cancellation_token.cancel();
+                mining_run.fail(ReasonCode::InternalError, &e.kind);
                 LoopControl::Break
             }
             other => {
@@ -130,10 +131,9 @@ impl JobDeclarator {
         upstream_entry: &UpstreamEntry,
         channel_manager_sender: Sender<JobDeclarationOwned>,
         channel_manager_receiver: Receiver<JobDeclarationOwned>,
-        cancellation_token: CancellationToken,
+        mining_run: &MiningRun,
         fallback_coordinator: FallbackCoordinator,
         mode: JDMode,
-        task_manager: Arc<TaskManager>,
     ) -> JDCResult<Self, error::JobDeclarator> {
         let candidate_addrs = resolve_host(&upstream_entry.jds_host, upstream_entry.jds_port)
             .await
@@ -160,7 +160,7 @@ impl JobDeclarator {
 
         let (noise_stream_reader, noise_stream_writer) = tokio::select! {
             biased;
-            _ = cancellation_token.cancelled() => {
+            _ = mining_run.cancelled() => {
                 info!("Stop signal received during handshake, dropping connection");
                 return Err(JDCError::stop_mining(JDCErrorKind::CouldNotInitiateSystem));
             }
@@ -173,12 +173,12 @@ impl JobDeclarator {
         let (outbound_tx, outbound_rx) = unbounded::<OutboundFrame>();
 
         spawn_io_tasks(
-            task_manager,
+            mining_run,
             noise_stream_reader,
             noise_stream_writer,
             outbound_rx,
             inbound_tx,
-            cancellation_token,
+            mining_run.token(),
             Some(fallback_coordinator),
         );
 
@@ -200,25 +200,20 @@ impl JobDeclarator {
     /// - Waits for shutdown signals.
     /// - Handles incoming messages from Job Declarator and Channel Manager.
     /// - Cleans up on termination.
-    pub async fn start(
-        self,
-        cancellation_token: CancellationToken,
-        fallback_coordinator: FallbackCoordinator,
-        task_manager: Arc<TaskManager>,
-    ) {
+    pub async fn start(self, mining_run: MiningRun, fallback_coordinator: FallbackCoordinator) {
         let fallback_token = fallback_coordinator.token();
-        task_manager.spawn(fallback_coordinator.track(async move {
+        mining_run.clone().spawn(fallback_coordinator.track(async move {
             loop {
                 let mut self_clone_1 = self.clone();
                 let self_clone_2 = self.clone();
                 // Each message arm only receives. A handler runs in its arm's body, where a message
                 // on another channel cannot stop it, and shutdown and fallback are looked at again
                 // once it returns. A handler that waits holds both back for as long as it waits,
-                // and nothing bounds fallback's wait for this loop, so whatever a handler awaits
-                // has to be bounded.
+                // and a fallback that waits for this loop past the graceful timeout ends the
+                // mining run, so whatever a handler awaits has to be bounded.
                 tokio::select! {
                     biased;
-                    _ = cancellation_token.cancelled() => {
+                    _ = mining_run.cancelled() => {
                         info!("Job Declarator: received stop signal");
                         break;
                     }
@@ -232,7 +227,7 @@ impl JobDeclarator {
                             if let LoopControl::Break = Self::handle_error_action(
                                 "JobDeclarator::handle_message_from_jds",
                                 &e,
-                                &cancellation_token,
+                                &mining_run,
                                 &fallback_token,
                             ) {
                                 break;
@@ -245,7 +240,7 @@ impl JobDeclarator {
                             if let LoopControl::Break = Self::handle_error_action(
                                 "JobDeclarator::handle_message_from_channel_manager",
                                 &e,
-                                &cancellation_token,
+                                &mining_run,
                                 &fallback_token,
                             ) {
                                 break;
@@ -390,6 +385,7 @@ impl JobDeclarator {
 
 #[cfg(test)]
 mod tests {
+    use stratum_apps::task_manager::TaskManager;
 
     // A peer sends framed bytes, so a test standing in for one has to frame and serialize the
     // message it injects.
@@ -482,9 +478,8 @@ mod tests {
             mode: JDMode::new(ConfigJDCMode::FullTemplate),
         };
         jd.start(
-            CancellationToken::new(),
+            MiningRun::new(&TaskManager::default()),
             FallbackCoordinator::new(),
-            Arc::new(TaskManager::default()),
         )
         .await;
 

@@ -1,20 +1,18 @@
-use std::sync::Arc;
-
 use async_channel::{Receiver, Sender};
 use stratum_apps::{
     bitcoin_core_sv2::CancellationToken,
     channel_utils::ReceiverCleanup,
     fallback_coordinator::FallbackCoordinator,
     network_helpers::noise_stream::{NoiseTcpReadHalf, NoiseTcpWriteHalf},
-    task_manager::TaskManager,
+    task_manager::ChildTaskManager,
     utils::types::{InboundFrame, OutboundFrame},
 };
 use tracing::{Instrument as _, error, trace, warn};
 
-// Spawns `fut` through `task_manager`, tracked by `fallback_coordinator` when there is one.
+// Spawns `fut` on `task_manager`, tracked by `fallback_coordinator` when there is one.
 #[track_caller]
 fn spawn_io_task<F>(
-    task_manager: &TaskManager,
+    task_manager: &ChildTaskManager,
     fallback_coordinator: Option<&FallbackCoordinator>,
     fut: F,
 ) where
@@ -28,13 +26,16 @@ fn spawn_io_task<F>(
 
 /// Spawns async reader and writer tasks for handling framed I/O with shutdown support.
 ///
+/// The tasks are spawned on `task_manager`, and stop on `cancellation_token`: the token of the
+/// connection, which stops with `task_manager` too.
+///
 /// If a fallback coordinator is provided, both tasks are tracked by it and listen for fallback
 /// cancellation.
 #[track_caller]
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(test), hotpath::measure)]
 pub fn spawn_io_tasks(
-    task_manager: Arc<TaskManager>,
+    task_manager: &ChildTaskManager,
     mut reader: NoiseTcpReadHalf,
     mut writer: NoiseTcpWriteHalf,
     outbound_rx: Receiver<OutboundFrame>,
@@ -55,7 +56,7 @@ pub fn spawn_io_tasks(
         let fallback_token = fallback_token.clone();
 
         spawn_io_task(
-            &task_manager,
+            task_manager,
             fallback_coordinator.as_ref(),
             async move {
                 trace!("Reader task started");
@@ -108,7 +109,7 @@ pub fn spawn_io_tasks(
     }
 
     spawn_io_task(
-        &task_manager,
+        task_manager,
         fallback_coordinator.as_ref(),
         async move {
             trace!("Writer task started");

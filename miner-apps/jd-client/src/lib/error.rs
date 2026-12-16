@@ -44,8 +44,6 @@ use stratum_apps::{
 };
 use tokio::time::error::Elapsed;
 
-use crate::config::ConfigJDCMode;
-
 pub type JDCResult<T, Owner> = Result<T, JDCError<Owner>>;
 
 #[derive(Debug)]
@@ -75,6 +73,9 @@ pub enum Action {
     Log,
     Disconnect(DownstreamId),
     Fallback,
+    /// Stop every component of the current mining run. The runtime then starts the next run, so
+    /// this ends mining as it stands and not JDC. From the Template Provider it ends the
+    /// connection to it, and the mining run with it.
     StopMining,
 }
 
@@ -249,8 +250,6 @@ pub enum JDCErrorKind {
     UpstreamNotFound,
     /// Cannot determine Bitcoin data directory
     InvalidBitcoinDataDir,
-    /// No upstream specified for pooled mining
-    NoUpstreamConfig(ConfigJDCMode),
     /// Cannot initialize monitoring tasks
     MonitoringServerError(String),
 }
@@ -390,10 +389,6 @@ impl fmt::Display for JDCErrorKind {
             InvalidBitcoinDataDir => write!(
                 f,
                 "Could not determine Bitcoin data directory. Please set data_dir in config."
-            ),
-            NoUpstreamConfig(mode) => write!(
-                f,
-                "No upstreams configured for {mode:?} mode - at least one upstream is required"
             ),
             MonitoringServerError(e) => write!(f, "Failed to initialize monitoring tasks: `{e:?}`"),
         }

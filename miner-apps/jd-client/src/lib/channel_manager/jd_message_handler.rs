@@ -283,9 +283,9 @@ impl HandleJobDeclarationMessagesFromServerOwnedAsync for ChannelManager {
         };
 
         // A rejected custom job would leave the downstreams mining work whose shares could never
-        // reach the Pool. JDC shuts down instead, as it does when a coinbase-only custom job can't
-        // be built. The declaration was built from the same template and outputs, so a rejection
-        // is not expected.
+        // reach the Pool. JDC ends the mining run instead (see `jdc_runtime`), as it does when a
+        // coinbase-only custom job can't be built. The declaration was built from the same
+        // template and outputs, so a rejection is not expected.
         let custom_job = custom_job.map_err(|e| {
             error!(
                 error = ?e,

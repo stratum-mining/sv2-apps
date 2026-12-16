@@ -3,12 +3,17 @@
 //! Provides [`JdcRuntime`], a structured state-machine orchestrating the Job Declarator
 //! Client's (JDC) initialization, bootstrap stages, background service loops, and graceful teardown
 //! or fallback.
+//!
+//! A [`JdcRuntime`] is one mining run: the connection to the Template Provider, the channel
+//! manager, the downstream server and the connections to an upstream. It falls back from one
+//! upstream to another by itself, and is over when JDC shuts down or when one of its components
+//! stops on an error. [`JobDeclaratorClient::start`] then starts the next one.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use async_channel::{Receiver, Sender, unbounded};
 use stratum_apps::{
-    bitcoin_core_sv2::CancellationToken,
+    app_state::ReasonCode,
     bitcoin_core_tdp::{BitcoinCoreSv2TDPConfig, connect_to_bitcoin_core},
     fallback_coordinator::FallbackCoordinator,
     mining_run::MiningRun,
@@ -16,7 +21,6 @@ use stratum_apps::{
         bitcoin::TxOut,
         parsers_sv2::{JobDeclarationOwned, MiningOwned, TemplateDistributionOwned, Tlv},
     },
-    task_manager::TaskManager,
     tp_type::{TemplateProviderType, resolve_ipc_socket_path},
     upstream_selector::{Attempt, UpstreamSelector},
     utils::types::{DownstreamId, GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS, InboundFrame, OutboundFrame},
@@ -34,8 +38,6 @@ use crate::{
     upstream::Upstream,
     utils::{UpstreamEntry, UpstreamState},
 };
-#[cfg(feature = "monitoring")]
-use std::net::SocketAddr;
 
 struct Io {
     channel_manager_to_upstream_sender: Sender<OutboundFrame>,
@@ -61,9 +63,10 @@ struct Io {
 pub(super) struct JdcRuntime<State> {
     miner_coinbase_outputs: Vec<TxOut>,
     mode: JDMode,
+    // What the components stop on, and spawn their tasks on.
+    mining_run: MiningRun,
     fallback_coordinator: FallbackCoordinator,
-    task_manager: Arc<TaskManager>,
-    jd_client: JobDeclaratorClient,
+    jd_client: Arc<JobDeclaratorClient>,
     upstreams: UpstreamSelector<UpstreamEntry>,
     state: State,
 }
@@ -74,7 +77,7 @@ struct IoReady {
     io: Io,
 }
 
-pub(super) struct TemplateProviderReady {
+struct TemplateProviderReady {
     io: Io,
 }
 
@@ -83,93 +86,30 @@ struct ChannelManagerReady {
     channel_manager: ChannelManager,
 }
 
-struct UpstreamReady {
+// What JDC mines on is settled: an upstream it is connected to, or solo.
+struct ModeReady {
     io: Io,
     channel_manager: ChannelManager,
 }
 
-struct SoloMiningReady {
+struct Running {
     io: Io,
-    channel_manager: ChannelManager,
-}
-
-pub(super) struct Running {
-    io: Io,
-}
-
-pub(super) struct Failed;
-
-#[must_use = "bootstrap errors include a partially initialized runtime that must be shut down"]
-pub(super) struct BootstrapError {
-    kind: JDCErrorKind,
-    runtime: JdcRuntime<Failed>,
-}
-
-impl BootstrapError {
-    pub(super) fn into_parts(self) -> (JDCErrorKind, JdcRuntime<Failed>) {
-        (self.kind, self.runtime)
-    }
-}
-
-impl<State> From<(JDCErrorKind, JdcRuntime<State>)> for BootstrapError {
-    fn from((kind, runtime): (JDCErrorKind, JdcRuntime<State>)) -> Self {
-        Self {
-            kind,
-            runtime: runtime.into_failed(),
-        }
-    }
 }
 
 impl<State> JdcRuntime<State> {
+    // Makes this channel manager what the monitoring server reports from, and starts the miner
+    // telemetry loop, which ends with it.
     #[cfg(feature = "monitoring")]
-    fn start_monitoring_tasks(
-        &self,
-        channel_manager: &ChannelManager,
-        monitoring_addr: SocketAddr,
-    ) -> Result<(), String> {
-        let refresh_interval = std::time::Duration::from_secs(
-            self.jd_client
-                .config
-                .monitoring_cache_refresh_secs()
-                .unwrap_or(15),
-        );
-
-        let monitoring_server = stratum_apps::monitoring::MonitoringServer::new(
-            monitoring_addr,
-            Some(Arc::new(channel_manager.clone())),
-            Some(Arc::new(channel_manager.clone())),
-            refresh_interval,
-        )
-        .map_err(|e| format!("failed to initialize monitoring server: {e}"))?;
-
-        let cancellation_token_clone = self.jd_client.cancellation_token.clone();
-        let fallback_coordinator_token = self.fallback_coordinator.token();
-        let shutdown_signal = async move {
-            tokio::select! {
-                _ = cancellation_token_clone.cancelled() => {
-                    info!("Monitoring server: received shutdown signal.");
-                }
-                _ = fallback_coordinator_token.cancelled() => {
-                    info!("Monitoring server: fallback triggered.");
-                }
-            }
-        };
-
-        self.task_manager.spawn(self.fallback_coordinator.track({
-            let cancellation_token = self.jd_client.cancellation_token.clone();
-            async move {
-                if let Err(e) = monitoring_server.run(shutdown_signal).await {
-                    error!("Monitoring server error: {:?}", e);
-                    cancellation_token.cancel();
-                }
-
-                info!("Monitoring server task exited");
-            }
-        }));
+    fn start_monitoring_tasks(&self, channel_manager: &ChannelManager) {
+        let _ = self
+            .jd_client
+            .monitoring_source
+            .set(Some(Arc::new(channel_manager.clone())));
 
         let telemetry_cm = channel_manager.clone();
-        self.task_manager.spawn(self.fallback_coordinator.track({
-            let cancellation_token = self.jd_client.cancellation_token.clone();
+        self.mining_run.spawn(self.fallback_coordinator.track({
+            let refresh_interval = self.jd_client.monitoring_refresh_interval();
+            let cancellation_token = self.mining_run.token();
             let fallback_token = self.fallback_coordinator.token();
             async move {
                 telemetry_cm
@@ -179,8 +119,6 @@ impl<State> JdcRuntime<State> {
                 info!("JDC miner telemetry task exited");
             }
         }));
-
-        Ok(())
     }
 
     async fn start_services_inner(
@@ -188,44 +126,48 @@ impl<State> JdcRuntime<State> {
         io: &Io,
         channel_manager: ChannelManager,
     ) -> Result<(), JDCErrorKind> {
-        // Start monitoring server if configured
         #[cfg(feature = "monitoring")]
-        if let Some(monitoring_addr) = self.jd_client.config.monitoring_address() {
-            info!("Initializing monitoring server on http://{monitoring_addr}");
-            self.start_monitoring_tasks(&channel_manager, monitoring_addr)
-                .map_err(JDCErrorKind::MonitoringServerError)?;
+        if self.jd_client.config.monitoring_address().is_some() {
+            self.start_monitoring_tasks(&channel_manager);
         }
 
         let config = self.jd_client.config.clone();
-        let cancellation_token = self.jd_client.cancellation_token.clone();
-        let task_manager = self.task_manager.clone();
+        let mining_run = self.mining_run.clone();
         let fallback_coordinator = self.fallback_coordinator.clone();
         let downstream_to_channel_manager_sender = io.downstream_to_channel_manager_sender.clone();
 
         channel_manager
             .clone()
             .start(
-                cancellation_token.clone(),
+                mining_run.clone(),
                 fallback_coordinator.clone(),
-                task_manager.clone(),
                 self.miner_coinbase_outputs.clone(),
             )
             .await
             .map_err(|e| e.kind)?;
 
+        let listening_address = *config.listening_address();
         channel_manager
             .start_downstream_server(
                 config.responder_credentials().clone(),
-                *config.listening_address(),
-                task_manager,
-                cancellation_token.clone(),
+                listening_address,
+                mining_run,
                 fallback_coordinator,
                 downstream_to_channel_manager_sender,
                 config.supported_downstream_extensions().to_vec(),
                 config.required_downstream_extensions().to_vec(),
             )
             .await
-            .map_err(|e| e.kind)?;
+            .map_err(|e| {
+                self.mining_run.fail(
+                    ReasonCode::ListenerFailed,
+                    format_args!("Cannot accept miners on {listening_address}: {}", e.kind),
+                );
+                e.kind
+            })?;
+        // The downstream port is open, so it is no longer what keeps JDC from being ready.
+        self.mining_run
+            .report_recovered_from(ReasonCode::ListenerFailed);
 
         if config.mode != ConfigJDCMode::SoloMining {
             self.start_upstream_probe();
@@ -237,8 +179,7 @@ impl<State> JdcRuntime<State> {
     fn pair_connector(&self) -> PairConnector {
         let config = &self.jd_client.config;
         PairConnector {
-            cancellation_token: self.jd_client.cancellation_token.clone(),
-            task_manager: self.task_manager.clone(),
+            mining_run: self.mining_run.clone(),
             required_extensions: config.required_extensions().to_vec(),
             min_version: config.min_supported_version(),
             max_version: config.max_supported_version(),
@@ -255,10 +196,8 @@ impl<State> JdcRuntime<State> {
             mode: JDMode::new(self.jd_client.config.mode),
             ..self.pair_connector()
         };
-        // The probe runs on a task manager of its own, a child of JDC's: it stops when JDC does,
-        // which waits for it then.
         self.upstreams.start_probe(
-            &self.task_manager.child(),
+            &self.mining_run,
             &self.fallback_coordinator,
             move |upstream_entry, fallback_coordinator| {
                 let connector = connector.clone();
@@ -275,78 +214,51 @@ impl<State> JdcRuntime<State> {
             },
         );
     }
-
-    fn into_failed(self) -> JdcRuntime<Failed> {
-        JdcRuntime {
-            miner_coinbase_outputs: self.miner_coinbase_outputs,
-            mode: self.mode,
-            fallback_coordinator: self.fallback_coordinator,
-            task_manager: self.task_manager,
-            jd_client: self.jd_client,
-            upstreams: self.upstreams,
-            state: Failed,
-        }
-    }
-
-    /// Performs a coordinated, graceful shutdown of the runtime.
-    ///
-    /// Signals cancellation to all active sub-services and background tasks, awaiting
-    /// their clean termination up to a configured graceful timeout, and finally marks the
-    /// owning [`JobDeclaratorClient`] as stopped — callers do not need to do so themselves.
-    pub(super) async fn shutdown(self) {
-        self.jd_client.cancellation_token.cancel();
-
-        warn!(
-            "Graceful shutdown: waiting {} seconds for tasks to finish",
-            GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS
-        );
-        if self.task_manager.finish().await {
-            info!("All tasks joined cleanly");
-        } else {
-            warn!("Forced shutdown complete");
-        }
-        self.jd_client.mark_stopped();
-        info!("JD Client shutdown complete.");
-    }
 }
 
 impl JdcRuntime<Init> {
-    pub(super) fn new(jd_client: JobDeclaratorClient) -> Result<Self, JDCErrorKind> {
-        let miner_coinbase_outputs = vec![jd_client.config.get_txout()];
-        let mode = JDMode::new(jd_client.config.mode);
-        let upstreams =
-            UpstreamSelector::new(jd_client.config.upstreams().iter().map(|u| UpstreamEntry {
-                pool_host: u.pool_address.clone(),
-                pool_port: u.pool_port,
-                jds_host: u.jds_address.clone(),
-                jds_port: u.jds_port,
-                authority_pubkey: u.authority_pubkey,
-                user_identity: u.user_identity.clone(),
-            }))
-            .with_initial_backoff(jd_client.initial_upstream_backoff);
-
-        Ok(JdcRuntime {
-            miner_coinbase_outputs,
-            mode,
+    /// The runtime of `mining_run`. `upstreams` is the same for every run, as it remembers which
+    /// of them failed.
+    pub(super) fn new(
+        jd_client: Arc<JobDeclaratorClient>,
+        mining_run: &MiningRun,
+        upstreams: UpstreamSelector<UpstreamEntry>,
+    ) -> Self {
+        JdcRuntime {
+            miner_coinbase_outputs: jd_client.config.get_txout().into_iter().collect(),
+            mode: JDMode::new(jd_client.config.mode),
+            mining_run: mining_run.clone(),
             fallback_coordinator: FallbackCoordinator::new(),
-            task_manager: Arc::new(TaskManager::new(jd_client.cancellation_token.clone())),
             jd_client,
             upstreams,
             state: Init,
-        })
+        }
     }
 
-    /// Drives the linear bootstrap sequence of the JDC, transitioning the runtime
-    /// from [`Init`] to the active [`Running`] state.
+    /// Mines until the run is stopped, falling back from one upstream to another. An error is why
+    /// it could not start or go on.
     ///
-    /// If an intermediate phase fails, the caller receives the partially initialized
-    /// runtime and is responsible for shutting down any resources that were already started.
-    pub(super) async fn bootstrap(self) -> Result<JdcRuntime<Running>, BootstrapError> {
-        let runtime = self.bootstrap_io();
+    /// What it started is left for the owner of the run to finish.
+    pub(super) async fn mine(self) -> Result<(), JDCErrorKind> {
+        let mut running = self
+            .bootstrap_io()
+            .bootstrap_template_provider()
+            .await?
+            .bootstrap_mining()
+            .await?;
 
-        let runtime = runtime.bootstrap_template_provider().await?;
-
-        runtime.bootstrap_mining().await
+        loop {
+            match running.wait().await {
+                RuntimeEvent::Stopped => return Ok(()),
+                RuntimeEvent::Fallback => {
+                    running = running
+                        .cleanup_for_fallback()
+                        .await?
+                        .bootstrap_mining()
+                        .await?;
+                }
+            }
+        }
     }
 
     fn bootstrap_io(self) -> JdcRuntime<IoReady> {
@@ -367,8 +279,8 @@ impl JdcRuntime<Init> {
         JdcRuntime {
             miner_coinbase_outputs: self.miner_coinbase_outputs,
             mode: self.mode,
+            mining_run: self.mining_run,
             fallback_coordinator: self.fallback_coordinator,
-            task_manager: self.task_manager,
             jd_client: self.jd_client,
             upstreams: self.upstreams,
             state: IoReady {
@@ -394,41 +306,43 @@ impl JdcRuntime<Init> {
 }
 
 impl JdcRuntime<IoReady> {
+    // Connects to the Template Provider, or reports why it cannot be reached.
     async fn bootstrap_template_provider(
         self,
-    ) -> Result<JdcRuntime<TemplateProviderReady>, (JDCErrorKind, JdcRuntime<IoReady>)> {
+    ) -> Result<JdcRuntime<TemplateProviderReady>, JDCErrorKind> {
         match self.jd_client.config.template_provider_type().clone() {
             TemplateProviderType::Sv2Tp {
                 address,
                 public_key,
             } => {
-                let template_receiver = match Sv2Tp::new(
+                let report_unreachable = |kind: &JDCErrorKind| {
+                    self.mining_run.fail(
+                        ReasonCode::TemplateProviderUnreachable,
+                        format_args!("Cannot use the Template Provider at {address}: {kind}"),
+                    );
+                };
+                let template_receiver = Sv2Tp::new(
                     address.clone(),
                     public_key,
                     self.state.io.channel_manager_to_tp_receiver.clone(),
                     self.state.io.tp_to_channel_manager_sender.clone(),
-                    self.jd_client.cancellation_token.clone(),
-                    self.task_manager.clone(),
+                    &self.mining_run,
                 )
                 .await
-                {
-                    Ok(template_receiver) => template_receiver,
-                    Err(e) => {
-                        error!(error = ?e, "Failed to initialize SV2 template receiver");
-                        return Err((e.kind, self));
-                    }
-                };
+                .map_err(|e| {
+                    error!(error = ?e, "Failed to initialize SV2 template receiver");
+                    report_unreachable(&e.kind);
+                    e.kind
+                })?;
 
-                let cancellation_token_tp = self.jd_client.cancellation_token.clone();
-                let task_manager_cl = self.task_manager.clone();
-
-                if let Err(e) = template_receiver
-                    .start(address, cancellation_token_tp, task_manager_cl)
+                template_receiver
+                    .start(address.clone(), self.mining_run.clone())
                     .await
-                {
-                    error!(error = ?e, "Failed to start SV2 template receiver");
-                    return Err((e.kind, self));
-                }
+                    .map_err(|e| {
+                        error!(error = ?e, "Failed to start SV2 template receiver");
+                        report_unreachable(&e.kind);
+                        e.kind
+                    })?;
 
                 info!("Sv2 Template Provider setup done");
             }
@@ -438,15 +352,9 @@ impl JdcRuntime<IoReady> {
                 fee_threshold,
                 min_interval,
             } => {
-                let unix_socket_path = match resolve_ipc_socket_path(&network, data_dir) {
-                    Some(unix_socket_path) => unix_socket_path,
-                    None => {
-                        error!(
-                            "Could not determine Bitcoin data directory. Please set data_dir in config."
-                        );
-                        return Err((JDCErrorKind::InvalidBitcoinDataDir, self));
-                    }
-                };
+                // JDC checked at startup that there is one.
+                let unix_socket_path = resolve_ipc_socket_path(&network, data_dir)
+                    .ok_or(JDCErrorKind::InvalidBitcoinDataDir)?;
 
                 info!(
                     "Using Bitcoin Core IPC socket at: {}",
@@ -476,25 +384,21 @@ impl JdcRuntime<IoReady> {
                     outgoing_tdp_sender,
                 };
 
-                // The connection gets a mining run of its own, which lasts as long as JDC does: it
-                // fails when Bitcoin Core goes away, and that shuts JDC down.
-                let mining_run = MiningRun::new(&self.task_manager);
-                if !connect_to_bitcoin_core(bitcoin_core_config, mining_run.clone()).await {
-                    return Err((JDCErrorKind::CouldNotInitiateSystem, self));
+                // Mining starts once the connection is made, so that JDC connects to no upstream
+                // and accepts no downstream while Bitcoin Core cannot be reached.
+                if !connect_to_bitcoin_core(bitcoin_core_config, self.mining_run.clone()).await {
+                    return Err(JDCErrorKind::CouldNotInitiateSystem);
                 }
-                let shutdown = self.jd_client.cancellation_token.clone();
-                self.task_manager.spawn(async move {
-                    mining_run.cancelled().await;
-                    shutdown.cancel();
-                });
             }
         }
+        self.mining_run
+            .report_recovered_from(ReasonCode::TemplateProviderUnreachable);
 
         Ok(JdcRuntime {
             miner_coinbase_outputs: self.miner_coinbase_outputs,
             mode: self.mode,
+            mining_run: self.mining_run,
             fallback_coordinator: self.fallback_coordinator,
-            task_manager: self.task_manager,
             jd_client: self.jd_client,
             upstreams: self.upstreams,
             state: TemplateProviderReady { io: self.state.io },
@@ -503,38 +407,28 @@ impl JdcRuntime<IoReady> {
 }
 
 impl JdcRuntime<TemplateProviderReady> {
-    pub(super) async fn bootstrap_mining(self) -> Result<JdcRuntime<Running>, BootstrapError> {
+    async fn bootstrap_mining(self) -> Result<JdcRuntime<Running>, JDCErrorKind> {
         let runtime = self.bootstrap_channel_manager().await?;
 
         if runtime.jd_client.config.mode == ConfigJDCMode::SoloMining {
-            return Ok(runtime.into_solo_mining().start_services().await?);
+            return runtime.into_solo_mining().start_services().await;
         }
 
         match runtime.try_upstream().await {
-            Ok(upstream_ready) => Ok(upstream_ready.start_services().await?),
-            Err((JDCErrorKind::NoUpstreamConfig(mode), runtime)) => {
-                error!(
-                    ?mode,
-                    "Invalid configuration: JDC mode is non-solo ({:?}) but no upstream server addresses were configured",
-                    mode
-                );
-                Err((JDCErrorKind::NoUpstreamConfig(mode), runtime).into())
-            }
-            Err((_, template_provider_ready)) => {
+            Ok(upstream_ready) => upstream_ready.start_services().await,
+            // Solo mining does not go on without templates either.
+            Err((kind, runtime)) if runtime.mining_run.is_cancelled() => Err(kind),
+            Err((_, runtime)) => {
                 info!("Upstream initialization failed; falling back to solo mining mode");
-                Ok(template_provider_ready
-                    .into_solo_mining()
-                    .start_services()
-                    .await?)
+                runtime.into_solo_mining().start_services().await
             }
         }
     }
 
     async fn bootstrap_channel_manager(
         self,
-    ) -> Result<JdcRuntime<ChannelManagerReady>, (JDCErrorKind, JdcRuntime<TemplateProviderReady>)>
-    {
-        let channel_manager = match ChannelManager::new(
+    ) -> Result<JdcRuntime<ChannelManagerReady>, JDCErrorKind> {
+        let channel_manager = ChannelManager::new(
             self.jd_client.config.clone(),
             self.state.io.channel_manager_to_upstream_sender.clone(),
             self.state.io.upstream_to_channel_manager_receiver.clone(),
@@ -549,16 +443,13 @@ impl JdcRuntime<TemplateProviderReady> {
             self.mode.clone(),
         )
         .await
-        {
-            Ok(cm) => cm,
-            Err(e) => return Err((e.kind, self)),
-        };
+        .map_err(|e| e.kind)?;
 
         Ok(JdcRuntime {
             miner_coinbase_outputs: self.miner_coinbase_outputs,
             mode: self.mode,
+            mining_run: self.mining_run,
             fallback_coordinator: self.fallback_coordinator,
-            task_manager: self.task_manager,
             jd_client: self.jd_client,
             upstreams: self.upstreams,
             state: ChannelManagerReady {
@@ -572,32 +463,17 @@ impl JdcRuntime<TemplateProviderReady> {
 impl JdcRuntime<ChannelManagerReady> {
     async fn try_upstream(
         self,
-    ) -> Result<JdcRuntime<UpstreamReady>, (JDCErrorKind, JdcRuntime<ChannelManagerReady>)> {
-        if self.upstreams.is_empty() {
-            return Err((
-                JDCErrorKind::NoUpstreamConfig(self.jd_client.config.mode),
-                self,
-            ));
-        }
-
+    ) -> Result<JdcRuntime<ModeReady>, (JDCErrorKind, JdcRuntime<ChannelManagerReady>)> {
         info!("Attempting to initialize upstream...");
 
         match self.initialize_jd().await {
             Ok((upstream, job_declarator, user_identity)) => {
                 upstream
-                    .start(
-                        self.jd_client.cancellation_token.clone(),
-                        self.fallback_coordinator.clone(),
-                        self.task_manager.clone(),
-                    )
+                    .start(self.mining_run.clone(), self.fallback_coordinator.clone())
                     .await;
 
                 job_declarator
-                    .start(
-                        self.jd_client.cancellation_token.clone(),
-                        self.fallback_coordinator.clone(),
-                        self.task_manager.clone(),
-                    )
+                    .start(self.mining_run.clone(), self.fallback_coordinator.clone())
                     .await;
 
                 self.state.channel_manager.set_user_identity(user_identity);
@@ -610,35 +486,38 @@ impl JdcRuntime<ChannelManagerReady> {
                 Ok(JdcRuntime {
                     miner_coinbase_outputs: self.miner_coinbase_outputs,
                     mode: self.mode,
+                    mining_run: self.mining_run,
                     fallback_coordinator: self.fallback_coordinator,
-                    task_manager: self.task_manager,
                     jd_client: self.jd_client,
                     upstreams: self.upstreams,
-                    state: UpstreamReady {
+                    state: ModeReady {
                         io: self.state.io,
                         channel_manager: self.state.channel_manager,
                     },
                 })
             }
             Err(e) => {
-                tracing::error!("Failed to initialize upstream: {:?}", e);
+                // A run that is stopped while it connects has not failed at it.
+                if !self.mining_run.is_cancelled() {
+                    tracing::error!("Failed to initialize upstream: {:?}", e);
+                }
                 Err((e, self))
             }
         }
     }
 
-    fn into_solo_mining(self) -> JdcRuntime<SoloMiningReady> {
+    fn into_solo_mining(self) -> JdcRuntime<ModeReady> {
         info!("Starting in solo mining mode");
         self.mode.set_solo_mining();
 
         JdcRuntime {
             miner_coinbase_outputs: self.miner_coinbase_outputs,
             mode: self.mode,
+            mining_run: self.mining_run,
             fallback_coordinator: self.fallback_coordinator,
-            task_manager: self.task_manager,
             jd_client: self.jd_client,
             upstreams: self.upstreams,
-            state: SoloMiningReady {
+            state: ModeReady {
                 io: self.state.io,
                 channel_manager: self.state.channel_manager,
             },
@@ -669,8 +548,8 @@ impl JdcRuntime<ChannelManagerReady> {
 
         tokio::select! {
             biased;
-            _ = self.jd_client.cancellation_token.cancelled() => {
-                info!("Shutdown requested while connecting to an upstream");
+            _ = self.mining_run.cancelled() => {
+                info!("Told to stop while connecting to an upstream");
                 Err(JDCErrorKind::CouldNotInitiateSystem)
             }
             outcome = walk => match outcome {
@@ -686,8 +565,7 @@ impl JdcRuntime<ChannelManagerReady> {
 // any runtime state.
 #[derive(Clone)]
 struct PairConnector {
-    cancellation_token: CancellationToken,
-    task_manager: Arc<TaskManager>,
+    mining_run: MiningRun,
     required_extensions: Vec<u16>,
     min_version: u16,
     max_version: u16,
@@ -741,9 +619,8 @@ impl PairConnector {
             upstream_entry,
             channels.upstream_to_channel_manager,
             channels.channel_manager_to_upstream,
-            self.cancellation_token.clone(),
+            &self.mining_run,
             fallback_coordinator.clone(),
-            self.task_manager.clone(),
             self.required_extensions.clone(),
         )
         .await
@@ -757,10 +634,9 @@ impl PairConnector {
             upstream_entry,
             channels.jd_to_channel_manager,
             channels.channel_manager_to_jd,
-            self.cancellation_token.clone(),
+            &self.mining_run,
             fallback_coordinator,
             self.mode.clone(),
-            self.task_manager.clone(),
         )
         .await
         .map_err(|e| e.kind)?;
@@ -773,24 +649,19 @@ impl PairConnector {
     }
 }
 
-impl JdcRuntime<UpstreamReady> {
-    /// Activates the background execution loops of the [`ChannelManager`], downstream server, and
-    /// monitoring server, transitioning the runtime to [`Running`].
-    async fn start_services(
-        self,
-    ) -> Result<JdcRuntime<Running>, (JDCErrorKind, JdcRuntime<UpstreamReady>)> {
-        if let Err(e) = self
-            .start_services_inner(&self.state.io, self.state.channel_manager.clone())
-            .await
-        {
-            return Err((e, self));
-        }
+impl JdcRuntime<ModeReady> {
+    /// Activates the background execution loops of the [`ChannelManager`] and the downstream
+    /// server, and makes the channel manager what the monitoring server reports from,
+    /// transitioning the runtime to [`Running`].
+    async fn start_services(self) -> Result<JdcRuntime<Running>, JDCErrorKind> {
+        self.start_services_inner(&self.state.io, self.state.channel_manager.clone())
+            .await?;
 
         Ok(JdcRuntime {
             miner_coinbase_outputs: self.miner_coinbase_outputs,
             mode: self.mode,
+            mining_run: self.mining_run,
             fallback_coordinator: self.fallback_coordinator,
-            task_manager: self.task_manager,
             jd_client: self.jd_client,
             upstreams: self.upstreams,
             state: Running { io: self.state.io },
@@ -798,47 +669,22 @@ impl JdcRuntime<UpstreamReady> {
     }
 }
 
-impl JdcRuntime<SoloMiningReady> {
-    /// Activates the background execution loops of the [`ChannelManager`], downstream server, and
-    /// monitoring server, transitioning the runtime to [`Running`].
-    async fn start_services(
-        self,
-    ) -> Result<JdcRuntime<Running>, (JDCErrorKind, JdcRuntime<SoloMiningReady>)> {
-        if let Err(e) = self
-            .start_services_inner(&self.state.io, self.state.channel_manager.clone())
-            .await
-        {
-            return Err((e, self));
-        }
-
-        Ok(JdcRuntime {
-            miner_coinbase_outputs: self.miner_coinbase_outputs,
-            mode: self.mode,
-            fallback_coordinator: self.fallback_coordinator,
-            task_manager: self.task_manager,
-            jd_client: self.jd_client,
-            upstreams: self.upstreams,
-            state: Running { io: self.state.io },
-        })
-    }
-}
-
-pub(super) enum RuntimeEvent {
-    Shutdown,
+// What a running runtime waits for.
+enum RuntimeEvent {
+    // The run is stopped: JDC shuts down, or a component stopped on an error.
+    Stopped,
+    // The current upstream is to be left.
     Fallback,
 }
 
 impl JdcRuntime<Running> {
-    pub(super) async fn wait(&self) -> RuntimeEvent {
-        info!("Spawning status listener task...");
+    async fn wait(&self) -> RuntimeEvent {
         let fallback_token = self.fallback_coordinator.token();
 
         tokio::select! {
             biased;
 
-            _ = self.jd_client.cancellation_token.cancelled() => {
-                RuntimeEvent::Shutdown
-            }
+            _ = self.mining_run.cancelled() => RuntimeEvent::Stopped,
             _ = fallback_token.cancelled() => {
                 if self.upstreams.disconnected() {
                     warn!("Upstream/Job Declarator connection dropped — attempting reconnection...");
@@ -850,13 +696,24 @@ impl JdcRuntime<Running> {
         }
     }
 
-    pub(super) async fn cleanup_for_fallback(self) -> JdcRuntime<TemplateProviderReady> {
-        // trigger fallback and wait for all components to finish cleanup
-        self.fallback_coordinator.trigger_fallback_and_wait().await;
+    // Leaves the current upstream, and returns the runtime ready to mine on another one. The
+    // connection to the Template Provider stays. A component that does not stop in time ends the
+    // run, which aborts it.
+    async fn cleanup_for_fallback(self) -> Result<JdcRuntime<TemplateProviderReady>, JDCErrorKind> {
+        self.mining_run.report_starting();
+        #[cfg(feature = "monitoring")]
+        let _ = self.jd_client.monitoring_source.set(None);
+
+        let timeout = Duration::from_secs(GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS);
+        tokio::time::timeout(
+            timeout,
+            self.fallback_coordinator.trigger_fallback_and_wait(),
+        )
+        .await
+        .map_err(|_| JDCErrorKind::Timeout)?;
         info!("All components finished fallback cleanup");
 
         self.mode.set_solo_mining();
-        info!("Existing Upstream or JD instance taken out. Preparing fallback.");
 
         let (channel_manager_to_upstream_sender, channel_manager_to_upstream_receiver) =
             unbounded();
@@ -885,14 +742,14 @@ impl JdcRuntime<Running> {
             tp_to_channel_manager_receiver: self.state.io.tp_to_channel_manager_receiver,
         };
 
-        JdcRuntime {
+        Ok(JdcRuntime {
             miner_coinbase_outputs: self.miner_coinbase_outputs,
             mode: self.mode,
+            mining_run: self.mining_run,
             fallback_coordinator: FallbackCoordinator::new(),
-            task_manager: self.task_manager,
             jd_client: self.jd_client,
             upstreams: self.upstreams,
             state: TemplateProviderReady { io: new_io },
-        }
+        })
     }
 }

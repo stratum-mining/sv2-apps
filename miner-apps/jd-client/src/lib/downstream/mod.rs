@@ -11,9 +11,11 @@ use async_channel::{Receiver, RecvError, Sender, unbounded};
 #[cfg(feature = "monitoring")]
 use stratum_apps::monitoring::client::Sv2ClientKind;
 use stratum_apps::{
+    app_state::ReasonCode,
     bitcoin_core_sv2::CancellationToken,
     channel_utils::ReceiverCleanup,
     fallback_coordinator::FallbackCoordinator,
+    mining_run::MiningRun,
     network_helpers::noise_stream::NoiseTcpStream,
     stratum_core::{
         channels_sv2::server::{
@@ -26,7 +28,6 @@ use stratum_apps::{
         parsers_sv2::{Tlv, parse_message_frame_with_tlvs},
     },
     sync::{SharedLock, SharedMap},
-    task_manager::TaskManager,
     utils::types::{DownstreamId, InboundFrame, OutboundFrame},
 };
 use tracing::{debug, error, warn};
@@ -84,7 +85,7 @@ pub struct Downstream {
     pub required_extensions: Vec<u16>,
     downstream_io: DownstreamIo,
     pub downstream_id: DownstreamId,
-    /// Per-connection cancellation token (child of the global token).
+    /// Per-connection cancellation token (child of the mining run's stop token).
     /// Cancelled when this downstream's message loop exits, causing
     /// the associated I/O tasks to shut down.
     pub downstream_cancellation_token: CancellationToken,
@@ -96,10 +97,10 @@ impl Downstream {
         &self,
         context: &str,
         e: &JDCError<error::Downstream>,
-        cancellation_token: &CancellationToken,
+        mining_run: &MiningRun,
         fallback_token: &CancellationToken,
     ) -> LoopControl {
-        if cancellation_token.is_cancelled() {
+        if mining_run.is_cancelled() {
             debug!(
                 downstream_id = self.downstream_id,
                 error_kind = ?e.kind,
@@ -139,9 +140,9 @@ impl Downstream {
                 warn!(
                     downstream_id = self.downstream_id,
                     error_kind = ?e.kind,
-                    "{context} requested shutdown; cancelling global token"
+                    "{context} requested to stop mining"
                 );
-                cancellation_token.cancel();
+                mining_run.fail(ReasonCode::InternalError, &e.kind);
                 LoopControl::Break
             }
             other => {
@@ -165,9 +166,8 @@ impl Downstream {
         channel_manager_sender: Sender<(DownstreamId, MiningOwned, Option<Vec<Tlv>>)>,
         channel_manager_receiver: Receiver<(MiningOwned, Option<Vec<Tlv>>)>,
         noise_stream: NoiseTcpStream,
-        cancellation_token: CancellationToken,
+        mining_run: &MiningRun,
         fallback_coordinator: FallbackCoordinator,
-        task_manager: Arc<TaskManager>,
         supported_extensions: Vec<u16>,
         required_extensions: Vec<u16>,
     ) -> Self {
@@ -177,9 +177,9 @@ impl Downstream {
 
         // Create a per-connection child token so we can cancel this
         // connection's I/O tasks independently of the global shutdown.
-        let downstream_cancellation_token = cancellation_token.child_token();
+        let downstream_cancellation_token = mining_run.child_token();
         spawn_io_tasks(
-            task_manager,
+            mining_run,
             noise_stream_reader,
             noise_stream_writer,
             outbound_rx,
@@ -250,9 +250,8 @@ impl Downstream {
     /// - Forwards channel manager messages back to the downstream peer.
     pub async fn start(
         mut self,
-        cancellation_token: CancellationToken,
+        mining_run: MiningRun,
         fallback_coordinator: FallbackCoordinator,
-        task_manager: Arc<TaskManager>,
         on_disconnect: impl FnOnce(DownstreamId) + Send + 'static,
     ) {
         let fallback_token = fallback_coordinator.token();
@@ -267,7 +266,7 @@ impl Downstream {
             _ = self.handle_error_action(
                 "Downstream::setup_connection_with_downstream",
                 &e,
-                &cancellation_token,
+                &mining_run,
                 &fallback_token,
             );
             on_disconnect(self.downstream_id);
@@ -275,7 +274,7 @@ impl Downstream {
             return;
         }
 
-        task_manager.spawn(fallback_coordinator.track(async move {
+        mining_run.clone().spawn(fallback_coordinator.track(async move {
             loop {
                 let self_clone_1 = self.clone();
                 let downstream_id = self_clone_1.downstream_id;
@@ -283,11 +282,11 @@ impl Downstream {
                 // Each message arm only receives. A handler runs in its arm's body, where a message
                 // on another channel cannot stop it, and shutdown and fallback are looked at again
                 // once it returns. A handler that waits holds both back for as long as it waits,
-                // and nothing bounds fallback's wait for this loop, so whatever a handler awaits
-                // has to be bounded.
+                // and a fallback that waits for this loop past the graceful timeout ends the
+                // mining run, so whatever a handler awaits has to be bounded.
                 tokio::select! {
                     biased;
-                    _ = cancellation_token.cancelled() => {
+                    _ = mining_run.cancelled() => {
                         debug!("Downstream {downstream_id}: received stop signal");
                         break;
                     }
@@ -311,7 +310,7 @@ impl Downstream {
                             if let LoopControl::Break = self.handle_error_action(
                                 "Downstream::handle_message_from_downstream",
                                 &e,
-                                &cancellation_token,
+                                &mining_run,
                                 &fallback_token,
                             ) {
                                 break;
@@ -324,7 +323,7 @@ impl Downstream {
                             if let LoopControl::Break = self.handle_error_action(
                                 "Downstream::handle_message_from_channel_manager",
                                 &e,
-                                &cancellation_token,
+                                &mining_run,
                                 &fallback_token,
                             ) {
                                 break;
@@ -334,7 +333,7 @@ impl Downstream {
 
                 }
             }
-            if !cancellation_token.is_cancelled() && !fallback_token.is_cancelled() {
+            if !mining_run.is_cancelled() && !fallback_token.is_cancelled() {
                 // Only remove downstream when system is not going through shutdown
                 // or fallback. As in those cases we initialize new set of subsystems
                 // and free old allocated memory.
@@ -449,7 +448,7 @@ impl Downstream {
 mod tests {
     use super::*;
     use crate::utils::{create_close_channel_msg, get_setup_connection_message};
-    use stratum_apps::stratum_core::parsers_sv2::CommonMessagesOwned;
+    use stratum_apps::{stratum_core::parsers_sv2::CommonMessagesOwned, task_manager::TaskManager};
 
     // A peer sends framed bytes, so a test standing in for one has to frame and serialize the
     // message it injects.
@@ -503,9 +502,8 @@ mod tests {
             .unwrap();
         downstream
             .start(
-                CancellationToken::new(),
+                MiningRun::new(&TaskManager::default()),
                 FallbackCoordinator::new(),
-                Arc::new(TaskManager::default()),
                 |_| {},
             )
             .await;
