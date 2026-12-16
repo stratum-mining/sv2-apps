@@ -1,8 +1,8 @@
 //! The connection to Bitcoin Core over IPC that Pool and JDC take their templates from.
 
-use crate::task_manager::ChildTaskManager;
+use crate::{app_state::ReasonCode, mining_run::MiningRun};
 use async_channel::{Receiver, Sender};
-use bitcoin_core_sv2::{CancellationToken, runtime_api::template_distribution_protocol};
+use bitcoin_core_sv2::runtime_api::template_distribution_protocol;
 use std::{path::PathBuf, thread::JoinHandle};
 use stratum_core::parsers_sv2::TemplateDistributionOwned;
 use tracing::{error, info};
@@ -17,6 +17,14 @@ pub struct BitcoinCoreSv2TDPConfig {
     pub outgoing_tdp_sender: Sender<TemplateDistributionOwned>,
 }
 
+// Bitcoin Core went away, unless the connection ended because it was told to.
+fn connection_lost(mining_run: &MiningRun) {
+    mining_run.fail(
+        ReasonCode::TemplateProviderUnreachable,
+        "Lost the connection to Bitcoin Core",
+    );
+}
+
 // Waits for the thread of a connection without holding up the runtime meanwhile.
 async fn join(thread: JoinHandle<()>) {
     info!("Waiting for BitcoinCoreSv2TDP dedicated thread to shutdown...");
@@ -29,19 +37,18 @@ async fn join(thread: JoinHandle<()>) {
 
 /// Connects to Bitcoin Core and serves the Template Distribution Protocol over that connection
 /// on a dedicated thread. Resolves once the connection is made, and tells whether it was: it was
-/// not if Bitcoin Core could not be reached, or if `cancellation_token` was cancelled first. The
-/// reason is logged.
+/// not if Bitcoin Core could not be reached, or if `mining_run` was stopped first.
 ///
-/// The connection and `cancellation_token` end together: the token is cancelled when Bitcoin Core
-/// goes away, and cancelling it ends the connection. A task of `task_manager` then waits for the
-/// thread, so whoever waits for those tasks waits for the connection to be gone too.
+/// The connection and `mining_run` end together: the run fails with
+/// [`ReasonCode::TemplateProviderUnreachable`] when the connection cannot be made or Bitcoin Core
+/// goes away, and stopping the run ends the connection. A task of the run then waits for the
+/// thread, so whoever finishes the run waits for the connection to be gone too.
 pub async fn connect_to_bitcoin_core(
     bitcoin_core_config: BitcoinCoreSv2TDPConfig,
-    cancellation_token: CancellationToken,
-    task_manager: ChildTaskManager,
+    mining_run: MiningRun,
 ) -> bool {
-    // Cancelling `cancellation_token` ends the connection, as it cancels this child of it.
-    let bitcoin_core_sv2_token = cancellation_token.child_token();
+    // Stopping the run ends the connection, as it cancels this child of its token.
+    let bitcoin_core_sv2_token = mining_run.child_token();
     let (connected_sender, connected_receiver) = tokio::sync::oneshot::channel::<()>();
 
     // spawn a dedicated thread to run the BitcoinCoreSv2TDP instance
@@ -49,13 +56,14 @@ pub async fn connect_to_bitcoin_core(
     // `bitcoin-core-sv2`, which are not `Send`
     let thread = std::thread::spawn({
         let bitcoin_core_sv2_token = bitcoin_core_sv2_token.clone();
+        let mining_run = mining_run.clone();
         move || {
             // we need a dedicated runtime so we can spawn an async task inside the LocalSet
             let rt = match tokio::runtime::Runtime::new() {
                 Ok(rt) => rt,
                 Err(e) => {
                     error!("Failed to create Tokio runtime: {:?}", e);
-                    bitcoin_core_sv2_token.cancel();
+                    mining_run.fail(ReasonCode::InternalError, e);
                     return;
                 }
             };
@@ -80,7 +88,7 @@ pub async fn connect_to_bitcoin_core(
                             tracing::debug!("BitcoinCoreSv2TDP bootstrap gave way to cancellation");
                         } else {
                             error!("Failed to create BitcoinCoreToSv2: {:?}", e);
-                            bitcoin_core_sv2_token.cancel();
+                            mining_run.fail(ReasonCode::TemplateProviderUnreachable, e);
                         }
                         return;
                     }
@@ -92,15 +100,19 @@ pub async fn connect_to_bitcoin_core(
                 // run the BitcoinCoreSv2TDP instance, which will block until the cancellation
                 // token is activated
                 sv2_bitcoin_core.run().await;
+
+                // Reported before the instance closes its channels, which is an error for the
+                // component at their other end.
+                connection_lost(&mining_run);
             });
         }
     });
 
-    // Cancels the token when the connection ends on its own. Either way the thread is on its way
-    // out by then, and is waited for.
-    task_manager.spawn(async move {
+    // Stops the run when the connection ends on its own. Either way the thread is on its way out
+    // by then, and is waited for.
+    mining_run.clone().spawn(async move {
         bitcoin_core_sv2_token.cancelled().await;
-        cancellation_token.cancel();
+        connection_lost(&mining_run);
         join(thread).await;
     });
 

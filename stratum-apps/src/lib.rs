@@ -94,6 +94,10 @@ pub mod payout;
 #[cfg(feature = "fallback-coordinator")]
 pub mod fallback_coordinator;
 
+/// Whether an application is doing its job and, when it is not, why
+#[cfg(feature = "tokio-util")]
+pub mod app_state;
+
 /// One run of mining, which an application outlives and follows with the next
 #[cfg(feature = "tokio-util")]
 pub mod mining_run;

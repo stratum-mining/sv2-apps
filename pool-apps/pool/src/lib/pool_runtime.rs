@@ -308,13 +308,7 @@ impl PoolRuntime<JdsReady> {
 
                 // Mining starts once the connection is made, so that no downstream is accepted
                 // while Bitcoin Core cannot be reached.
-                if !connect_to_bitcoin_core(
-                    bitcoin_core_config,
-                    cancellation_token.clone(),
-                    task_manager.clone(),
-                )
-                .await
-                {
+                if !connect_to_bitcoin_core(bitcoin_core_config, self.mining_run.clone()).await {
                     return Err(PoolErrorKind::CouldNotInitiateSystem);
                 }
             }

@@ -11,6 +11,7 @@ use stratum_apps::{
     bitcoin_core_sv2::CancellationToken,
     bitcoin_core_tdp::{BitcoinCoreSv2TDPConfig, connect_to_bitcoin_core},
     fallback_coordinator::FallbackCoordinator,
+    mining_run::MiningRun,
     stratum_core::{
         bitcoin::TxOut,
         parsers_sv2::{JobDeclarationOwned, MiningOwned, TemplateDistributionOwned, Tlv},
@@ -146,7 +147,7 @@ impl<State> JdcRuntime<State> {
         let shutdown_signal = async move {
             tokio::select! {
                 _ = cancellation_token_clone.cancelled() => {
-                    info!("Monitoring server: received stop signal.");
+                    info!("Monitoring server: received shutdown signal.");
                 }
                 _ = fallback_coordinator_token.cancelled() => {
                     info!("Monitoring server: fallback triggered.");
@@ -475,17 +476,17 @@ impl JdcRuntime<IoReady> {
                     outgoing_tdp_sender,
                 };
 
-                // The connection runs on a task manager of its own, a child of JDC's, which waits
-                // for it when JDC shuts down.
-                if !connect_to_bitcoin_core(
-                    bitcoin_core_config,
-                    self.jd_client.cancellation_token.clone(),
-                    self.task_manager.child(),
-                )
-                .await
-                {
+                // The connection gets a mining run of its own, which lasts as long as JDC does: it
+                // fails when Bitcoin Core goes away, and that shuts JDC down.
+                let mining_run = MiningRun::new(&self.task_manager);
+                if !connect_to_bitcoin_core(bitcoin_core_config, mining_run.clone()).await {
                     return Err((JDCErrorKind::CouldNotInitiateSystem, self));
                 }
+                let shutdown = self.jd_client.cancellation_token.clone();
+                self.task_manager.spawn(async move {
+                    mining_run.cancelled().await;
+                    shutdown.cancel();
+                });
             }
         }
 

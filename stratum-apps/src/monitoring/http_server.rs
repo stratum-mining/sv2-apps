@@ -16,7 +16,10 @@ use super::{
     snapshot_cache::SnapshotCache,
     sv1::{Sv1ClientInfo, Sv1ClientsMonitoring, Sv1ClientsSummary},
 };
-use crate::task_manager::TaskManager;
+use crate::{
+    app_state::{AppState, ReasonCode, StateResponse},
+    task_manager::TaskManager,
+};
 use axum::{
     Router,
     extract::{Path, Query, State},
@@ -53,6 +56,7 @@ use utoipa_swagger_ui::SwaggerUi;
     ),
     paths(
         handle_health,
+        handle_state,
         handle_global,
         handle_server,
         handle_server_channels,
@@ -76,6 +80,8 @@ use utoipa_swagger_ui::SwaggerUi;
         Sv1ClientInfo,
         Sv1ClientsSummary,
         HealthResponse,
+        StateResponse,
+        ReasonCode,
         ErrorResponse,
         ServerResponse,
         ServerChannelsResponse,
@@ -86,6 +92,7 @@ use utoipa_swagger_ui::SwaggerUi;
     )),
     tags(
         (name = "health", description = "Health check endpoints"),
+        (name = "state", description = "What the application is doing"),
         (name = "global", description = "Global statistics"),
         (name = "server", description = "Server (upstream) monitoring"),
         (name = "clients", description = "Clients (downstream) monitoring"),
@@ -100,6 +107,7 @@ struct ServerState {
     cache: Arc<SnapshotCache>,
     start_time: u64,
     metrics: PrometheusMetrics,
+    app_state: Option<Arc<AppState>>,
 }
 
 const DEFAULT_LIMIT: usize = 25;
@@ -198,8 +206,17 @@ impl MonitoringServer {
                 cache,
                 start_time,
                 metrics,
+                app_state: None,
             },
         })
+    }
+
+    /// Add the state of the application, which `/api/v1/state` reports
+    ///
+    /// This must be called before `run()`.
+    pub fn with_app_state(mut self, app_state: Arc<AppState>) -> Self {
+        self.state.app_state = Some(app_state);
+        self
     }
 
     /// Add Sv1 clients monitoring (optional, for Translator Proxy only)
@@ -291,6 +308,7 @@ impl BoundMonitoringServer {
         // Versioned JSON API under /api/v1
         let api_v1 = Router::new()
             .route(routes::segments::HEALTH, get(handle_health))
+            .route(routes::segments::STATE, get(handle_state))
             .route(routes::segments::GLOBAL, get(handle_global))
             .route(routes::segments::SERVER, get(handle_server))
             .route(
@@ -454,6 +472,10 @@ async fn handle_root() -> Json<RootResponse> {
         "OpenAPI specification".to_string(),
     );
     endpoints.insert(routes::HEALTH.to_string(), "Health check".to_string());
+    endpoints.insert(
+        routes::STATE.to_string(),
+        "State of the application".to_string(),
+    );
     endpoints.insert(routes::GLOBAL.to_string(), "Global statistics".to_string());
     endpoints.insert(routes::SERVER.to_string(), "Server metadata".to_string());
     endpoints.insert(
@@ -516,6 +538,32 @@ async fn handle_health() -> Json<HealthResponse> {
             .unwrap_or_default()
             .as_secs(),
     })
+}
+
+/// Get the state of the application
+///
+/// Tells whether the application is doing its job and, when it is not, why. Unlike the statistics
+/// it does not come from the cache: the answer is the state as it is now.
+#[utoipa::path(
+    get,
+    path = "/api/v1/state",
+    tag = "state",
+    responses(
+        (status = 200, description = "State of the application", body = StateResponse),
+        (status = 404, description = "State not available", body = ErrorResponse)
+    )
+)]
+async fn handle_state(State(state): State<ServerState>) -> Response {
+    match state.app_state {
+        Some(app_state) => Json(app_state.current()).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse {
+                error: "State not available".to_string(),
+            }),
+        )
+            .into_response(),
+    }
 }
 
 /// Get global statistics
@@ -913,7 +961,7 @@ async fn handle_prometheus_metrics(State(state): State<ServerState>) -> Response
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::monitoring::server::ServerInfo;
+    use crate::{mining_run::MiningRun, monitoring::server::ServerInfo};
     use axum::body::Body;
     use http_body_util::BodyExt;
     use std::{collections::HashMap, sync::Mutex};
@@ -1121,10 +1169,12 @@ mod tests {
             cache,
             start_time,
             metrics,
+            app_state: None,
         };
 
         let api_v1 = Router::new()
             .route(routes::segments::HEALTH, get(handle_health))
+            .route(routes::segments::STATE, get(handle_state))
             .route(routes::segments::GLOBAL, get(handle_global))
             .route(routes::segments::SERVER, get(handle_server))
             .route(
@@ -1254,6 +1304,73 @@ mod tests {
         assert_eq!(resp.status, "ok");
     }
 
+    // The fields and their types are what a client relies on, so they are checked as they are sent.
+    #[tokio::test]
+    async fn state_endpoint_reports_the_state_as_it_is_now() {
+        let handle = MiningRun::new(&TaskManager::default());
+        let app_state = handle.state().clone();
+        let server = MonitoringServer::new(
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            None,
+            Duration::from_secs(60),
+        )
+        .unwrap()
+        .with_app_state(app_state.clone());
+        let app = Router::new()
+            .route(routes::STATE, get(handle_state))
+            .with_state(server.state);
+        let state = || async {
+            let response = app
+                .clone()
+                .oneshot(make_request(routes::STATE))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            serde_json::from_str::<serde_json::Value>(&get_body(response).await).unwrap()
+        };
+
+        handle.report_ready();
+        let since = app_state.current().since;
+        assert_eq!(
+            state().await,
+            serde_json::json!({ "ready": true, "reason": null, "message": null, "since": since })
+        );
+
+        handle.fail(
+            ReasonCode::TemplateProviderUnreachable,
+            "connection refused",
+        );
+        let since = app_state.current().since;
+        assert_eq!(
+            state().await,
+            serde_json::json!({
+                "ready": false,
+                "reason": "template_provider_unreachable",
+                "message": "connection refused",
+                "since": since
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn state_endpoint_not_available() {
+        let app = build_test_app(None, None, None);
+        let response = app.oneshot(make_request(routes::STATE)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    // A client built with an older version of this crate reads the state of a newer application.
+    #[test]
+    fn a_reason_that_is_not_known_does_not_keep_the_state_from_being_read() {
+        let state: StateResponse = serde_json::from_str(
+            r#"{"ready":false,"reason":"added_later","message":"text","since":1}"#,
+        )
+        .unwrap();
+        assert_eq!(state.reason, Some(ReasonCode::Unknown));
+        assert_eq!(state.message.as_deref(), Some("text"));
+    }
+
     #[tokio::test]
     async fn root_endpoint_lists_endpoints() {
         let app = build_test_app(None, None, None);
@@ -1264,6 +1381,7 @@ mod tests {
         let resp: RootResponse = serde_json::from_str(&body).unwrap();
         assert_eq!(resp.service, ApiDoc::openapi().info.title);
         assert!(resp.endpoints.contains_key(routes::HEALTH));
+        assert!(resp.endpoints.contains_key(routes::STATE));
     }
 
     #[tokio::test]
@@ -1791,6 +1909,7 @@ mod tests {
             cache: cache.clone(),
             start_time,
             metrics,
+            app_state: None,
         };
 
         let app = Router::new()

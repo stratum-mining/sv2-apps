@@ -30,7 +30,10 @@ use rand::Rng;
 use tokio::time::Instant;
 use tracing::{info, warn};
 
-use crate::{fallback_coordinator::FallbackCoordinator, task_manager::ChildTaskManager};
+use crate::{
+    app_state::ReasonCode, fallback_coordinator::FallbackCoordinator,
+    task_manager::ChildTaskManager,
+};
 
 /// Connection attempts a walk makes on one upstream before it moves on to the next.
 pub const ATTEMPTS_PER_UPSTREAM: usize = 3;
@@ -199,6 +202,28 @@ impl<E> UpstreamSelector<E> {
     /// rank it had, if one was active.
     pub fn leave(&self) -> Option<usize> {
         self.lock().release(Instant::now(), false)
+    }
+
+    /// The mining run on the active upstream ended, and `reason` is what the application reports
+    /// since. Losing the Template Provider and not being able to accept downstreams are not the
+    /// upstream's doing, so the upstream is left as [`UpstreamSelector::leave`] does. Anything
+    /// else is a drop, which counts against it as [`UpstreamSelector::disconnected`] does.
+    pub fn mining_run_ended(&self, reason: Option<ReasonCode>) {
+        match reason {
+            Some(ReasonCode::TemplateProviderUnreachable | ReasonCode::ListenerFailed) => {
+                self.leave();
+            }
+            Some(
+                ReasonCode::Starting
+                | ReasonCode::NotConfigured
+                | ReasonCode::NoServerAvailable
+                | ReasonCode::InternalError
+                | ReasonCode::Unknown,
+            )
+            | None => {
+                self.disconnected();
+            }
+        }
     }
 
     /// Records a connection made outside a walk as the upstream at `rank`.
@@ -519,6 +544,21 @@ mod tests {
         assert_eq!(selector.leave(), Some(0));
         assert_eq!(selector.lock().slots[0].failures, 0);
         assert!(selector.lock().ready_at(0).is_none());
+    }
+
+    #[test]
+    fn a_run_counts_against_its_upstream_unless_it_ended_for_another_reason() {
+        for (reason, failures) in [
+            (Some(ReasonCode::TemplateProviderUnreachable), 0),
+            (Some(ReasonCode::ListenerFailed), 0),
+            (Some(ReasonCode::InternalError), 1),
+            (None, 1),
+        ] {
+            let selector = selector(1);
+            selector.connected(0);
+            selector.mining_run_ended(reason);
+            assert_eq!(selector.lock().slots[0].failures, failures, "{reason:?}");
+        }
     }
 
     #[test]
