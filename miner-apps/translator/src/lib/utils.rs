@@ -5,7 +5,6 @@ use std::sync::{
 use stratum_apps::{
     key_utils::Secp256k1PublicKey,
     stratum_core::{
-        binary_sv2::U256Owned,
         bitcoin::{
             BlockHash, CompactTarget, Target, TxMerkleNode,
             block::{Header, Version},
@@ -76,10 +75,6 @@ pub fn validate_sv1_share(
         .0;
     let version = (job.version.0 & !mask) | (share_version & mask);
 
-    let prev_hash: U256Owned = Vec::<u8>::from(job.prev_hash.clone())
-        .try_into()
-        .map_err(TproxyErrorKind::BinarySv2)?;
-
     // calculate the merkle root from:
     // - job coinbase_tx_prefix
     // - full extranonce
@@ -96,7 +91,7 @@ pub fn validate_sv1_share(
     // create the header for validation
     let header = Header {
         version: Version::from_consensus(version as i32),
-        prev_blockhash: u256_to_block_hash(prev_hash),
+        prev_blockhash: u256_to_block_hash(job.prev_hash.0),
         merkle_root: TxMerkleNode::from_byte_array(merkle_root),
         time: share.ntime.0,
         bits: CompactTarget::from_consensus(job.nbits.0),
