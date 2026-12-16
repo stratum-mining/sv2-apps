@@ -79,8 +79,8 @@ The configuration file contains the following information:
    - `[template_provider_type.BitcoinCoreIpc]` - Connects directly to Bitcoin Core via IPC. The node's major version (30, 31 or 32) is worked out at every connection, and a newer version is refused. A `version` parameter left over from an earlier configuration is ignored. On Bitcoin Core 32, the version is read with the `getnetworkinfo` RPC over IPC, made with an empty user name: a node started with `-rpcwhitelist` has to allow it (`-rpcwhitelist=:getnetworkinfo`), or the connection is refused. It takes the following parameters:
      - `network` - Bitcoin network (mainnet, testnet4, signet, regtest) for determining socket path
      - `data_dir` - (Optional) Custom Bitcoin data directory. Uses OS default if not set. The directory holding `node.sock` must be owned by the Bitcoin Core user and not writable by others; run this app as that user (see [Socket Trust](../../bitcoin-core-sv2/README.md#socket-trust))
-     - `fee_threshold` - Minimum fee threshold to trigger new templates
-     - `min_interval` - Minimum interval between template updates in seconds
+     - `fee_threshold` - (Optional) Minimum fee threshold to trigger new templates, in satoshis. Defaults to 100
+     - `min_interval` - (Optional) Minimum interval between template updates in seconds. Defaults to 5
 
 `public_key` is the authority key your TP prints at startup, for example:
 
