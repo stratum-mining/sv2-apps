@@ -1,6 +1,9 @@
 //! The connection to Bitcoin Core over IPC that Pool and JDC take their templates from.
 
-use crate::task_manager::TaskManager;
+use crate::{
+    app_state::{ReasonCode, StopHandle},
+    task_manager::TaskManager,
+};
 use async_channel::{Receiver, Sender};
 use bitcoin_core_sv2::{CancellationToken, runtime_api::template_distribution_protocol};
 use std::{path::PathBuf, sync::Arc, thread::JoinHandle};
@@ -52,17 +55,25 @@ impl BitcoinCoreConnection {
     }
 }
 
+// Bitcoin Core went away, unless the connection ended because it was told to.
+fn connection_lost(stop_handle: &StopHandle) {
+    stop_handle.fail(
+        ReasonCode::TemplateProviderUnreachable,
+        "Lost the connection to Bitcoin Core",
+    );
+}
+
 /// Connects to Bitcoin Core and serves the Template Distribution Protocol over that connection
 /// on a dedicated thread. Resolves once the connection is made.
 ///
-/// `None` means that the connection could not be made, or that `cancellation_token` was cancelled
-/// first. The reason is logged.
+/// `None` means that the connection could not be made, or that `stop_handle` was cancelled first.
 ///
-/// The connection and `cancellation_token` end together: the token is cancelled when Bitcoin Core
+/// The connection and `stop_handle` end together: the handle fails with
+/// [`ReasonCode::TemplateProviderUnreachable`] when the connection cannot be made or Bitcoin Core
 /// goes away, and cancelling it ends the connection.
 pub async fn connect_to_bitcoin_core(
     bitcoin_core_config: BitcoinCoreSv2TDPConfig,
-    cancellation_token: CancellationToken,
+    stop_handle: StopHandle,
     task_manager: Arc<TaskManager>,
 ) -> Option<BitcoinCoreConnection> {
     let bitcoin_core_sv2_token = CancellationToken::new();
@@ -70,14 +81,13 @@ pub async fn connect_to_bitcoin_core(
     // spawn a task to handle shutdown signals and cancellation token activations
     task_manager.spawn({
         let bitcoin_core_sv2_token = bitcoin_core_sv2_token.clone();
+        let stop_handle = stop_handle.clone();
         async move {
             tokio::select! {
-                _ = cancellation_token.cancelled() => {
+                _ = stop_handle.cancelled() => {
                     bitcoin_core_sv2_token.cancel();
                 }
-                _ = bitcoin_core_sv2_token.cancelled() => {
-                    cancellation_token.cancel();
-                }
+                _ = bitcoin_core_sv2_token.cancelled() => connection_lost(&stop_handle),
             }
         }
     });
@@ -95,7 +105,7 @@ pub async fn connect_to_bitcoin_core(
                 Ok(rt) => rt,
                 Err(e) => {
                     error!("Failed to create Tokio runtime: {:?}", e);
-                    bitcoin_core_sv2_token.cancel();
+                    stop_handle.fail(ReasonCode::InternalError, e);
                     return;
                 }
             };
@@ -120,7 +130,7 @@ pub async fn connect_to_bitcoin_core(
                             tracing::debug!("BitcoinCoreSv2TDP bootstrap gave way to cancellation");
                         } else {
                             error!("Failed to create BitcoinCoreToSv2: {:?}", e);
-                            bitcoin_core_sv2_token.cancel();
+                            stop_handle.fail(ReasonCode::TemplateProviderUnreachable, e);
                         }
                         return;
                     }
@@ -132,6 +142,10 @@ pub async fn connect_to_bitcoin_core(
                 // run the BitcoinCoreSv2TDP instance, which will block until the cancellation
                 // token is activated
                 sv2_bitcoin_core.run().await;
+
+                // Reported before the instance closes its channels, which is an error for the
+                // component at their other end.
+                connection_lost(&stop_handle);
             });
         }
     });

@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use async_channel::{Receiver, Sender, unbounded};
 use stratum_apps::{
+    app_state::StopHandle,
     bitcoin_core_sv2::CancellationToken,
     bitcoin_core_tdp::{BitcoinCoreConnection, BitcoinCoreSv2TDPConfig, connect_to_bitcoin_core},
     fallback_coordinator::FallbackCoordinator,
@@ -147,7 +148,7 @@ impl<State> JdcRuntime<State> {
         let shutdown_signal = async move {
             tokio::select! {
                 _ = cancellation_token_clone.cancelled() => {
-                    info!("Monitoring server: received stop signal.");
+                    info!("Monitoring server: received shutdown signal.");
                 }
                 _ = fallback_coordinator_token.cancelled() => {
                     info!("Monitoring server: fallback triggered.");
@@ -487,7 +488,7 @@ impl JdcRuntime<IoReady> {
 
                 bitcoin_core_sv2 = match connect_to_bitcoin_core(
                     bitcoin_core_config,
-                    self.jd_client.cancellation_token.clone(),
+                    StopHandle::new(self.jd_client.cancellation_token.clone(), Arc::default()),
                     self.task_manager.clone(),
                 )
                 .await

@@ -497,7 +497,7 @@ impl PoolRuntime<JdsReady> {
                 // while Bitcoin Core cannot be reached.
                 bitcoin_core_sv2 = match connect_to_bitcoin_core(
                     bitcoin_core_config,
-                    cancellation_token.clone(),
+                    self.mining_run.stop_handle(),
                     task_manager.clone(),
                 )
                 .await

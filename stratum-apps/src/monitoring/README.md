@@ -12,7 +12,8 @@ Endpoints returning lists support pagination via `?offset=N&limit=M` query param
 |----------|-------------|
 | `/swagger-ui` | Swagger UI (interactive API docs) |
 | `/api-docs/openapi.json` | OpenAPI specification |
-| `/api/v1/health` | Health check |
+| `/api/v1/health` | Health check: the process answers |
+| `/api/v1/state` | Whether the app is ready and, when it is not, why |
 | `/api/v1/global` | Global statistics |
 | `/api/v1/server` | Server metadata |
 | `/api/v1/server/channels` | Server channels (paginated) |
@@ -24,6 +25,35 @@ Endpoints returning lists support pagination via `?offset=N&limit=M` query param
 | `/metrics` | Prometheus metrics |
 
 Server and client endpoints return metadata only (counts, hashrate). Use `/channels` sub-resource for channel details.
+
+## State
+
+`/api/v1/health` answers `ok` for as long as the process runs. `/api/v1/state` tells whether the app is doing its job:
+
+```json
+{
+  "ready": false,
+  "reason": "template_provider_unreachable",
+  "message": "cannot connect to the Bitcoin Core IPC socket at /home/user/.bitcoin/node.sock: No such file or directory",
+  "since": 1797408000
+}
+```
+
+- `ready`: the app accepts clients, so that they can mine. `reason` and `message` are `null` then.
+- `reason`: a code, the same in every app for the same cause. Codes are added over time, so a client has to expect one it does not know.
+- `message`: the reason in words, `null` when there is nothing to add. It can change at any time, so a client should not match on it.
+- `since`: when the app became ready, or stopped being ready for this reason, in seconds since the Unix epoch.
+
+| `reason` | Meaning |
+|----------|---------|
+| `starting` | Connecting, or waiting for the first block template |
+| `not_configured` | A setting the app cannot mine without is missing |
+| `template_provider_unreachable` | The Template Provider cannot be reached, or the connection to it was lost |
+| `no_server_available` | None of the configured servers can be used for now |
+| `listener_failed` | An address the app accepts clients on cannot be opened |
+| `internal_error` | A component stopped on an error it could not go on from |
+
+After an error the reason stays until the app is ready again, or until there is another one.
 
 ## OpenAPI Schema
 
@@ -73,6 +103,8 @@ tokio::spawn(async move {
 `run` binds the address and serves. An application that has to treat an address it cannot bind as
 a startup error calls `bind` first, where the error comes back to it, and `spawn` on the result,
 which runs the server in a task until the application shuts down.
+
+`with_app_state` gives the server the `AppState` that `/api/v1/state` reports.
 
 The server keeps the sources it was created with. An application that builds its components anew
 while it runs, for instance at every upstream connection, gives the server a
