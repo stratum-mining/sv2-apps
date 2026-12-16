@@ -196,9 +196,9 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
     //
     // Steps:
     // 1. Take the `downstream_id` from `client_id`.
-    // 2. Allocate an extranonce prefix and create a `StandardChannel` for the downstream. A prefix
-    //    the allocator cannot give and an open the channel refuses are answered with
-    //    `OpenMiningChannelError`, and no channel opens.
+    // 2. Allocate an extranonce prefix and create a `StandardChannel` for the downstream, at its
+    //    target (see `set_upstream_target`). A prefix the allocator cannot give and an open the
+    //    channel refuses are answered with `OpenMiningChannelError`, and no channel opens.
     // 3. Apply the latest future template and prevhash to the channel, and register it with its
     //    vardiff state, its job routing and, unless the downstream requires standard jobs, the
     //    downstream's group channel.
@@ -256,6 +256,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
         let nominal_hash_rate = msg.nominal_hash_rate;
         let requested_max_target = Target::from_le_bytes(msg.max_target.to_array());
         let pool_tag_string = self.pool_tag_string.get().map_err(JDCError::shutdown)?;
+        let upstream_target = self.upstream_target()?;
         let messages = self.with_registered_downstream(downstream_id, |downstream| {
             let group_channel_id = downstream
                 .group_channel
@@ -317,6 +318,9 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
             };
 
             if let Some(mut standard_channel) = standard_channel {
+                // Before the success message and the first job, which both carry the target the
+                // channel opens at.
+                standard_channel.set_upstream_target(upstream_target);
                 let extranonce_prefix_size = standard_channel.get_extranonce_prefix().len();
                 let open_standard_mining_channel_success = OpenStandardMiningChannelSuccessOwned {
                     request_id: msg.request_id,
@@ -431,9 +435,9 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
     // Workflow:
     // 1. Take the `downstream_id` from `client_id`.
     // 2. Allocate an extranonce prefix and create a new `ExtendedChannel` with the requested
-    //    parameters. A downstream that requires standard jobs, a prefix the allocator cannot give
-    //    and an open the channel refuses are answered with `OpenMiningChannelError`, and no channel
-    //    opens.
+    //    parameters, at its target (see `set_upstream_target`). A downstream that requires standard
+    //    jobs, a prefix the allocator cannot give and an open the channel refuses are answered with
+    //    `OpenMiningChannelError`, and no channel opens.
     // 3. Apply the latest future template and prevhash to the channel, and register it with its
     //    vardiff state, its job routing and the downstream's group channel.
     // 4. Send back to the downstream:
@@ -486,6 +490,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                 downstream_id,
             ));
         };
+        let upstream_target = self.upstream_target()?;
         let messages = self.with_registered_downstream(downstream_id, |downstream| {
             let mut messages: Vec<RouteMessageTo> = Vec::new();
             let mut extended_channel = None;
@@ -582,6 +587,9 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
             }
 
             if let Some(mut extended_channel) = extended_channel {
+                // Before the success message and the first job, which both carry the target the
+                // channel opens at.
+                extended_channel.set_upstream_target(upstream_target);
                 let extended_channel_id = extended_channel_id
                     .expect("extended_channel_id must be set when channel exists");
                 let group_channel_id = downstream
@@ -703,8 +711,9 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
     // Handles an `UpdateChannel` message from a downstream.
     //
     // Workflow:
-    // 1. Update the nominal hashrate and target of the downstream channel (standard or extended).
-    //    - On success, reply with a `SetTarget`.
+    // 1. Update the nominal hashrate and `max_target` of the downstream channel (standard or
+    //    extended). It keeps following the upstream channel's target (see `set_upstream_target`).
+    //    - On success, reply with a `SetTarget`. At a hashrate of 0 its vardiff starts over.
     //    - On an unknown channel or a refused update, reply with an `UpdateChannelError`. No
     //      channel changed.
     // 2. Tell the upstream (see `send_upstream_channel_update`).
@@ -738,8 +747,6 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                 .with_mut(&channel_id, |standard_channel| {
                     let update_channel = standard_channel
                         .update_channel(new_nominal_hash_rate, Some(requested_max_target));
-                    let new_target = standard_channel.get_target();
-
                     if let Err(e) = update_channel {
                         error!(channel_id, ?e, "StandardChannel update failed");
                         let err_code = match e {
@@ -752,6 +759,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                         }
                         warn!("Failed to update standard channel {channel_id}");
                     }
+                    let new_target = standard_channel.get_target();
 
                     Ok((
                         downstream_id,
@@ -769,7 +777,6 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                     .with_mut(&channel_id, |extended_channel| {
                         let update_channel = extended_channel
                             .update_channel(new_nominal_hash_rate, Some(requested_max_target));
-                        let new_target = extended_channel.get_target();
 
                         if let Err(e) = update_channel {
                             error!(channel_id, ?e, "ExtendedChannel update failed");
@@ -783,6 +790,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                             }
                             warn!("Failed to update extended channel {channel_id}");
                         }
+                        let new_target = extended_channel.get_target();
 
                         Ok((
                             downstream_id,
@@ -802,6 +810,14 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                 )
                     .into())
             };
+            // The shares from before don't count as hashrate the channel still has (see
+            // `run_vardiff_on_extended_channel`), on either kind of channel.
+            if update.is_ok() && new_nominal_hash_rate == 0.0 {
+                self.vardiff.insert(
+                    (downstream_id, channel_id).into(),
+                    VardiffState::new().expect("Vardiff state should instantiate."),
+                );
+            }
             Ok(update)
         })?;
 
