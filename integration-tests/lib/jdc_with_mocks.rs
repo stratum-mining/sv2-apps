@@ -11,7 +11,7 @@ use stratum_apps::stratum_core::{
     },
     mining_sv2::{
         MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL, MESSAGE_TYPE_UPDATE_CHANNEL,
-        OpenExtendedMiningChannelSuccessOwned,
+        OpenExtendedMiningChannelSuccessOwned, SetTargetOwned,
     },
     parsers_sv2::{AnyMessageOwned, MiningOwned, TemplateDistributionOwned},
     template_distribution_sv2::{NewTemplateOwned, SetNewPrevHashOwned},
@@ -183,6 +183,19 @@ impl JdcWithMocks {
                 None => panic!("UpdateChannel left the Pool's queue before it was read"),
             }
         }
+    }
+
+    /// Has the Pool set the target of channel 9 to `target`.
+    pub async fn set_upstream_target(&self, target: [u8; 32]) {
+        self.pool
+            .send(
+                0,
+                AnyMessageOwned::Mining(MiningOwned::SetTarget(SetTargetOwned {
+                    channel_id: 9,
+                    target: target.into(),
+                })),
+            )
+            .await;
     }
 
     /// Waits for JDC to fall back from the first Pool/JDS pair and set up the next Pool.

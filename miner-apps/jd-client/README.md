@@ -148,8 +148,14 @@ JDC still leaves a JDS that keeps refusing: ten declarations in a row refused wi
 `stale-chain-tip` or `missing-txs`, with none accepted in between, make it fall back.
 
 JDC tells the Pool every change of its downstream channels: whenever one opens, closes, or changes
-its nominal hashrate or target, it sends an `UpdateChannel` with their total nominal hashrate and,
-as `max_target`, the hardest of their targets, unless both are what it last asked the Pool for.
+its nominal hashrate or `max_target`, it sends an `UpdateChannel` with their total nominal hashrate
+and, as `max_target`, the hardest target vardiff wants for any of them, unless both are what it
+last asked the Pool for.
+
+A miner works at the easier of its vardiff target and the Pool's target for JDC's channel, so it
+does not discard shares the Pool would credit, even while the Pool has not applied an update yet or
+ignores it. The one limit is the miner's own `max_target`: JDC never assigns an easier target than
+that.
 
 ### Miner Telemetry
 

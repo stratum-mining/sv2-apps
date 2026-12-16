@@ -774,7 +774,8 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
 
     // Handles a `SetTarget` message from upstream.
     //
-    // Updates the corresponding upstream channel's target state.
+    // Updates the upstream channel's target, gives every downstream channel its target for it (see
+    // `set_upstream_target`), and sends a `SetTarget` to each one whose target changed.
     async fn handle_set_target(
         &mut self,
         _server_id: Option<usize>,
@@ -782,23 +783,67 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
         info!("Received: {}", msg);
+        let target = Target::from_le_bytes(msg.target.to_array());
+        // Set together with the upstream channel.
+        if self
+            .upstream_max_target
+            .get()
+            .map_err(JDCError::shutdown)?
+            .is_none()
+        {
+            return Ok(());
+        }
         self.upstream_channel
             .with(|upstream_channel| -> Result<(), Self::Error> {
                 if let Some(upstream) = upstream_channel.as_mut() {
-                    upstream
-                        .set_target(Target::from_le_bytes(
-                            msg.target.clone().as_ref().try_into().unwrap(),
-                        ))
-                        .map_err(|e| {
-                            // an upstream that hands out a target no share can meet is
-                            // misbehaving, so fall back
-                            warn!("Upstream SetTarget rejected: {e:?}");
-                            JDCError::fallback(e)
-                        })?;
+                    upstream.set_target(target).map_err(|e| {
+                        // an upstream that hands out a target no share can meet is
+                        // misbehaving, so fall back
+                        warn!("Upstream SetTarget rejected: {e:?}");
+                        JDCError::fallback(e)
+                    })?;
                 }
                 Ok(())
             })
             .map_err(JDCError::shutdown)??;
+
+        let mut messages: Vec<RouteMessageTo> = Vec::new();
+        let mut push_set_target = |downstream_id, channel_id, target: &Target| {
+            messages.push(
+                (
+                    downstream_id,
+                    MiningOwned::SetTarget(SetTargetOwned {
+                        channel_id,
+                        target: target.to_le_bytes().into(),
+                    }),
+                )
+                    .into(),
+            );
+        };
+        self.downstream.for_each(|downstream_id, downstream| {
+            downstream
+                .standard_channels
+                .for_each_mut(|channel_id, channel| {
+                    if channel.set_upstream_target(Some(target)) {
+                        push_set_target(downstream_id, channel_id, channel.get_target());
+                    }
+                });
+            downstream
+                .extended_channels
+                .for_each_mut(|channel_id, channel| {
+                    if channel.set_upstream_target(Some(target)) {
+                        push_set_target(downstream_id, channel_id, channel.get_target());
+                    }
+                });
+        });
+        for message in messages {
+            // A send can only fail if the receiver side of the channel is closed.
+            // Since this is an unbounded channel, it cannot fail due to capacity
+            // limits (which would only apply to bounded channels).
+            if let Err(e) = message.forward(&self.channel_manager_io).await {
+                tracing::error!("Failed to forward message {e:?}");
+            }
+        }
         Ok(())
     }
 

@@ -17,10 +17,12 @@ use stratum_apps::{
             ERROR_CODE_OPEN_MINING_CHANNEL_MAX_TARGET_OUT_OF_RANGE, MESSAGE_TYPE_CLOSE_CHANNEL,
             MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL,
             MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS,
-            MESSAGE_TYPE_OPEN_MINING_CHANNEL_ERROR, MESSAGE_TYPE_UPDATE_CHANNEL,
-            MESSAGE_TYPE_UPDATE_CHANNEL_ERROR, OpenExtendedMiningChannelOwned,
-            OpenExtendedMiningChannelSuccessOwned, OpenMiningChannelErrorOwned,
-            OpenStandardMiningChannelOwned, UpdateChannelOwned,
+            MESSAGE_TYPE_OPEN_MINING_CHANNEL_ERROR,
+            MESSAGE_TYPE_OPEN_STANDARD_MINING_CHANNEL_SUCCESS, MESSAGE_TYPE_SET_TARGET,
+            MESSAGE_TYPE_UPDATE_CHANNEL, MESSAGE_TYPE_UPDATE_CHANNEL_ERROR,
+            OpenExtendedMiningChannelOwned, OpenExtendedMiningChannelSuccessOwned,
+            OpenMiningChannelErrorOwned, OpenStandardMiningChannelOwned,
+            OpenStandardMiningChannelSuccessOwned, UpdateChannelOwned,
         },
         parsers_sv2::{AnyMessageOwned, MiningOwned},
     },
@@ -596,9 +598,10 @@ async fn jdc_answers_a_refused_update_channel_only_to_its_downstream() {
 
 // JDC tells the Pool every change of its downstream channels: the first open, a second
 // downstream's open, a `CloseChannel` and a downstream disconnecting each send an `UpdateChannel`
-// with the total nominal hashrate and the hardest target of the channels still open, or 0 and the
-// easiest target once none is. A `CloseChannel` naming a channel its downstream doesn't have
-// closes nothing, and the totals stay the ones the Pool has, so it hears nothing of it.
+// with the total nominal hashrate and the hardest vardiff target of the channels still open, or 0
+// and the easiest target once none is. At `hard_upstream_target` each channel opens at its vardiff
+// target. A `CloseChannel` naming a channel its downstream doesn't have closes nothing, and the
+// totals stay the ones the Pool has, so it hears nothing of it.
 #[tokio::test]
 async fn jdc_tells_the_pool_when_its_downstream_channels_change() {
     integration_tests_sv2::start_tracing();
@@ -662,11 +665,93 @@ fn extended_open(nominal_hash_rate: f32) -> AnyMessageOwned {
     ))
 }
 
-// 2^200, a target harder than any downstream target in these tests.
+// Within its `max_target`, a miner never works at a target harder than the upstream channel's: a
+// Pool that opens the upstream channel, or sets its target, easier than a downstream's vardiff
+// target has the downstream work at the Pool's target, and a Pool that sets it harder again
+// returns the downstream to its vardiff target. Extended and standard channels alike.
+#[tokio::test]
+async fn jdc_never_gives_a_downstream_a_target_harder_than_the_upstream_channel() {
+    integration_tests_sv2::start_tracing();
+    let jdc = JdcWithMocks::start().await;
+    jdc.send_chain_tip().await;
+
+    let extended = jdc.connect_downstream().await;
+    extended.send(extended_open(1_000_000.0)).await;
+    jdc.accept_upstream_open(easy_upstream_target()).await;
+    let channel = next_open_success(&extended).await;
+    assert_eq!(channel.target.to_array(), easy_upstream_target());
+    // The vardiff target, harder than the Pool's, is what JDC asks the Pool for.
+    let (_, vardiff_target) = jdc.next_update_channel().await;
+    assert!(
+        Target::from_le_bytes(vardiff_target) < Target::from_le_bytes(easy_upstream_target()),
+        "the downstream's vardiff target must be harder than the Pool's for this test to show the \
+         Pool's is used"
+    );
+
+    let standard = jdc.connect_downstream().await;
+    standard
+        .send(AnyMessageOwned::Mining(
+            MiningOwned::OpenStandardMiningChannel(OpenStandardMiningChannelOwned {
+                request_id: 1,
+                user_identity: "mock-downstream".try_into().unwrap(),
+                nominal_hash_rate: 1_000_000.0,
+                max_target: [0xff; 32].into(),
+            }),
+        ))
+        .await;
+    assert_eq!(
+        next_standard_open_success(&standard)
+            .await
+            .target
+            .to_array(),
+        easy_upstream_target()
+    );
+    // The same hashrate, so the same vardiff target.
+    assert_eq!(
+        jdc.next_update_channel().await,
+        (2_000_000.0, vardiff_target)
+    );
+
+    jdc.set_upstream_target(hard_upstream_target()).await;
+    assert_eq!(next_set_target(&extended).await, vardiff_target);
+    assert_eq!(next_set_target(&standard).await, vardiff_target);
+
+    jdc.set_upstream_target(easy_upstream_target()).await;
+    assert_eq!(next_set_target(&extended).await, easy_upstream_target());
+    assert_eq!(next_set_target(&standard).await, easy_upstream_target());
+
+    jdc.jdc.shutdown().await;
+}
+
+// 2^200, a target harder than the vardiff target of any downstream in these tests, so a
+// downstream works at its vardiff target.
 fn hard_upstream_target() -> [u8; 32] {
     let mut target = [0; 32];
     target[25] = 1;
     target
+}
+
+// 2^240, a target easier than the vardiff target of a downstream hashing 1 MH/s.
+fn easy_upstream_target() -> [u8; 32] {
+    let mut target = [0; 32];
+    target[30] = 1;
+    target
+}
+
+// The target of the next `SetTarget` JDC sends `downstream`.
+async fn next_set_target(downstream: &MockClient) -> [u8; 32] {
+    downstream
+        .wait_for_message_type(MESSAGE_TYPE_SET_TARGET)
+        .await;
+    loop {
+        match downstream.next_message() {
+            Some((_, AnyMessageOwned::Mining(MiningOwned::SetTarget(set_target)))) => {
+                break set_target.target.to_array();
+            }
+            Some(_) => continue,
+            None => panic!("SetTarget left the queue before it was read"),
+        }
+    }
 }
 
 // The `OpenExtendedMiningChannel.Success` JDC answers `downstream` with.
@@ -682,6 +767,25 @@ async fn next_open_success(downstream: &MockClient) -> OpenExtendedMiningChannel
             )) => break success,
             Some(_) => continue,
             None => panic!("OpenExtendedMiningChannel.Success left the queue before it was read"),
+        }
+    }
+}
+
+// The `OpenStandardMiningChannel.Success` JDC answers `downstream` with.
+async fn next_standard_open_success(
+    downstream: &MockClient,
+) -> OpenStandardMiningChannelSuccessOwned {
+    downstream
+        .wait_for_message_type(MESSAGE_TYPE_OPEN_STANDARD_MINING_CHANNEL_SUCCESS)
+        .await;
+    loop {
+        match downstream.next_message() {
+            Some((
+                _,
+                AnyMessageOwned::Mining(MiningOwned::OpenStandardMiningChannelSuccess(success)),
+            )) => break success,
+            Some(_) => continue,
+            None => panic!("OpenStandardMiningChannel.Success left the queue before it was read"),
         }
     }
 }
