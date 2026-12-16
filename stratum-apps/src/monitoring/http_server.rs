@@ -123,6 +123,14 @@ impl Pagination {
 }
 
 fn paginate<T: Clone>(items: &[T], params: &Pagination) -> (usize, Vec<T>) {
+    paginate_with(items, params, T::clone)
+}
+
+fn paginate_with<T, U>(
+    items: &[T],
+    params: &Pagination,
+    map: impl FnMut(&T) -> U,
+) -> (usize, Vec<U>) {
     let total = items.len();
     let limit = params.effective_limit();
     let offset = params.offset.min(total);
@@ -130,7 +138,7 @@ fn paginate<T: Clone>(items: &[T], params: &Pagination) -> (usize, Vec<T>) {
         .iter()
         .skip(offset)
         .take(limit)
-        .cloned()
+        .map(map)
         .collect::<Vec<_>>();
     (total, sliced)
 }
@@ -203,7 +211,7 @@ impl MonitoringServer {
         sv1_monitoring: Arc<dyn Sv1ClientsMonitoring + Send + Sync + 'static>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         // Determine what sources the cache already has
-        let snapshot = self.state.cache.get_snapshot();
+        let snapshot = self.state.cache.shared_snapshot();
         let has_server = snapshot.server_info.is_some();
         let has_sv2_clients = snapshot.sv2_clients_summary.is_some();
 
@@ -496,12 +504,12 @@ async fn handle_global(State(state): State<ServerState>) -> Json<GlobalInfo> {
         .as_secs()
         - state.start_time;
 
-    let snapshot = state.cache.get_snapshot();
+    let snapshot = state.cache.shared_snapshot();
 
     Json(GlobalInfo {
-        server: snapshot.server_summary,
-        sv2_clients: snapshot.sv2_clients_summary,
-        sv1_clients: snapshot.sv1_clients_summary,
+        server: snapshot.server_summary.clone(),
+        sv2_clients: snapshot.sv2_clients_summary.clone(),
+        sv1_clients: snapshot.sv1_clients_summary.clone(),
         uptime_secs,
     })
 }
@@ -517,9 +525,9 @@ async fn handle_global(State(state): State<ServerState>) -> Json<GlobalInfo> {
     )
 )]
 async fn handle_server(State(state): State<ServerState>) -> Response {
-    let snapshot = state.cache.get_snapshot();
+    let snapshot = state.cache.shared_snapshot();
 
-    match snapshot.server_summary {
+    match &snapshot.server_summary {
         Some(summary) => Json(ServerResponse {
             extended_channels_count: summary.extended_channels,
             standard_channels_count: summary.standard_channels,
@@ -551,9 +559,9 @@ async fn handle_server_channels(
     Query(params): Query<Pagination>,
     State(state): State<ServerState>,
 ) -> Response {
-    let snapshot = state.cache.get_snapshot();
+    let snapshot = state.cache.shared_snapshot();
 
-    match snapshot.server_info {
+    match &snapshot.server_info {
         Some(server) => {
             let (total_extended, extended_channels) = paginate(&server.extended_channels, &params);
             let (total_standard, standard_channels) = paginate(&server.standard_channels, &params);
@@ -594,13 +602,11 @@ async fn handle_clients(
     Query(params): Query<Pagination>,
     State(state): State<ServerState>,
 ) -> Response {
-    let snapshot = state.cache.get_snapshot();
+    let snapshot = state.cache.shared_snapshot();
 
-    match snapshot.sv2_clients {
-        Some(ref sv2_clients) => {
-            let metadata: Vec<Sv2ClientMetadata> =
-                sv2_clients.iter().map(|c| c.to_metadata()).collect();
-            let (total, items) = paginate(&metadata, &params);
+    match &snapshot.sv2_clients {
+        Some(sv2_clients) => {
+            let (total, items) = paginate_with(sv2_clients, &params, Sv2ClientInfo::to_metadata);
 
             Json(Sv2ClientsResponse {
                 offset: params.offset,
@@ -637,10 +643,10 @@ async fn handle_client_by_id(
     Path(client_id): Path<usize>,
     State(state): State<ServerState>,
 ) -> Response {
-    let snapshot = state.cache.get_snapshot();
+    let snapshot = state.cache.shared_snapshot();
 
-    let sv2_clients = match snapshot.sv2_clients {
-        Some(ref clients) => clients,
+    let sv2_clients = match &snapshot.sv2_clients {
+        Some(clients) => clients,
         None => {
             return (
                 StatusCode::NOT_FOUND,
@@ -696,10 +702,10 @@ async fn handle_client_channels(
     Query(params): Query<Pagination>,
     State(state): State<ServerState>,
 ) -> Response {
-    let snapshot = state.cache.get_snapshot();
+    let snapshot = state.cache.shared_snapshot();
 
-    let sv2_clients = match snapshot.sv2_clients {
-        Some(ref clients) => clients,
+    let sv2_clients = match &snapshot.sv2_clients {
+        Some(clients) => clients,
         None => {
             return (
                 StatusCode::NOT_FOUND,
@@ -752,10 +758,10 @@ async fn handle_sv1_clients(
     Query(params): Query<Pagination>,
     State(state): State<ServerState>,
 ) -> Response {
-    let snapshot = state.cache.get_snapshot();
+    let snapshot = state.cache.shared_snapshot();
 
-    match snapshot.sv1_clients {
-        Some(ref sv1_clients) => {
+    match &snapshot.sv1_clients {
+        Some(sv1_clients) => {
             let (total, items) = paginate(sv1_clients, &params);
 
             Json(Sv1ClientsResponse {
@@ -793,10 +799,10 @@ async fn handle_sv1_client_by_id(
     Path(client_id): Path<usize>,
     State(state): State<ServerState>,
 ) -> Response {
-    let snapshot = state.cache.get_snapshot();
+    let snapshot = state.cache.shared_snapshot();
 
-    let sv1_clients = match snapshot.sv1_clients {
-        Some(ref clients) => clients,
+    let sv1_clients = match &snapshot.sv1_clients {
+        Some(clients) => clients,
         None => {
             return (
                 StatusCode::NOT_FOUND,
@@ -1170,6 +1176,24 @@ mod tests {
         let (total, result) = paginate(&items, &params);
         assert_eq!(total, 50);
         assert_eq!(result, vec![10, 11, 12, 13, 14]);
+    }
+
+    #[test]
+    fn paginate_maps_only_the_requested_page() {
+        let items: Vec<_> = (0..100).collect();
+        let params = Pagination {
+            offset: 50,
+            limit: Some(2),
+        };
+        let mut visited = Vec::new();
+        let (total, page) = paginate_with(&items, &params, |&item| {
+            visited.push(item);
+            item.to_string()
+        });
+
+        assert_eq!(total, 100);
+        assert_eq!(visited, [50, 51]);
+        assert_eq!(page, ["50", "51"]);
     }
 
     #[test]

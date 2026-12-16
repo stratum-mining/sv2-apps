@@ -113,7 +113,7 @@ pub struct MonitoringSnapshot {
 /// snapshot data. This means the `/metrics` handler never needs to compute
 /// values — it only gathers and encodes.
 pub struct SnapshotCache {
-    snapshot: RwLock<MonitoringSnapshot>,
+    snapshot: RwLock<Arc<MonitoringSnapshot>>,
     refresh_interval: Duration,
     server_source: Option<Arc<dyn ServerMonitoring + Send + Sync>>,
     sv2_clients_source: Option<Arc<dyn Sv2ClientsMonitoring + Send + Sync>>,
@@ -127,7 +127,7 @@ impl Clone for SnapshotCache {
         // Clone creates a new cache with the same sources and current snapshot.
         // previous_metrics_labels is cloned so the new cache can correctly detect
         // stale label combinations on its first refresh.
-        let current_snapshot = self.snapshot.read().unwrap().clone();
+        let current_snapshot = self.shared_snapshot();
         // Recovering from a poisoned mutex is safe here: the inner sets only
         // track which Prometheus label combinations were populated last refresh,
         // used solely to compute stale-label removals. The data has no
@@ -173,7 +173,7 @@ impl SnapshotCache {
         sv2_clients_source: Option<Arc<dyn Sv2ClientsMonitoring + Send + Sync>>,
     ) -> Self {
         Self {
-            snapshot: RwLock::new(MonitoringSnapshot::default()),
+            snapshot: RwLock::new(Arc::default()),
             refresh_interval,
             server_source,
             sv2_clients_source,
@@ -201,12 +201,16 @@ impl SnapshotCache {
         self
     }
 
-    /// Get the current snapshot.
+    /// Get an independent copy of the current snapshot.
     ///
-    /// This is a fast read that does NOT acquire any business logic locks.
     /// The returned snapshot may be up to `refresh_interval` old.
     pub fn get_snapshot(&self) -> MonitoringSnapshot {
-        self.snapshot.read().unwrap().clone()
+        self.shared_snapshot().as_ref().clone()
+    }
+
+    // Each request keeps one snapshot without holding the read lock while building its response.
+    pub(super) fn shared_snapshot(&self) -> Arc<MonitoringSnapshot> {
+        Arc::clone(&self.snapshot.read().unwrap())
     }
 
     /// Refresh the cache by reading from the data sources.
@@ -246,8 +250,9 @@ impl SnapshotCache {
             self.update_metrics(metrics, &new_snapshot);
         }
 
-        // Update the cache
-        *self.snapshot.write().unwrap() = new_snapshot;
+        // Release the write lock before dropping the previous snapshot and its channel lists.
+        let mut snapshot = Arc::new(new_snapshot);
+        std::mem::swap(&mut *self.snapshot.write().unwrap(), &mut snapshot);
     }
 
     /// Update all Prometheus gauges from the given snapshot, then remove stale
@@ -619,6 +624,27 @@ mod tests {
         assert!(snapshot.sv2_clients_summary.is_some());
     }
 
+    #[test]
+    fn readers_share_a_snapshot_until_refresh() {
+        let cache = SnapshotCache::new(
+            Duration::from_secs(5),
+            None,
+            Some(Arc::new(MockSv2ClientsMonitoring)),
+        );
+        let first = cache.shared_snapshot();
+        assert!(Arc::ptr_eq(&first, &cache.shared_snapshot()));
+
+        cache.refresh();
+        let current = cache.shared_snapshot();
+        assert!(!Arc::ptr_eq(&first, &current));
+        assert!(first.sv2_clients.is_none());
+        assert!(current.sv2_clients.is_some());
+
+        let previous = Arc::downgrade(&first);
+        drop(first);
+        assert!(previous.upgrade().is_none());
+    }
+
     /// Mock monitoring that simulates lock contention with business logic.
     ///
     /// This is used to verify that the snapshot cache eliminates lock contention
@@ -708,7 +734,7 @@ mod tests {
                 let mut requests = 0u64;
                 // Tight loop - cache reads are extremely fast
                 while start.elapsed() < Duration::from_millis(100) {
-                    let _ = cache_ref.get_snapshot();
+                    let _ = cache_ref.shared_snapshot();
                     requests += 1;
                 }
                 requests
