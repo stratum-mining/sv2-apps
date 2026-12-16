@@ -5,12 +5,15 @@ use std::{
     str::FromStr,
 };
 use stratum_apps::{
-    config_helpers::{CoinbaseRewardScript, opt_path_from_toml, user_identity_from_toml},
+    config_helpers::{
+        CoinbaseRewardScript, opt_path_from_toml, opt_reward_script_from_toml,
+        user_identity_from_toml,
+    },
     key_utils::Secp256k1PublicKey,
     network_helpers::ResponderCredentials,
     stratum_core::bitcoin::{Amount, TxOut},
     tp_type::TemplateProviderType,
-    utils::types::{SharesBatchSize, SharesPerMinute},
+    utils::types::{SUPPORTED_PROTOCOL_VERSION, SharesBatchSize, SharesPerMinute},
 };
 
 #[derive(Debug, Deserialize, Clone)]
@@ -18,9 +21,11 @@ pub struct JobDeclaratorClientConfig {
     // The address on which the JDC will listen for incoming connections when acting as an
     // upstream.
     listening_address: SocketAddr,
-    // The maximum supported SV2 protocol version.
+    // The maximum supported SV2 protocol version. Defaults to the only one there is, 2.
+    #[serde(default = "default_protocol_version")]
     max_supported_version: u16,
-    // The minimum supported SV2 protocol version.
+    // The minimum supported SV2 protocol version. Defaults to 2.
+    #[serde(default = "default_protocol_version")]
     min_supported_version: u16,
     /// Static key and certificate presented to downstreams in the Noise handshake; see
     /// [`ResponderCredentials`] for the fields that select it.
@@ -35,16 +40,20 @@ pub struct JobDeclaratorClientConfig {
     /// The script the block reward is paid to while JDC mines solo, which includes the solo
     /// fallback of a JDC set up for a pool. Without one JDC is not configured, and runs without
     /// mining.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "opt_reward_script_from_toml")]
     pub coinbase_reward_script: Option<CoinbaseRewardScript>,
-    /// A signature string identifying this JDC instance.
+    /// A string identifying this JDC instance, which goes in the coinbase of the jobs it builds.
+    /// Defaults to none.
+    #[serde(default)]
     jdc_signature: String,
     /// The path to the log file where JDC will write logs.
     #[serde(default, deserialize_with = "opt_path_from_toml")]
     log_file: Option<PathBuf>,
-    /// Shares per minute
+    /// Shares per minute. Defaults to 6.
+    #[serde(default = "default_shares_per_minute")]
     shares_per_minute: SharesPerMinute,
-    /// share batch size
+    /// share batch size. Defaults to 10.
+    #[serde(default = "default_share_batch_size")]
     share_batch_size: SharesBatchSize,
     /// Past jobs retained per channel for late-share validation.
     ///
@@ -100,6 +109,26 @@ pub const DEFAULT_RESERVED_DOWNSTREAM_ROLLABLE_EXTRANONCE_SIZE: u8 = 8;
 
 fn default_reserved_downstream_rollable_extranonce_size() -> u8 {
     DEFAULT_RESERVED_DOWNSTREAM_ROLLABLE_EXTRANONCE_SIZE
+}
+
+fn default_protocol_version() -> u16 {
+    SUPPORTED_PROTOCOL_VERSION
+}
+
+/// Default value used by [`JobDeclaratorClientConfig::shares_per_minute`] when the config file
+/// does not specify one.
+pub const DEFAULT_SHARES_PER_MINUTE: SharesPerMinute = 6.0;
+
+fn default_shares_per_minute() -> SharesPerMinute {
+    DEFAULT_SHARES_PER_MINUTE
+}
+
+/// Default value used by [`JobDeclaratorClientConfig::share_batch_size`] when the config file
+/// does not specify one.
+pub const DEFAULT_SHARE_BATCH_SIZE: SharesBatchSize = 10;
+
+fn default_share_batch_size() -> SharesBatchSize {
+    DEFAULT_SHARE_BATCH_SIZE
 }
 
 impl JobDeclaratorClientConfig {
@@ -384,28 +413,48 @@ mod tests {
         );
     }
 
-    #[test]
-    fn upstreams_and_payout_script_may_be_left_out() {
-        let toml = format!(
-            r#"
-            listening_address = "127.0.0.1:34265"
-            max_supported_version = 2
-            min_supported_version = 2
-            static_private_key = "2Zdzjqd9c7EB4C9FBuqyDNzErruL4DNrJHoL5jhdE6QVArUTR8"
-            certificate = "11HpWbvGUzBwSTTVZMX6Dc1bVAupxFfvzkFqWfcQzXwVWWeCFQ6rQTDtrNbv4ncSx11gBb1trRbuhuCuXNptqbQBHnyx4VJKULV9e4AWew"
-            jdc_signature = "Sv2MinerSignature"
-            shares_per_minute = 6.0
-            share_batch_size = 10
+    // What only the host knows: where JDC listens, its keys, and where its templates come from.
+    const HOST_SETTINGS: &str = r#"
+        listening_address = "127.0.0.1:34265"
+        static_private_key = "2Zdzjqd9c7EB4C9FBuqyDNzErruL4DNrJHoL5jhdE6QVArUTR8"
+        certificate = "11HpWbvGUzBwSTTVZMX6Dc1bVAupxFfvzkFqWfcQzXwVWWeCFQ6rQTDtrNbv4ncSx11gBb1trRbuhuCuXNptqbQBHnyx4VJKULV9e4AWew"
 
-            [template_provider_type.Sv2Tp]
-            address = "127.0.0.1:8442"
-            public_key = "{TEST_PUBKEY}"
-            "#
-        );
-        let config: JobDeclaratorClientConfig = toml::from_str(&toml).unwrap();
+        [template_provider_type.BitcoinCoreIpc]
+        network = "regtest"
+        "#;
+
+    #[test]
+    fn only_the_host_settings_are_required() {
+        let config: JobDeclaratorClientConfig = toml::from_str(HOST_SETTINGS).unwrap();
         assert!(config.upstreams().is_empty());
-        assert!(config.coinbase_reward_script.is_none());
         assert!(config.get_txout().is_none());
+        assert_eq!(config.max_supported_version(), 2);
+        assert_eq!(config.min_supported_version(), 2);
+        assert_eq!(config.jdc_signature(), "");
+        assert_eq!(config.shares_per_minute(), 6.0);
+        assert_eq!(config.share_batch_size(), 10);
+        let TemplateProviderType::BitcoinCoreIpc {
+            fee_threshold,
+            min_interval,
+            ..
+        } = config.template_provider_type()
+        else {
+            panic!("expected BitcoinCoreIpc");
+        };
+        assert_eq!((*fee_threshold, *min_interval), (100, 5));
+    }
+
+    #[test]
+    fn only_an_empty_payout_script_counts_as_left_out() {
+        let with_script = |script: &str| {
+            toml::from_str::<JobDeclaratorClientConfig>(&format!(
+                "coinbase_reward_script = \"{script}\"\n{HOST_SETTINGS}"
+            ))
+        };
+        assert!(with_script("").unwrap().get_txout().is_none());
+        let script = "addr(tb1qa0sm0hxzj0x25rh8gw5xlzwlsfvvyz8u96w3p8)";
+        assert!(with_script(script).unwrap().get_txout().is_some());
+        assert!(with_script("addr(nonsense)").is_err());
     }
 
     #[test]
