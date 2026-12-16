@@ -89,6 +89,14 @@ impl UpstreamMaxTarget {
         self.recent.push_back((max_target, now));
     }
 
+    /// The `max_target` the upstream was last asked for, in an `UpdateChannel` or in the open, or
+    /// the value in force after a rejection.
+    pub fn latest(&self) -> Target {
+        self.recent
+            .back()
+            .map_or(self.in_force, |(max_target, _)| *max_target)
+    }
+
     /// Checks a `SetTarget` against the bound.
     pub fn on_set_target(
         &mut self,
@@ -177,6 +185,22 @@ mod tests {
             bound.on_set_target(target(101), now, GRACE),
             Err(violation(101, 100))
         );
+    }
+
+    #[test]
+    fn the_latest_value_is_the_last_one_sent_until_it_is_rejected() {
+        let now = Instant::now();
+        let mut bound = UpstreamMaxTarget::new(target(100));
+        assert_eq!(bound.latest(), target(100));
+
+        bound.on_update_channel(target(50), now, GRACE);
+        assert_eq!(bound.latest(), target(50));
+        bound.on_update_channel(target(80), now + GRACE, GRACE);
+        assert_eq!(bound.latest(), target(80));
+
+        // 50 is in force by now, so the rejection leaves it there.
+        bound.on_update_channel_error(now + GRACE, GRACE);
+        assert_eq!(bound.latest(), target(50));
     }
 
     #[test]

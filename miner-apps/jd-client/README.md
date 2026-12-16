@@ -150,12 +150,28 @@ JDC still leaves a JDS that keeps refusing: ten declarations in a row refused wi
 JDC tells the Pool every change of its downstream channels: whenever one opens, closes, or changes
 its nominal hashrate or `max_target`, it sends an `UpdateChannel` with their total nominal hashrate
 and, as `max_target`, the hardest target vardiff wants for any of them, unless both are what it
-last asked the Pool for.
+last asked the Pool for. While their total hashrate is 0, as with no channel open, the `max_target`
+gets no easier than the target the Pool's channel has, nor than the last one sent, since the Pool
+may assign it and the next miner would start there.
 
 A miner works at the easier of its vardiff target and the Pool's target for JDC's channel, so it
 does not discard shares the Pool would credit, even while the Pool has not applied an update yet or
 ignores it. The one limit is the miner's own `max_target`: JDC never assigns an easier target than
 that.
+
+JDC holds the Pool to the Stratum V2 rules on targets, as tProxy does:
+- The target assigned when the channel opens must not exceed the requested `max_target`.
+- A `SetTarget` must not exceed the `max_target` of the latest `UpdateChannel` the Pool accepted, or
+  of the open request. The Pool gets 30 seconds to process each `UpdateChannel`: until then, a
+  `SetTarget` within the previous value is still accepted. A change the Pool rejects with
+  `UpdateChannel.Error` leaves the previous value in force. JDC asks for the rejected `max_target`
+  again at the next change of its downstream channels, or within a minute.
+
+A Pool that breaks either rule makes JDC fall back.
+
+The specification recommends not changing `max_target` again within those 30 seconds. JDC sends
+every change right away instead, and accepts a `SetTarget` within any value the Pool may still be
+bound by, as [tProxy's README](../translator/README.md) explains in more detail.
 
 ### Miner Telemetry
 

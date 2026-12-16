@@ -3641,6 +3641,65 @@ mod tests {
         .map(Option::unwrap)
     }
 
+    // Vardiff changing its channels' hashrates changes the totals, so the Pool gets them.
+    #[tokio::test]
+    async fn vardiff_tells_the_pool_the_totals_it_changed() {
+        use stratum_apps::{
+            stratum_core::channels_sv2::Vardiff, upstream_channel::UpstreamMaxTarget,
+        };
+        let (manager, pool, _sent_to_jds) = channel_manager().await;
+        manager
+            .upstream_max_target
+            .set(Some(UpstreamMaxTarget::new(Target::from_le_bytes(
+                [0xff; 32],
+            ))))
+            .unwrap();
+        let downstream = downstream_with_channels(&manager, &[5]);
+        add_standard_channel(&manager, &downstream, 6);
+        // Far more shares than 1 H/s finds, in a window long enough for vardiff to act.
+        for channel_id in [5, 6] {
+            manager
+                .vardiff
+                .with_mut(&(1, channel_id).into(), |vardiff| {
+                    for _ in 0..600 {
+                        vardiff.increment_shares_since_last_update();
+                    }
+                    vardiff.set_timestamp_of_last_update(vardiff.last_update_timestamp() - 60);
+                });
+        }
+
+        manager.run_vardiff().await.unwrap();
+
+        let [extended_hashrate, standard_hashrate] = hashrates(&downstream);
+        let hardest_hashrate_target = downstream
+            .extended_channels
+            .with(&5, |channel| *channel.get_hashrate_target())
+            .unwrap()
+            .min(
+                downstream
+                    .standard_channels
+                    .with(&6, |channel| *channel.get_hashrate_target())
+                    .unwrap(),
+            );
+        let updates: Vec<_> = sent_to_pool(&pool)
+            .into_iter()
+            .filter_map(|message| match message {
+                MiningOwned::UpdateChannel(update) => {
+                    Some((update.nominal_hash_rate, update.max_target.to_array()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(extended_hashrate > 1.0 && standard_hashrate > 1.0);
+        assert_eq!(
+            updates,
+            [(
+                extended_hashrate + standard_hashrate,
+                hardest_hashrate_target.to_le_bytes()
+            )]
+        );
+    }
+
     // A new chain tip keeps the routing entries of the template it activates and releases those
     // of every other template: the previous tip's jobs, and those of a future template it doesn't
     // activate.
