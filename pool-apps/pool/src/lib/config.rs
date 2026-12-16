@@ -8,6 +8,7 @@
 //! - Managing [`TemplateProviderType`], [`ResponderCredentials`], [`CoinbaseRewardScript`], and
 //!   [`ConnectionConfig`]
 //! - Validating and converting coinbase outputs
+//! - Refusing a `pool_signature` that overflows the coinbase scriptSig
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -17,12 +18,15 @@ pub use jd_server_sv2::config::{JDSConfig, JDSPartialConfig};
 use stratum_apps::{
     config_helpers::{CoinbaseRewardScript, opt_path_from_toml},
     network_helpers::ResponderCredentials,
-    stratum_core::bitcoin::{Amount, TxOut},
+    stratum_core::{
+        bitcoin::{Amount, TxOut},
+        channels_sv2::{MAX_SCRIPT_SIG_SIZE, server::jobs::factory::JobFactory},
+    },
     tp_type::TemplateProviderType,
     utils::types::{SharesBatchSize, SharesPerMinute},
 };
 
-use crate::error::PoolErrorKind;
+use crate::{channel_manager::FULL_EXTRANONCE_SIZE, error::PoolErrorKind};
 
 /// Configuration for the Pool, including connection, Noise credentials, and coinbase settings.
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -34,6 +38,9 @@ pub struct PoolConfig {
     #[serde(flatten)]
     credentials: ResponderCredentials,
     coinbase_reward_script: CoinbaseRewardScript,
+    /// Pool tag written into every coinbase scriptSig (`Sv2/<pool_signature>//`).
+    ///
+    /// [`Self::validate_pool_signature`] refuses a value that leaves no room for one.
     pool_signature: String,
     shares_per_minute: SharesPerMinute,
     share_batch_size: SharesBatchSize,
@@ -121,6 +128,24 @@ impl PoolConfig {
     /// Returns the Pool signature.
     pub fn pool_signature(&self) -> &String {
         &self.pool_signature
+    }
+
+    /// Refuses a `pool_signature` that leaves no room for a coinbase scriptSig.
+    ///
+    /// The scriptSig holds the template's coinbase prefix (at most 8 bytes), the
+    /// `Sv2/<pool_signature>//` push, and this pool's full extranonce
+    /// ([`FULL_EXTRANONCE_SIZE`]), within the 100-byte consensus limit. That is the same budget
+    /// a group channel checks when a downstream connects.
+    #[allow(clippy::result_large_err)]
+    pub fn validate_pool_signature(&self) -> Result<(), PoolErrorKind> {
+        if pool_signature_fits(&self.pool_signature) {
+            return Ok(());
+        }
+        let limit = max_pool_signature_len();
+        Err(PoolErrorKind::Configuration(format!(
+            "pool_signature is {} bytes, over the {limit}-byte limit: a longer tag leaves no room for a coinbase scriptSig",
+            self.pool_signature.len()
+        )))
     }
 
     /// Returns the Template Provider type.
@@ -212,6 +237,21 @@ impl PoolConfig {
     }
 }
 
+// True when `signature` fits in a coinbase scriptSig as the pool tag, beside this pool's full
+// extranonce and the largest coinbase prefix the template spec allows.
+fn pool_signature_fits(signature: &str) -> bool {
+    JobFactory::new(true, Some(signature.to_string()), None)
+        .fits_script_sig_budget(FULL_EXTRANONCE_SIZE as usize)
+}
+
+// Longest `pool_signature`, in bytes, for which [`pool_signature_fits`] is true.
+fn max_pool_signature_len() -> usize {
+    (0..=MAX_SCRIPT_SIG_SIZE)
+        .rev()
+        .find(|len| pool_signature_fits(&"x".repeat(*len)))
+        .expect("an empty pool_signature fits the coinbase scriptSig")
+}
+
 /// Connection settings for the Pool listener.
 pub struct ConnectionConfig {
     listen_address: SocketAddr,
@@ -287,5 +327,66 @@ public_key = "9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72"
         let mut cfg = load_with("", "setter");
         cfg.set_max_past_jobs(Some(50));
         assert_eq!(cfg.max_past_jobs(), Some(50));
+    }
+
+    /// Same fixture as [`load_with`], with `pool_signature` set to `signature`.
+    fn load_signature(signature: &str, name: &str) -> PoolConfig {
+        let path = std::env::temp_dir().join(format!("pool-config-sig-{name}.toml"));
+        std::fs::write(
+            &path,
+            format!(
+                r#"
+listen_address = "0.0.0.0:34254"
+static_private_key = "2Zdzjqd9c7EB4C9FBuqyDNzErruL4DNrJHoL5jhdE6QVArUTR8"
+certificate = "11HpWbvGUzBwSTTVZMX6Dc1bVAupxFfvzkFqWfcQzXwVWWeCFQ6rQTDtrNbv4ncSx11gBb1trRbuhuCuXNptqbQBHnyx4VJKULV9e4AWew"
+authority_public_key = "9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72"
+coinbase_reward_script = "addr(tb1qa0sm0hxzj0x25rh8gw5xlzwlsfvvyz8u96w3p8)"
+pool_signature = "{signature}"
+shares_per_minute = 6.0
+share_batch_size = 10
+
+[template_provider_type.Sv2Tp]
+address = "127.0.0.1:8442"
+public_key = "9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72"
+"#
+            ),
+        )
+        .expect("write temp config");
+        let cfg = load_config(
+            &path,
+            "POOL_SIG_TEST_UNUSED",
+            &[],
+            &["template_provider_type"],
+        )
+        .expect("config loads");
+        let _ = std::fs::remove_file(&path);
+        cfg
+    }
+
+    // 100-byte scriptSig, 8-byte prefix, 8 bytes of push and `Sv2///` delimiters, 20-byte full
+    // extranonce: 64 bytes left for `pool_signature`.
+    const POOL_SIGNATURE_LIMIT: usize = 64;
+
+    #[test]
+    fn pool_signature_at_the_script_sig_limit_is_accepted() {
+        load_signature(&"x".repeat(POOL_SIGNATURE_LIMIT), "at-limit")
+            .validate_pool_signature()
+            .expect("a pool_signature at the limit fits");
+    }
+
+    #[test]
+    fn pool_signature_over_the_script_sig_limit_is_refused() {
+        let err = load_signature(&"x".repeat(POOL_SIGNATURE_LIMIT + 1), "over-limit")
+            .validate_pool_signature()
+            .expect_err("a pool_signature over the limit is refused");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("pool_signature"),
+            "the error names the setting, got: {msg}"
+        );
+        assert!(
+            msg.contains(&POOL_SIGNATURE_LIMIT.to_string()),
+            "the error names the limit, got: {msg}"
+        );
     }
 }

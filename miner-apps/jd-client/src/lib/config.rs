@@ -8,10 +8,18 @@ use stratum_apps::{
     config_helpers::{CoinbaseRewardScript, opt_path_from_toml, user_identity_from_toml},
     key_utils::Secp256k1PublicKey,
     network_helpers::ResponderCredentials,
-    stratum_core::bitcoin::{Amount, TxOut},
+    stratum_core::{
+        bitcoin::{Amount, TxOut},
+        channels_sv2::{
+            MAX_SCRIPT_SIG_SIZE, extranonce_manager::MAX_EXTRANONCE_LEN,
+            server::jobs::factory::JobFactory,
+        },
+    },
     tp_type::TemplateProviderType,
     utils::types::{SharesBatchSize, SharesPerMinute},
 };
+
+use crate::error::JDCErrorKind;
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct JobDeclaratorClientConfig {
@@ -33,7 +41,9 @@ pub struct JobDeclaratorClientConfig {
     upstreams: Vec<Upstream>,
     /// This is only used during solo-mining.
     pub coinbase_reward_script: CoinbaseRewardScript,
-    /// A signature string identifying this JDC instance.
+    /// Miner tag written into every coinbase scriptSig (`Sv2//<jdc_signature>/`).
+    ///
+    /// [`Self::validate_jdc_signature`] refuses a value that leaves no room for one.
     jdc_signature: String,
     /// The path to the log file where JDC will write logs.
     #[serde(default, deserialize_with = "opt_path_from_toml")]
@@ -199,6 +209,26 @@ impl JobDeclaratorClientConfig {
         &self.jdc_signature
     }
 
+    /// Refuses a `jdc_signature` that leaves no room for a coinbase scriptSig.
+    ///
+    /// The scriptSig holds the template's coinbase prefix (at most 8 bytes), the
+    /// `Sv2//<jdc_signature>/` push, and the full extranonce, within the 100-byte consensus
+    /// limit. The extranonce is taken at its protocol maximum, [`MAX_EXTRANONCE_LEN`]: a Pool
+    /// may grant that, and a signature that passes here still fits it. Solo mining uses a
+    /// shorter extranonce, which fits whenever this does. The pool tag is not set from this
+    /// config, so only this signature is counted.
+    #[allow(clippy::result_large_err)]
+    pub fn validate_jdc_signature(&self) -> Result<(), JDCErrorKind> {
+        if jdc_signature_fits(&self.jdc_signature) {
+            return Ok(());
+        }
+        let limit = max_jdc_signature_len();
+        Err(JDCErrorKind::Configuration(format!(
+            "jdc_signature is {} bytes, over the {limit}-byte limit: a longer tag leaves no room for a coinbase scriptSig",
+            self.jdc_signature.len()
+        )))
+    }
+
     pub fn get_txout(&self) -> TxOut {
         TxOut {
             value: Amount::from_sat(0),
@@ -289,6 +319,21 @@ impl std::str::FromStr for ConfigJDCMode {
             )),
         }
     }
+}
+
+// True when `signature` fits in a coinbase scriptSig as the miner tag, beside a
+// protocol-maximum extranonce and the largest coinbase prefix the template spec allows.
+fn jdc_signature_fits(signature: &str) -> bool {
+    JobFactory::new(true, None, Some(signature.to_string()))
+        .fits_script_sig_budget(MAX_EXTRANONCE_LEN as usize)
+}
+
+// Longest `jdc_signature`, in bytes, for which [`jdc_signature_fits`] is true.
+fn max_jdc_signature_len() -> usize {
+    (0..=MAX_SCRIPT_SIG_SIZE)
+        .rev()
+        .find(|len| jdc_signature_fits(&"x".repeat(*len)))
+        .expect("an empty jdc_signature fits the coinbase scriptSig")
 }
 
 fn deserialize_jdc_mode<'de, D>(deserializer: D) -> Result<ConfigJDCMode, D::Error>
@@ -439,6 +484,73 @@ mod tests {
         );
         let error = toml::from_str::<Upstream>(&toml).unwrap_err();
         assert!(error.to_string().contains("printable ASCII"));
+    }
+
+    /// Loads a JDC config through the same loader the binary uses, with `jdc_signature` set to
+    /// `signature`.
+    fn load_signature(signature: &str, name: &str) -> JobDeclaratorClientConfig {
+        let path = std::env::temp_dir().join(format!("jdc-config-sig-{name}.toml"));
+        std::fs::write(
+            &path,
+            format!(
+                r#"
+listening_address = "0.0.0.0:34265"
+max_supported_version = 2
+min_supported_version = 2
+static_private_key = "2Zdzjqd9c7EB4C9FBuqyDNzErruL4DNrJHoL5jhdE6QVArUTR8"
+certificate = "11HpWbvGUzBwSTTVZMX6Dc1bVAupxFfvzkFqWfcQzXwVWWeCFQ6rQTDtrNbv4ncSx11gBb1trRbuhuCuXNptqbQBHnyx4VJKULV9e4AWew"
+authority_public_key = "9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72"
+coinbase_reward_script = "addr(tb1qa0sm0hxzj0x25rh8gw5xlzwlsfvvyz8u96w3p8)"
+jdc_signature = "{signature}"
+shares_per_minute = 6.0
+share_batch_size = 10
+upstreams = []
+
+[template_provider_type.Sv2Tp]
+address = "127.0.0.1:8442"
+public_key = "9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72"
+"#
+            ),
+        )
+        .expect("write temp config");
+        let cfg = stratum_apps::config_helpers::load_config(
+            &path,
+            "JDC_SIG_TEST_UNUSED",
+            &[],
+            &["template_provider_type"],
+        )
+        .expect("config loads");
+        let _ = std::fs::remove_file(&path);
+        cfg
+    }
+
+    // 100-byte scriptSig, 8-byte prefix, 8 bytes of push and `Sv2///` delimiters, 32-byte
+    // protocol-maximum extranonce: 52 bytes left for `jdc_signature`. A signature of 53 to 64
+    // bytes still fits JDC's 20-byte solo extranonce, and is refused here so it also fits an
+    // extranonce a Pool may grant.
+    const JDC_SIGNATURE_LIMIT: usize = 52;
+
+    #[test]
+    fn jdc_signature_at_the_script_sig_limit_is_accepted() {
+        load_signature(&"x".repeat(JDC_SIGNATURE_LIMIT), "at-limit")
+            .validate_jdc_signature()
+            .expect("a jdc_signature at the limit fits");
+    }
+
+    #[test]
+    fn jdc_signature_over_the_script_sig_limit_is_refused() {
+        let err = load_signature(&"x".repeat(JDC_SIGNATURE_LIMIT + 1), "over-limit")
+            .validate_jdc_signature()
+            .expect_err("a jdc_signature over the limit is refused");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("jdc_signature"),
+            "the error names the setting, got: {msg}"
+        );
+        assert!(
+            msg.contains(&JDC_SIGNATURE_LIMIT.to_string()),
+            "the error names the limit, got: {msg}"
+        );
     }
 }
 

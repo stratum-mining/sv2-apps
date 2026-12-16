@@ -47,6 +47,7 @@ pub fn process_cli_args() -> Result<PoolConfig, PoolErrorKind> {
     let mut config: PoolConfig = load_config(&args.config_path, "POOL", LIST_KEYS, ENUM_KEYS)?;
 
     config.set_log_dir(args.log_file);
+    config.validate_pool_signature()?;
 
     Ok(config)
 }

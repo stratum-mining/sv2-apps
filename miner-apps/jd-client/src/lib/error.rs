@@ -171,6 +171,8 @@ pub enum ChannelSv2Error {
 pub enum JDCErrorKind {
     /// Errors on bad `config` TOML deserialize.
     BadConfigDeserialize(ConfigError),
+    /// A loaded setting cannot be used. The message names the setting.
+    Configuration(String),
     /// Errors from `binary_sv2` crate.
     BinarySv2(binary_sv2::Error),
     /// Errors on bad noise handshake.
@@ -271,6 +273,7 @@ impl fmt::Display for JDCErrorKind {
         use JDCErrorKind::*;
         match self {
             BadConfigDeserialize(e) => write!(f, "Bad `config` TOML deserialize: `{e:?}`"),
+            Configuration(e) => write!(f, "Configuration error: {e}"),
             BinarySv2(e) => write!(f, "Binary SV2 error: `{e:?}`"),
             CodecNoise(e) => write!(f, "Noise error: `{e:?}"),
             FramingSv2(e) => write!(f, "Framing SV2 error: `{e:?}`"),
