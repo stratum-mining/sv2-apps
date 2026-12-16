@@ -105,7 +105,7 @@ All prefix variants preserve the miner's allocated `local_prefix | local_index`;
 does not reset the shared allocator, job history, or keepalive timer.
 
 #### **Protocol Configuration**
-- `max_supported_version`/`min_supported_version`: SV2 protocol version support
+- `max_supported_version`/`min_supported_version`: SV2 protocol version support. Optional: 2, the only version there is
 - `min_extranonce2_size`: Minimum extranonce2 size (affects mining efficiency)
 
 #### **Channel Configuration**
@@ -454,6 +454,11 @@ that cannot be loaded, or a monitoring address that cannot be bound.
 
 - With no upstream configured, tProxy runs without mining: its SV1 port stays closed and it connects
   to nothing.
+- Only `downstream_address` and `downstream_port` are required, in the TOML file or as `TPROXY__*`
+  environment variables. The other settings take their defaults when they are left out: no upstream,
+  protocol version 2, `downstream_extranonce2_size = 4`, `aggregate_channels = false`, and in
+  `[downstream_difficulty_config]` a `min_individual_miner_hashrate` of 10 TH/s,
+  `shares_per_minute = 6.0`, `enable_vardiff = true` and `job_keepalive_interval_secs = 60`.
 - An error tProxy cannot go on from, such as an SV1 port that cannot be opened, ends mining on the
   current upstream connection the way a fallback does. Every SV1 miner is disconnected, the upstream
   is treated as one that dropped, and tProxy goes through the configured upstreams again. It does

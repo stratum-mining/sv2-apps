@@ -19,7 +19,7 @@ use stratum_apps::{
     config_helpers::{opt_path_from_toml, user_identity_from_toml},
     key_utils::Secp256k1PublicKey,
     payout::{MissingMinerPayoutMode, PayoutMode, PayoutModeError},
-    utils::types::{Hashrate, SharesPerMinute},
+    utils::types::{Hashrate, SUPPORTED_PROTOCOL_VERSION, SharesPerMinute},
 };
 
 /// Configuration for the Translator.
@@ -33,21 +33,29 @@ pub struct TranslatorConfig {
     pub downstream_address: String,
     /// The port for the downstream interface.
     pub downstream_port: u16,
-    /// The maximum supported protocol version for communication.
+    /// The maximum supported protocol version for communication. Defaults to the only one there
+    /// is, 2.
+    #[serde(default = "default_protocol_version")]
     pub max_supported_version: u16,
-    /// The minimum supported protocol version for communication.
+    /// The minimum supported protocol version for communication. Defaults to 2.
+    #[serde(default = "default_protocol_version")]
     pub min_supported_version: u16,
-    /// The size of the extranonce2 field for downstream mining connections.
+    /// The size of the extranonce2 field for downstream mining connections. Defaults to 4.
+    #[serde(default = "default_downstream_extranonce2_size")]
     pub downstream_extranonce2_size: u16,
     /// Whether to verify upstream coinbase outputs against a payout address encoded in each
     /// upstream `user_identity`. Defaults to `false` for standard pool-mining configurations,
     /// which trust the upstream's payout policy.
     #[serde(default)]
     pub verify_payout: bool,
-    /// Configuration settings for managing difficulty on the downstream connection.
+    /// Configuration settings for managing difficulty on the downstream connection. Each
+    /// setting left out takes its default, see [`DownstreamDifficultyConfig`].
+    #[serde(default)]
     pub downstream_difficulty_config: DownstreamDifficultyConfig,
     /// Whether to aggregate all downstream connections into a single upstream channel.
-    /// If true, all miners share one channel. If false, each miner gets its own channel.
+    /// If true, all miners share one channel. If false, the default, each miner gets its own
+    /// channel.
+    #[serde(default)]
     pub aggregate_channels: bool,
     /// Protocol extensions that the translator supports (will request if supported by server).
     #[serde(default)]
@@ -209,14 +217,30 @@ impl TranslatorConfig {
     }
 }
 
+fn default_protocol_version() -> u16 {
+    SUPPORTED_PROTOCOL_VERSION
+}
+
+/// Default value used by [`TranslatorConfig::downstream_extranonce2_size`] when the config file
+/// does not specify one.
+pub const DEFAULT_DOWNSTREAM_EXTRANONCE2_SIZE: u16 = 4;
+
+fn default_downstream_extranonce2_size() -> u16 {
+    DEFAULT_DOWNSTREAM_EXTRANONCE2_SIZE
+}
+
 /// Configuration settings for managing difficulty adjustments on the downstream connection.
+///
+/// A setting left out of the configuration takes its value from [`Default`].
 #[derive(Debug, Deserialize, Clone)]
+#[serde(default)]
 pub struct DownstreamDifficultyConfig {
     /// The minimum hashrate expected from an individual miner on the downstream connection.
+    /// Defaults to 10 TH/s.
     pub min_individual_miner_hashrate: Hashrate,
-    /// The target number of shares per minute for difficulty adjustment.
+    /// The target number of shares per minute for difficulty adjustment. Defaults to 6.
     pub shares_per_minute: SharesPerMinute,
-    /// Whether to enable variable difficulty adjustment mechanism.
+    /// Whether to enable variable difficulty adjustment mechanism. Defaults to true.
     /// If false, difficulty will be managed by upstream (useful with JDC).
     pub enable_vardiff: bool,
     /// Minimum idle interval in seconds before sending a miner a keepalive job.
@@ -226,8 +250,19 @@ pub struct DownstreamDifficultyConfig {
     /// Only miners whose individual interval has elapsed receive a keepalive. Aggregated
     /// keepalive generation advances nTime at most once per interval; other overdue miners
     /// reuse the latest shared keepalive. Normal upstream jobs are not delayed by this interval.
-    /// Set to 0 to disable keepalive jobs.
+    /// Set to 0 to disable keepalive jobs. Defaults to 60.
     pub job_keepalive_interval_secs: u16,
+}
+
+impl Default for DownstreamDifficultyConfig {
+    fn default() -> Self {
+        Self {
+            min_individual_miner_hashrate: 10_000_000_000_000.0,
+            shares_per_minute: 6.0,
+            enable_vardiff: true,
+            job_keepalive_interval_secs: 60,
+        }
+    }
 }
 
 impl DownstreamDifficultyConfig {
@@ -607,24 +642,42 @@ mod tests {
         assert!(!config.verify_payout);
     }
 
+    // Only the host knows where miners can reach it. Everything else has a default.
     #[test]
-    fn upstreams_may_be_left_out() {
+    fn only_the_sv1_address_is_required() {
         let toml = r#"
             downstream_address = "0.0.0.0"
             downstream_port = 34255
-            max_supported_version = 2
-            min_supported_version = 2
-            downstream_extranonce2_size = 4
-            aggregate_channels = false
-
-            [downstream_difficulty_config]
-            min_individual_miner_hashrate = 10_000_000_000_000.0
-            shares_per_minute = 6.0
-            enable_vardiff = true
-            job_keepalive_interval_secs = 60
             "#;
         let config: TranslatorConfig = toml::from_str(toml).unwrap();
         assert!(config.upstreams.is_empty());
+        assert_eq!(config.max_supported_version, 2);
+        assert_eq!(config.min_supported_version, 2);
+        assert_eq!(config.downstream_extranonce2_size, 4);
+        assert!(!config.aggregate_channels);
+        let difficulty = config.downstream_difficulty_config;
+        assert_eq!(
+            difficulty.min_individual_miner_hashrate,
+            10_000_000_000_000.0
+        );
+        assert_eq!(difficulty.shares_per_minute, 6.0);
+        assert!(difficulty.enable_vardiff);
+        assert_eq!(difficulty.job_keepalive_interval_secs, 60);
+    }
+
+    #[test]
+    fn a_difficulty_setting_left_out_takes_its_default() {
+        let toml = r#"
+            downstream_address = "0.0.0.0"
+            downstream_port = 34255
+
+            [downstream_difficulty_config]
+            enable_vardiff = false
+            "#;
+        let config: TranslatorConfig = toml::from_str(toml).unwrap();
+        let difficulty = config.downstream_difficulty_config;
+        assert!(!difficulty.enable_vardiff);
+        assert_eq!(difficulty.shares_per_minute, 6.0);
     }
 }
 
