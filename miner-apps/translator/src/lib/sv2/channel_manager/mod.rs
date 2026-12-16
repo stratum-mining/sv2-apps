@@ -20,6 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 use stratum_apps::{
+    app_state::{ReasonCode, StopHandle},
     channel_utils::ReceiverCleanup,
     fallback_coordinator::FallbackCoordinator,
     payout::PayoutMode,
@@ -427,10 +428,10 @@ impl ChannelManager {
         &self,
         context: &str,
         e: &TproxyError<error::ChannelManager>,
-        cancellation_token: &CancellationToken,
+        stop_handle: &StopHandle,
         fallback_token: &CancellationToken,
     ) -> LoopControl {
-        if cancellation_token.is_cancelled() {
+        if stop_handle.is_cancelled() {
             debug!(
                 error_kind = ?e.kind,
                 "{context} returned an error after it was told to stop"
@@ -468,7 +469,7 @@ impl ChannelManager {
                     error_kind = ?e.kind,
                     "{context} requested to stop mining"
                 );
-                cancellation_token.cancel();
+                stop_handle.fail(ReasonCode::InternalError, &e.kind);
                 LoopControl::Break
             }
             Action::Disconnect(downstream_id) => {
@@ -567,7 +568,7 @@ impl ChannelManager {
     /// * `task_manager` - Manager for tracking spawned tasks
     pub async fn run_channel_manager_tasks(
         self: Arc<Self>,
-        cancellation_token: CancellationToken,
+        stop_handle: StopHandle,
         fallback_coordinator: FallbackCoordinator,
         task_manager: Arc<TaskManager>,
     ) {
@@ -581,7 +582,7 @@ impl ChannelManager {
                 // has to be bounded.
                 tokio::select! {
                     biased;
-                    _ = cancellation_token.cancelled() => {
+                    _ = stop_handle.cancelled() => {
                         info!("ChannelManager: received stop signal");
                         break;
                     }
@@ -594,7 +595,7 @@ impl ChannelManager {
                             if let LoopControl::Break = self.handle_error_action(
                                 "ChannelManager::handle_message_from_upstream",
                                 &e,
-                                &cancellation_token,
+                                &stop_handle,
                                 &fallback_token,
                             ) {
                                 break;
@@ -606,7 +607,7 @@ impl ChannelManager {
                             if let LoopControl::Break = self.handle_error_action(
                                 "ChannelManager::handle_message_from_sv1_server",
                                 &e,
-                                &cancellation_token,
+                                &stop_handle,
                                 &fallback_token,
                             ) {
                                 break;
@@ -3740,7 +3741,7 @@ mod tests {
         manager
             .clone()
             .run_channel_manager_tasks(
-                CancellationToken::new(),
+                StopHandle::default(),
                 FallbackCoordinator::new(),
                 Arc::new(TaskManager::new()),
             )

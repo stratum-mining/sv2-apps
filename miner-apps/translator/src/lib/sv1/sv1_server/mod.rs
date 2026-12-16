@@ -43,6 +43,7 @@ use std::{
 #[cfg(feature = "monitoring")]
 use stratum_apps::monitoring::{MinerTelemetry, MinerTelemetryStatus};
 use stratum_apps::{
+    app_state::{ReasonCode, StopHandle},
     channel_utils::ReceiverCleanup,
     fallback_coordinator::FallbackCoordinator,
     network_helpers::sv1_connection::ConnectionSV1,
@@ -268,10 +269,10 @@ impl Sv1Server {
         &self,
         context: &str,
         e: &TproxyError<error::Sv1Server>,
-        cancellation_token: &CancellationToken,
+        stop_handle: &StopHandle,
         fallback_token: &CancellationToken,
     ) -> LoopControl {
-        if cancellation_token.is_cancelled() {
+        if stop_handle.is_cancelled() {
             debug!(
                 error_kind = ?e.kind,
                 "{context} returned an error after it was told to stop"
@@ -310,7 +311,7 @@ impl Sv1Server {
                             error_kind = ?cleanup_error.kind,
                             "failed to clean up disconnected downstream; stopping mining"
                         );
-                        cancellation_token.cancel();
+                        stop_handle.fail(ReasonCode::InternalError, &cleanup_error.kind);
                         LoopControl::Break
                     }
                 }
@@ -329,7 +330,7 @@ impl Sv1Server {
                     error_kind = ?e.kind,
                     "{context} requested to stop mining"
                 );
-                cancellation_token.cancel();
+                stop_handle.fail(ReasonCode::InternalError, &e.kind);
                 LoopControl::Break
             }
         }
@@ -500,7 +501,7 @@ impl Sv1Server {
     /// * `Err(TproxyError)` - Server encountered an error
     pub async fn start(
         self: Arc<Self>,
-        cancellation_token: CancellationToken,
+        stop_handle: StopHandle,
         fallback_coordinator: FallbackCoordinator,
         task_manager: Arc<TaskManager>,
     ) -> TproxyResult<(), error::Sv1Server> {
@@ -549,7 +550,7 @@ impl Sv1Server {
                 tokio::select! {
                     biased;
                     // Handle stop signal
-                    _ = cancellation_token.cancelled() => {
+                    _ = stop_handle.cancelled() => {
                         debug!("SV1 Server: received stop signal. Exiting.");
                         self.cleanup();
                         break;
@@ -568,7 +569,7 @@ impl Sv1Server {
                         match result {
                             Ok((stream, addr)) => {
                                 info!("New SV1 downstream connection from {}", addr);
-                                let connection_token = cancellation_token.child_token();
+                                let connection_token = stop_handle.child_token();
                                 let connection = ConnectionSV1::new(
                                     stream,
                                     connection_token.clone(),
@@ -596,10 +597,10 @@ impl Sv1Server {
                                 info!("Downstream {} registered successfully (channel will be opened after first message)", downstream_id);
 
                                 let sv1_server = self.clone();
-                                let disconnect_cancellation_token = cancellation_token.clone();
+                                let disconnect_cancellation_token = stop_handle.clone();
                                 Downstream::start(
                                     downstream,
-                                    cancellation_token.clone(),
+                                    stop_handle.clone(),
                                     fallback_coordinator.clone(),
                                     task_manager.clone(),
                                     move || async move {
@@ -614,7 +615,8 @@ impl Sv1Server {
                                                 error_kind = ?e.kind,
                                                 "failed to clean up disconnected downstream; stopping mining"
                                             );
-                                            disconnect_cancellation_token.cancel();
+                                            disconnect_cancellation_token
+                                                .fail(ReasonCode::InternalError, &e.kind);
                                         }
                                     },
                                 );
@@ -634,7 +636,7 @@ impl Sv1Server {
                             if let LoopControl::Break = self.handle_error_action(
                                 "Sv1Server::handle_message_from_downstream",
                                 &e,
-                                &cancellation_token,
+                                &stop_handle,
                                 &fallback_token,
                             ).await {
                                 self.cleanup();
@@ -647,7 +649,7 @@ impl Sv1Server {
                             if let LoopControl::Break = self.handle_error_action(
                                 "Sv1Server::handle_message_from_channel_manager",
                                 &e,
-                                &cancellation_token,
+                                &stop_handle,
                                 &fallback_token,
                             ).await {
                                 self.cleanup();
@@ -663,7 +665,7 @@ impl Sv1Server {
                             if let LoopControl::Break = self.handle_error_action(
                                 "Sv1Server::spawn_vardiff_loop",
                                 &e,
-                                &cancellation_token,
+                                &stop_handle,
                                 &fallback_token,
                             ).await {
                                 self.cleanup();
@@ -679,7 +681,7 @@ impl Sv1Server {
                             if let LoopControl::Break = self.handle_error_action(
                                 "Sv1Server::spawn_job_keepalive_loop",
                                 &e,
-                                &cancellation_token,
+                                &stop_handle,
                                 &fallback_token,
                             ).await {
                                 self.cleanup();
@@ -3023,14 +3025,14 @@ mod tests {
             MAX_QUEUED_SV1_HANDSHAKE_MESSAGES
         );
 
-        let cancellation_token = CancellationToken::new();
+        let stop_handle = StopHandle::default();
         let fallback_token = CancellationToken::new();
         assert_eq!(
             server
                 .handle_error_action(
                     "pre_channel_sv1_message_queue_disconnects_at_limit",
                     &error,
-                    &cancellation_token,
+                    &stop_handle,
                     &fallback_token,
                 )
                 .await,
@@ -3093,13 +3095,13 @@ mod tests {
         assert!(matches!(error.action, Action::Disconnect(7)));
         assert!(server.request_id_to_downstream_id.is_empty());
 
-        let cancellation_token = CancellationToken::new();
+        let stop_handle = StopHandle::default();
         let fallback_token = CancellationToken::new();
         let control = server
             .handle_error_action(
                 "rejected open request",
                 &error,
-                &cancellation_token,
+                &stop_handle,
                 &fallback_token,
             )
             .await;
@@ -4971,7 +4973,7 @@ mod tests {
                     .handle_error_action(
                         "admission test",
                         &error,
-                        &CancellationToken::new(),
+                        &StopHandle::default(),
                         &CancellationToken::new(),
                     )
                     .await;
@@ -5676,7 +5678,7 @@ mod tests {
         server
             .clone()
             .start(
-                CancellationToken::new(),
+                StopHandle::default(),
                 FallbackCoordinator::new(),
                 Arc::new(TaskManager::new()),
             )

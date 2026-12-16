@@ -7,6 +7,7 @@ use async_channel::{Receiver, RecvError, Sender};
 use std::net::IpAddr;
 use std::{collections::VecDeque, future::Future, sync::Arc, time::Instant};
 use stratum_apps::{
+    app_state::{ReasonCode, StopHandle},
     channel_utils::ReceiverCleanup,
     fallback_coordinator::FallbackCoordinator,
     stratum_core::{
@@ -358,10 +359,10 @@ impl Downstream {
         &self,
         context: &str,
         e: &TproxyError<error::Downstream>,
-        cancellation_token: &CancellationToken,
+        stop_handle: &StopHandle,
         fallback_token: &CancellationToken,
     ) -> LoopControl {
-        if cancellation_token.is_cancelled() {
+        if stop_handle.is_cancelled() {
             debug!(
                 downstream_id = self.downstream_id,
                 error_kind = ?e.kind,
@@ -403,7 +404,7 @@ impl Downstream {
                     error_kind = ?e.kind,
                     "{context} requested to stop mining"
                 );
-                cancellation_token.cancel();
+                stop_handle.fail(ReasonCode::InternalError, &e.kind);
                 LoopControl::Break
             }
             other => {
@@ -466,7 +467,7 @@ impl Downstream {
     /// and proper error reporting.
     pub(super) fn start<F, Fut>(
         self,
-        cancellation_token: CancellationToken,
+        stop_handle: StopHandle,
         fallback_coordinator: FallbackCoordinator,
         task_manager: Arc<TaskManager>,
         on_disconnect: F,
@@ -485,7 +486,7 @@ impl Downstream {
                 // has to be bounded.
                 tokio::select! {
                     biased;
-                    _ = cancellation_token.cancelled() => {
+                    _ = stop_handle.cancelled() => {
                         info!("Downstream {downstream_id}: received stop signal");
                         break;
                     }
@@ -500,7 +501,7 @@ impl Downstream {
                             if let LoopControl::Break = self.handle_error_action(
                                 "Downstream::handle_message_from_downstream",
                                 &e,
-                                &cancellation_token,
+                                &stop_handle,
                                 &fallback_token,
                             ) {
                                 break;
@@ -515,7 +516,7 @@ impl Downstream {
                             if let LoopControl::Break = self.handle_error_action(
                                 "Downstream::handle_message_from_sv1_server",
                                 &e,
-                                &cancellation_token,
+                                &stop_handle,
                                 &fallback_token,
                             ) {
                                 break;
@@ -1491,7 +1492,7 @@ mod tests {
             CancellationToken::new(),
         );
         downstream.clone().start(
-            CancellationToken::new(),
+            StopHandle::default(),
             FallbackCoordinator::new(),
             Arc::new(TaskManager::new()),
             || async {},

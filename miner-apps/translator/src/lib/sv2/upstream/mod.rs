@@ -12,6 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 use stratum_apps::{
+    app_state::{ReasonCode, StopHandle},
     channel_utils::ReceiverCleanup,
     fallback_coordinator::FallbackCoordinator,
     network_helpers::{TCP_CONNECT_TIMEOUT, connect_with_noise, resolve_host},
@@ -154,10 +155,10 @@ impl Upstream {
         &self,
         context: &str,
         e: &TproxyError<error::Upstream>,
-        cancellation_token: &CancellationToken,
+        stop_handle: &StopHandle,
         fallback_token: &CancellationToken,
     ) -> LoopControl {
-        if cancellation_token.is_cancelled() {
+        if stop_handle.is_cancelled() {
             debug!(
                 error_kind = ?e.kind,
                 "{context} returned an error after it was told to stop"
@@ -217,7 +218,10 @@ impl Upstream {
                     }
                     Err(_) => {
                         error!("{context}: failed to record the requested reconnect");
-                        cancellation_token.cancel();
+                        stop_handle.fail(
+                            ReasonCode::InternalError,
+                            "Could not record the reconnect the server asked for",
+                        );
                         LoopControl::Break
                     }
                 }
@@ -227,7 +231,7 @@ impl Upstream {
                     error_kind = ?e.kind,
                     "{context} requested to stop mining"
                 );
-                cancellation_token.cancel();
+                stop_handle.fail(ReasonCode::InternalError, &e.kind);
                 LoopControl::Break
             }
             other => {
@@ -378,7 +382,7 @@ impl Upstream {
     /// message flow between the channel manager and upstream server.
     pub async fn start(
         mut self,
-        cancellation_token: CancellationToken,
+        stop_handle: StopHandle,
         fallback_coordinator: FallbackCoordinator,
         task_manager: Arc<TaskManager>,
     ) -> TproxyResult<(), error::Upstream> {
@@ -388,7 +392,7 @@ impl Upstream {
         tokio::select! {
             biased;
 
-            _ = cancellation_token.cancelled() => {
+            _ = stop_handle.cancelled() => {
                 info!("Upstream: stop signal received during connection setup.");
                 self.upstream_io.close();
                 return Ok(());
@@ -406,7 +410,7 @@ impl Upstream {
             }
         }
 
-        self.run_upstream_task(cancellation_token, fallback_coordinator, task_manager)?;
+        self.run_upstream_task(stop_handle, fallback_coordinator, task_manager)?;
 
         Ok(())
     }
@@ -577,7 +581,7 @@ impl Upstream {
     #[allow(clippy::result_large_err)]
     fn run_upstream_task(
         self,
-        cancellation_token: CancellationToken,
+        stop_handle: StopHandle,
         fallback_coordinator: FallbackCoordinator,
         task_manager: Arc<TaskManager>,
     ) -> TproxyResult<(), error::Upstream> {
@@ -593,7 +597,7 @@ impl Upstream {
                     biased;
 
                     // Handle stop signal
-                    _ = cancellation_token.cancelled() => {
+                    _ = stop_handle.cancelled() => {
                         info!("Upstream: received stop signal. Exiting loop.");
                         break;
                     }
@@ -609,7 +613,7 @@ impl Upstream {
                             if let LoopControl::Break = self.handle_error_action(
                                 "Upstream::handle_message_from_upstream",
                                 &e,
-                                &cancellation_token,
+                                &stop_handle,
                                 &fallback_token,
                             ) {
                                 break;
@@ -621,7 +625,7 @@ impl Upstream {
                             if let LoopControl::Break = self.handle_error_action(
                                 "Upstream::handle_message_from_channel_manager",
                                 &e,
-                                &cancellation_token,
+                                &stop_handle,
                                 &fallback_token,
                             ) {
                                 break;
@@ -729,7 +733,7 @@ mod tests {
         };
         upstream
             .run_upstream_task(
-                CancellationToken::new(),
+                StopHandle::default(),
                 FallbackCoordinator::new(),
                 Arc::new(TaskManager::new()),
             )

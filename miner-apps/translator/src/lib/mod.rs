@@ -20,6 +20,7 @@ use std::{
     time::Duration,
 };
 use stratum_apps::{
+    app_state::ReasonCode,
     mining_run::MiningRun,
     payout::PayoutMode,
     task_manager::TaskManager,
@@ -121,7 +122,7 @@ impl TranslatorSv2 {
         let upstreams = self.upstreams();
         let mut mining_run = MiningRun::new(&self.cancellation_token);
 
-        let listen_addr = match self.initialize(&task_manager).await {
+        let listen_addr = match self.initialize(&task_manager, &mining_run).await {
             Ok(listen_addr) => listen_addr,
             Err(kind) => {
                 self.mark_stopped();
@@ -130,7 +131,11 @@ impl TranslatorSv2 {
         };
 
         if self.config.upstreams.is_empty() {
-            warn!("No upstream is configured: not mining, and SV1 miners cannot connect");
+            let missing = "No upstream is configured";
+            warn!("{missing}: not mining, and SV1 miners cannot connect");
+            mining_run
+                .state()
+                .not_ready(ReasonCode::NotConfigured, missing);
             self.cancellation_token.cancelled().await;
         }
 
@@ -145,10 +150,28 @@ impl TranslatorSv2 {
             );
             if let Err(kind) = runtime.mine().await {
                 error!("Mining could not start or go on: {kind}");
+                mining_run.fail(ReasonCode::InternalError, &kind);
             }
             self.clear_monitoring_sources();
-            // The run leaves its upstream, if it had one, as one that dropped.
-            upstreams.disconnected();
+            // The run leaves its upstream, if it had one. Not being able to accept miners is not
+            // the upstream's doing. Anything else is a drop, which counts against the upstream
+            // when the connection was a short one.
+            match mining_run.state().current().reason {
+                Some(ReasonCode::ListenerFailed) => {
+                    upstreams.leave();
+                }
+                Some(
+                    ReasonCode::Starting
+                    | ReasonCode::NotConfigured
+                    | ReasonCode::TemplateProviderUnreachable
+                    | ReasonCode::NoServerAvailable
+                    | ReasonCode::InternalError
+                    | ReasonCode::Unknown,
+                )
+                | None => {
+                    upstreams.disconnected();
+                }
+            }
             // A run is followed no sooner than a backoff after it began.
             mining_run = mining_run.next(self.initial_upstream_backoff).await;
         }
@@ -182,6 +205,7 @@ impl TranslatorSv2 {
     async fn initialize(
         &self,
         #[cfg_attr(not(feature = "monitoring"), allow(unused))] task_manager: &Arc<TaskManager>,
+        #[cfg_attr(not(feature = "monitoring"), allow(unused))] mining_run: &MiningRun,
     ) -> Result<SocketAddr, TproxyErrorKind> {
         let downstream_ip = self
             .config
@@ -205,6 +229,7 @@ impl TranslatorSv2 {
             })?
             .with_sv1_monitoring(Arc::new(self.monitoring_sv1_server.clone()))
             .map_err(|e| TproxyErrorKind::General(format!("failed to add SV1 monitoring: {e}")))?
+            .with_app_state(mining_run.state())
             .bind()
             .await
             .map_err(|e| {

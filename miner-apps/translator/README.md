@@ -459,7 +459,7 @@ that cannot be loaded, or a monitoring address that cannot be bound.
   is treated as one that dropped, and tProxy goes through the configured upstreams again. It does
   so no sooner than 10 seconds after the attempt that ended on the error started.
 - The monitoring API, when an address is configured for it, answers the whole time. While tProxy is
-  not connected to an upstream it reports no channels and no miners.
+  not connected to an upstream it reports no channels and no miners, and `/api/v1/state` says why.
 
 ### **Trust Model**
 
