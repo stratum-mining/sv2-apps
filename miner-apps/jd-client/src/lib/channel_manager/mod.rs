@@ -31,7 +31,6 @@ use stratum_apps::{
             client::{error::ExtendedChannelError, extended::ExtendedChannel},
             extranonce_manager::{ExtranonceAllocator, bytes_needed},
             server::{group::GroupChannel, jobs::factory::JobFactory, standard::StandardChannel},
-            target::hash_rate_to_target,
         },
         handlers_sv2::{
             HandleExtensionsFromServerOwnedAsync, HandleJobDeclarationMessagesFromServerOwnedAsync,
@@ -98,7 +97,8 @@ mod upstream_message_handler;
 // [`JobDeclaratorClientConfig::reserved_downstream_rollable_extranonce_size`];
 // see `handle_message_from_downstream` for the exact formula.
 
-/// Maximum number of concurrent downstream channels JDC can allocate.
+/// Maximum number of downstream channels JDC can have, counting the closed ones whose extranonce
+/// prefix the allocator still keeps reserved.
 /// Determines [`JDC_LOCAL_PREFIX_BYTES`] via [`bytes_needed`].
 const JDC_MAX_CHANNELS: u32 = 65_536;
 
@@ -106,8 +106,13 @@ const JDC_MAX_CHANNELS: u32 = 65_536;
 /// [`JDC_MAX_CHANNELS`] so the two stay in sync.
 const JDC_LOCAL_PREFIX_BYTES: u8 = bytes_needed(JDC_MAX_CHANNELS);
 
+/// Random bytes the allocator adds to every extranonce prefix. None: JDC computes no payout
+/// from the shares it accepts from its clients. A value other than 0 also has to be
+/// added to the extranonce size JDC requests from its upstream.
+const JDC_RANDOM_BYTES: u8 = 0;
+
 /// Total extranonce length used by JDC in **solo mining** mode (no upstream
-/// pool). Mirrors the Pool's layout so both modes produce consistent shapes.
+/// pool).
 ///
 /// ```text
 /// | local_index (2) | downstream rollable (18) |
@@ -728,7 +733,7 @@ pub struct ChannelManager {
     // downstream channels. Rebuilt with the upstream-assigned prefix whenever
     // the upstream connection is (re)negotiated or `SetExtranoncePrefix` is
     // received. The allocated prefix is stored on the channel itself, so
-    // dropping the channel automatically releases the slot.
+    // dropping the channel marks its slot as dropped, for the allocator to release.
     pub extranonce_allocator: SharedLock<ExtranonceAllocator>,
     // Factory that generates monotonically increasing request IDs
     // for messages sent from the JDC.
@@ -885,9 +890,14 @@ impl ChannelManager {
         // Start with a solo-mining allocator (no upstream prefix). Once the
         // upstream channel is opened in `handle_open_extended_mining_channel_success`
         // this allocator is replaced with one built from the upstream prefix.
-        let extranonce_allocator =
-            ExtranonceAllocator::new(Vec::new(), SOLO_FULL_EXTRANONCE_SIZE, JDC_MAX_CHANNELS)
-                .map_err(JDCError::<error::ChannelManager>::shutdown)?;
+        let extranonce_allocator = ExtranonceAllocator::new(
+            Vec::new(),
+            SOLO_FULL_EXTRANONCE_SIZE,
+            JDC_MAX_CHANNELS,
+            JDC_RANDOM_BYTES,
+            stratum_apps::utils::extranonce_allocator_seed(),
+        )
+        .map_err(JDCError::<error::ChannelManager>::shutdown)?;
 
         // Record the cap actually in force. When unset it comes from the `channels_sv2`
         // default, so it appears nowhere in this application's own config and is
@@ -1533,16 +1543,15 @@ impl ChannelManager {
 
         match message {
             MiningOwned::OpenExtendedMiningChannel(downstream_channel_request) => {
-                // The channel constructor refuses this request on its hashrate or max target, and
-                // forwarding it upstream would cost JDC the connection it is bootstrapping.
-                // Answer the downstream with the error code the constructor builds instead.
-                if hash_rate_to_target(
-                    downstream_channel_request.nominal_hash_rate.into(),
-                    self.shares_per_minute.into(),
+                // This request is refused on its hashrate or max target, and forwarding it
+                // upstream would cost JDC the connection it is bootstrapping. Let the mining
+                // handler answer the downstream with the error code instead.
+                if stratum_apps::utils::open_channel_refusal(
+                    &Target::from_le_bytes(downstream_channel_request.max_target.to_array()),
+                    downstream_channel_request.nominal_hash_rate,
+                    self.shares_per_minute,
                 )
-                .is_err()
-                    || Target::from_le_bytes(downstream_channel_request.max_target.to_array())
-                        == Target::ZERO
+                .is_some()
                 {
                     self.handle_mining_message_from_client(
                         Some(downstream_id),
@@ -1618,16 +1627,15 @@ impl ChannelManager {
                 }
             }
             MiningOwned::OpenStandardMiningChannel(downstream_channel_request) => {
-                // The channel constructor refuses this request on its hashrate or max target, and
-                // forwarding it upstream would cost JDC the connection it is bootstrapping.
-                // Answer the downstream with the error code the constructor builds instead.
-                if hash_rate_to_target(
-                    downstream_channel_request.nominal_hash_rate.into(),
-                    self.shares_per_minute.into(),
+                // This request is refused on its hashrate or max target, and forwarding it
+                // upstream would cost JDC the connection it is bootstrapping. Let the mining
+                // handler answer the downstream with the error code instead.
+                if stratum_apps::utils::open_channel_refusal(
+                    &Target::from_le_bytes(downstream_channel_request.max_target.to_array()),
+                    downstream_channel_request.nominal_hash_rate,
+                    self.shares_per_minute,
                 )
-                .is_err()
-                    || Target::from_le_bytes(downstream_channel_request.max_target.to_array())
-                        == Target::ZERO
+                .is_some()
                 {
                     self.handle_mining_message_from_client(
                         Some(downstream_id),

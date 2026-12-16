@@ -376,6 +376,12 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
                 .map_err(|_e| JDCError::fallback(JDCErrorKind::ChannelErrorSender))?;
         }
 
+        // The allocator keeps the extranonce prefix of a closed channel reserved while a
+        // `prev_hash` that channel worked on can still come back, so it is told before any
+        // downstream channel is given a job on `msg.prev_hash`.
+        self.extranonce_allocator
+            .with(|allocator| allocator.set_prev_hash(msg.prev_hash.clone()))
+            .map_err(JDCError::shutdown)?;
         self.last_new_prev_hash
             .set(Some(msg.clone()))
             .map_err(JDCError::shutdown)?;
@@ -1246,6 +1252,42 @@ mod tests {
             .unwrap();
 
         assert_eq!(requested_templates(&manager), vec![3]);
+    }
+
+    // Every `SetNewPrevHash` of the Template Provider reaches the extranonce allocator: the
+    // prefix of a closed channel stays reserved for the `prev_hash`es the allocator tracks, and
+    // is available again once enough new ones have arrived.
+    #[tokio::test]
+    async fn new_prev_hashes_release_the_prefix_of_a_closed_channel() {
+        let (mut manager, _sent) = channel_manager_in(ConfigJDCMode::SoloMining).await;
+        let reserved = |manager: &ChannelManager| {
+            manager
+                .extranonce_allocator
+                .with(|allocator| allocator.reserved_count())
+                .unwrap()
+        };
+        drop(
+            manager
+                .extranonce_allocator
+                .with(|allocator| allocator.allocate_standard())
+                .unwrap()
+                .unwrap(),
+        );
+
+        for n in 2..stratum_apps::stratum_core::channels_sv2::PAST_PREV_HASHES as u64 + 4 {
+            manager
+                .handle_new_template(None, template(n, true), None)
+                .await
+                .unwrap();
+            manager
+                .handle_set_new_prev_hash(None, prev_hash(n), None)
+                .await
+                .unwrap();
+            if n < stratum_apps::stratum_core::channels_sv2::PAST_PREV_HASHES as u64 + 2 {
+                assert_eq!(reserved(&manager), 1);
+            }
+        }
+        assert_eq!(reserved(&manager), 0);
     }
 
     // However many requests go unanswered, only the newest templates wait for their transaction

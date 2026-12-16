@@ -2,7 +2,8 @@ use crate::{
     error::{self, TproxyError, TproxyErrorKind, TproxyResult},
     sv2::channel_manager::{
         AGGREGATED_TPROXY_LOCAL_PREFIX_BYTES, AGGREGATED_TPROXY_MAX_CHANNELS, ChannelManager,
-        NON_AGGREGATED_TPROXY_MAX_CHANNELS, PendingChannelRequest, max_target::UpstreamMaxTarget,
+        NON_AGGREGATED_TPROXY_MAX_CHANNELS, PendingChannelRequest, TPROXY_RANDOM_BYTES,
+        max_target::UpstreamMaxTarget,
     },
     utils::{AGGREGATED_CHANNEL_ID, AggregatedState, aggregated_upstream_user_identity},
 };
@@ -172,6 +173,8 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                     vec![0u8; local_prefix_padding_len],
                     full_extranonce_size,
                     AGGREGATED_TPROXY_MAX_CHANNELS,
+                    TPROXY_RANDOM_BYTES,
+                    stratum_apps::utils::extranonce_allocator_seed(),
                 )
                 .map_err(|e| {
                     error!(
@@ -224,11 +227,11 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                     .insert(AGGREGATED_CHANNEL_ID, upstream_channel);
 
                 // Hand the allocator-minted prefix to the downstream channel
-                // directly — its RAII release frees the bitmap slot on
-                // channel drop. Widen `AllocatedExtranoncePrefix` to the
-                // loose `ExtranoncePrefix` expected by the client-side
-                // channel constructor; the allocation record (including
-                // the bitmap back-reference) is preserved.
+                // directly — its allocation ends on channel drop, and its
+                // slot is reusable once the allocator releases it. Widen
+                // `AllocatedExtranoncePrefix` to the loose `ExtranoncePrefix`
+                // expected by the client-side channel constructor; the allocation
+                // record (including the bitmap back-reference) is preserved.
                 let new_downstream_extended_channel = ExtendedChannel::new(
                     1,
                     user_identity.clone(),
@@ -343,6 +346,8 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                         vec![0u8; local_prefix_padding_len],
                         full_extranonce_size,
                         NON_AGGREGATED_TPROXY_MAX_CHANNELS,
+                        TPROXY_RANDOM_BYTES,
+                        stratum_apps::utils::extranonce_allocator_seed(),
                     )
                     .map_err(|e| {
                         error!(
@@ -969,6 +974,18 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
 
                     // was the message sent to the aggregated channel?
                     if aggregated_channel_id == m.channel_id || group_channel_id == m.channel_id {
+                        // No share has been accepted on the new `prev_hash` yet, and downstream
+                        // channels are only given jobs on it from here on. The allocator keeps
+                        // the extranonce prefix of a closed channel reserved while a `prev_hash`
+                        // that channel worked on can still come back.
+                        self.aggregated_extranonce_allocator
+                            .with(|allocator| {
+                                if let Some(allocator) = allocator {
+                                    allocator.set_prev_hash(m.prev_hash.clone());
+                                }
+                            })
+                            .map_err(TproxyError::shutdown)?;
+
                         // update all extended channel states
                         self.extended_channels
                             .try_for_each_mut(|_, extended_channel| {

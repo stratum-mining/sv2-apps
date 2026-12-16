@@ -57,14 +57,19 @@ mod template_distribution_message_handler;
 // Size of the static identifier for this pool server, placed at the start of the pool's
 // extranonce allocation. One byte covers up to 256 distinct pool servers.
 const POOL_SERVER_BYTES: u8 = 1;
-// Maximum number of concurrent channels the pool can allocate. Determines
-// [`POOL_LOCAL_PREFIX_BYTES`] via [`bytes_needed`]. The internal allocation
-// bitmap uses `POOL_MAX_CHANNELS / 8` bytes of RAM.
+// Maximum number of channels the pool can have, counting the closed ones whose extranonce prefix
+// the allocator still keeps reserved. Determines [`POOL_LOCAL_PREFIX_BYTES`] via
+// [`bytes_needed`]. The internal allocation bitmaps use up to `POOL_MAX_CHANNELS * 3 / 4` bytes
+// of RAM.
 const POOL_MAX_CHANNELS: u32 = 16_777_216;
 // Bytes consumed by the per-channel `local_index`. Derived from
 // [`POOL_MAX_CHANNELS`] so the two stay in sync.
 const POOL_LOCAL_PREFIX_BYTES: u8 = bytes_needed(POOL_MAX_CHANNELS);
-const POOL_ALLOCATION_BYTES: u8 = POOL_SERVER_BYTES + POOL_LOCAL_PREFIX_BYTES;
+// Random bytes the allocator adds to every extranonce prefix, so that a client cannot open
+// channels until it is assigned a prefix whose space it has already searched: each time an
+// index is allocated, such a prefix comes up with a probability of one in 2^32.
+const POOL_RANDOM_BYTES: u8 = 4;
+const POOL_ALLOCATION_BYTES: u8 = POOL_SERVER_BYTES + POOL_LOCAL_PREFIX_BYTES + POOL_RANDOM_BYTES;
 const CLIENT_SEARCH_SPACE_BYTES: u8 = 16;
 pub const FULL_EXTRANONCE_SIZE: u8 = POOL_ALLOCATION_BYTES + CLIENT_SEARCH_SPACE_BYTES;
 
@@ -96,7 +101,8 @@ pub struct ChannelManager {
     pub(crate) downstreams: SharedMap<DownstreamId, Downstream>,
     // Unified extranonce prefix allocator, shared by standard and extended
     // downstream channels. The allocated [`ExtranoncePrefix`] is stored on the
-    // channel itself, so dropping the channel automatically releases the slot.
+    // channel itself, and the allocator keeps the slot of a dropped channel reserved for a
+    // few chain tips.
     pub(crate) extranonce_allocator: SharedLock<ExtranonceAllocator>,
     // Factory that assigns a unique ID to each new downstream connection.
     downstream_id_factory: Arc<AtomicUsize>,
@@ -176,9 +182,14 @@ impl ChannelManager {
         // allocates extranonce prefixes in its own distinct namespace.
         let local_prefix_bytes = config.server_id().to_be_bytes().to_vec();
 
-        let extranonce_allocator =
-            ExtranonceAllocator::new(local_prefix_bytes, FULL_EXTRANONCE_SIZE, POOL_MAX_CHANNELS)
-                .map_err(PoolError::shutdown)?;
+        let extranonce_allocator = ExtranonceAllocator::new(
+            local_prefix_bytes,
+            FULL_EXTRANONCE_SIZE,
+            POOL_MAX_CHANNELS,
+            POOL_RANDOM_BYTES,
+            stratum_apps::utils::extranonce_allocator_seed(),
+        )
+        .map_err(PoolError::shutdown)?;
 
         let channel_manager_io = ChannelManagerIo {
             tp_sender,
@@ -842,11 +853,12 @@ mod tests {
         network_helpers::ResponderCredentials,
         stratum_core::{
             bitcoin::{Amount, ScriptBuf, consensus::Encodable},
+            channels_sv2::PAST_PREV_HASHES,
             mining_sv2::{
                 CloseChannelOwned, OpenExtendedMiningChannelOwned, OpenStandardMiningChannelOwned,
                 SetCustomMiningJobOwned,
             },
-            template_distribution_sv2::NewTemplateOwned,
+            template_distribution_sv2::{NewTemplateOwned, SetNewPrevHashOwned},
         },
         tp_type::TemplateProviderType,
     };
@@ -1145,6 +1157,49 @@ mod tests {
             .expect("the request taken off the queue was never answered")
             .unwrap();
         answer
+    }
+
+    // Every `SetNewPrevHash` of the Template Provider reaches the extranonce allocator: the
+    // prefix of a closed channel stays reserved for the `prev_hash`es the allocator tracks, and
+    // is available again once enough new ones have arrived.
+    #[tokio::test]
+    async fn new_prev_hashes_release_the_prefix_of_a_closed_channel() {
+        let running = channel_manager_waiting_to_answer().await;
+        answer_once_there_is_room(&running).await;
+        let allocator = &running.manager.extranonce_allocator;
+        drop(allocator.with(|a| a.allocate_standard()).unwrap().unwrap());
+
+        for n in 1..=PAST_PREV_HASHES as u8 + 2 {
+            let new_prev_hash = SetNewPrevHashOwned {
+                template_id: n.into(),
+                prev_hash: [n; 32].into(),
+                ntime_start: 0,
+                n_bits: 0,
+                target: [0xff; 32].into(),
+            };
+            running
+                .from_template_provider
+                .send(TemplateDistributionOwned::SetNewPrevHash(new_prev_hash))
+                .await
+                .unwrap();
+            tokio::time::timeout(WAIT, async {
+                while running
+                    .manager
+                    .last_new_prev_hash
+                    .get()
+                    .unwrap()
+                    .is_none_or(|tip| tip.template_id != u64::from(n))
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the prev_hash was never handled");
+            if n <= PAST_PREV_HASHES as u8 {
+                assert_eq!(allocator.with(|a| a.reserved_count()).unwrap(), 1);
+            }
+        }
+        assert_eq!(allocator.with(|a| a.reserved_count()).unwrap(), 0);
     }
 
     // The loop handles a message it took off a channel to the end, even while the handler waits

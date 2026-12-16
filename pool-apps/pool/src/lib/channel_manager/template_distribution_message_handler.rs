@@ -211,6 +211,12 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
     ) -> Result<(), Self::Error> {
         info!("Received: {}", msg);
 
+        // The allocator keeps the extranonce prefix of a closed channel reserved while a
+        // `prev_hash` that channel worked on can still come back, so it is told before any
+        // channel is given a job on `msg.prev_hash`.
+        self.extranonce_allocator
+            .with(|allocator| allocator.set_prev_hash(msg.prev_hash.clone()))
+            .map_err(PoolError::shutdown)?;
         self.last_new_prev_hash
             .set(Some(msg.clone()))
             .map_err(PoolError::shutdown)?;

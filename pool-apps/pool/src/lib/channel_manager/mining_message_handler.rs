@@ -212,6 +212,26 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
 
                 let nominal_hash_rate = msg.nominal_hash_rate;
                 let requested_max_target = Target::from_le_bytes(msg.max_target.to_array());
+                if let Some(error_code) = stratum_apps::utils::open_channel_refusal(
+                    &requested_max_target,
+                    nominal_hash_rate,
+                    self.shares_per_minute,
+                ) {
+                    error!("OpenMiningChannelError: {}", error_code);
+                    let open_standard_mining_channel_error = OpenMiningChannelErrorOwned {
+                        request_id,
+                        error_code: error_code
+                            .to_string()
+                            .try_into()
+                            .expect("error code must be valid string"),
+                    };
+                    return Ok(vec![(
+                        downstream_id,
+                        MiningOwned::OpenMiningChannelError(open_standard_mining_channel_error),
+                    )
+                        .into()]);
+                }
+
                 let extranonce_prefix = match self
                     .extranonce_allocator
                     .with(|allocator| allocator.allocate_standard())
@@ -479,6 +499,26 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                     let open_extended_mining_channel_error = OpenMiningChannelErrorOwned {
                         request_id,
                         error_code: ERROR_CODE_OPEN_MINING_CHANNEL_INCOMPATIBLE_PAYOUT_MODE
+                            .to_string()
+                            .try_into()
+                            .expect("error code must be valid string"),
+                    };
+                    return Ok(vec![(
+                        downstream_id,
+                        MiningOwned::OpenMiningChannelError(open_extended_mining_channel_error),
+                    )
+                        .into()]);
+                }
+
+                if let Some(error_code) = stratum_apps::utils::open_channel_refusal(
+                    &requested_max_target,
+                    nominal_hash_rate,
+                    self.shares_per_minute,
+                ) {
+                    error!("OpenMiningChannelError: {}", error_code);
+                    let open_extended_mining_channel_error = OpenMiningChannelErrorOwned {
+                        request_id,
+                        error_code: error_code
                             .to_string()
                             .try_into()
                             .expect("error code must be valid string"),
@@ -1308,6 +1348,15 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
             return Ok(());
         }
 
+        // The allocator is told every `prev_hash` a channel is put on, before the channel is.
+        // This one is the client's choice, and no channel may be put on a `prev_hash` the
+        // allocator has forgotten. What keeps it to recent ones is the validation above: JDS
+        // only accepts a custom job on the `prev_hash` its declaration was validated on, and
+        // only while the active token of that declaration lives.
+        self.extranonce_allocator
+            .with(|allocator| allocator.set_prev_hash(msg_static.prev_hash.clone()))
+            .map_err(PoolError::shutdown)?;
+
         // Step 2: JDS validated successfully — commit the job to the extended channel.
         let message: RouteMessageTo =
             self.with_registered_downstream(downstream_id, |downstream| {
@@ -1362,7 +1411,7 @@ mod tests {
 
     #[test]
     fn capacity_exhaustion_has_specific_error_code() {
-        let mut allocator = ExtranonceAllocator::new(vec![], 4, 1).unwrap();
+        let mut allocator = ExtranonceAllocator::new(vec![], 4, 1, 0, [0; 16]).unwrap();
         let _occupied_prefix = allocator.allocate_standard().unwrap();
 
         let error = allocator.allocate_standard().unwrap_err();
@@ -1375,7 +1424,7 @@ mod tests {
 
     #[test]
     fn invalid_rollable_size_keeps_specific_error_code() {
-        let mut allocator = ExtranonceAllocator::new(vec![], 4, 1).unwrap();
+        let mut allocator = ExtranonceAllocator::new(vec![], 4, 1, 0, [0; 16]).unwrap();
         let invalid_size = allocator.rollable_extranonce_size() as usize + 1;
 
         let error = allocator.allocate_extended(invalid_size).unwrap_err();
