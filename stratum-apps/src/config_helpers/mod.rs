@@ -8,10 +8,15 @@
 //! Originally from the `config_helpers_sv2` crate.
 
 mod coinbase_output;
-pub use coinbase_output::{CoinbaseRewardScript, Error as CoinbaseOutputError};
+pub use coinbase_output::{
+    CoinbaseRewardScript, Error as CoinbaseOutputError, opt_reward_script_from_toml,
+};
 
 mod defaults;
-pub use defaults::{DEFAULT_SHARES_PER_MINUTE, default_protocol_version};
+pub use defaults::{
+    DEFAULT_SHARE_BATCH_SIZE, DEFAULT_SHARES_PER_MINUTE, default_protocol_version,
+    default_share_batch_size, default_shares_per_minute,
+};
 
 pub mod logging;
 

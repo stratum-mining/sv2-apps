@@ -70,7 +70,7 @@ brew install capnproto
 The configuration file contains the following information:
 
 1. The downstream socket information, which includes the listening IP address (`downstream_address`) and port (`downstream_port`).
-2. The maximum and minimum protocol versions (`max_supported_version` and `min_supported_version`) with size as (`min_extranonce2_size`)
+2. The maximum and minimum protocol versions (`max_supported_version` and `min_supported_version`). Optional: 2, the only version there is.
 3. The keys JDC presents to downstreams in the Noise handshake, see [Server keys](#server-keys).
 4. The `template_provider_type` section, which determines how the pool obtains block templates. There are two options:
    - `[template_provider_type.Sv2Tp]` - Connects to an SV2 Template Provider, with the following parameters:
@@ -182,7 +182,12 @@ that cannot be worked out, or a monitoring address that cannot be bound.
 - `upstreams` and `coinbase_reward_script` may be left out. JDC is not configured while it has no
   `coinbase_reward_script`, or while it has no upstream and `mode` is not `SOLOMINING`. It then runs
   without mining: its downstream port stays closed and it connects to nothing, neither an upstream
-  nor the Template Provider.
+  nor the Template Provider. An empty `coinbase_reward_script` counts as left out.
+- Only what JDC cannot know by itself is required, in the TOML file or as `JDC__*` environment
+  variables: `listening_address`, its keys, and the Template Provider. The other settings take their
+  defaults when they are left out: protocol version 2, no `jdc_signature`,
+  `shares_per_minute = 6.0`, `share_batch_size = 10`, and in
+  `[template_provider_type.BitcoinCoreIpc]` `fee_threshold = 100` and `min_interval = 5`.
 - While the Template Provider cannot be reached, at startup or after it was lost, JDC runs without
   mining: its downstream port is closed, so that miners can go elsewhere, and it is connected to no
   upstream. It tries the Template Provider again no sooner than 10 seconds after the last attempt
