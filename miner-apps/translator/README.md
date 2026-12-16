@@ -131,6 +131,9 @@ intentionally encodes an on-chain payout address:
 - `sri/donate/<pool_percentage>/<payout_address>/<worker>`: tProxy verifies the miner address receives the remaining percentage
 - `sri/donate/<worker>`: full donation mode; keep `verify_payout = false` because no miner payout address is present
 
+With `verify_payout = true`, an upstream whose `user_identity` holds no payout to verify is left out:
+tProxy logs why when it starts, and uses the other upstreams.
+
 If verification fails, tProxy triggers upstream fallback instead of forwarding the job to SV1 miners.
 The jobs of the channel a non-aggregated tProxy holds while no miner has one reach no miner, so they
 are not verified.
@@ -456,7 +459,8 @@ that cannot be loaded, a `downstream_address` that cannot be parsed, or a monito
 cannot be bound.
 
 - With no upstream configured, tProxy runs without mining: its SV1 port stays closed and it connects
-  to nothing.
+  to nothing. The same goes for `verify_payout = true` with no upstream whose `user_identity` holds a
+  payout to verify.
 - Only `downstream_address` and `downstream_port` are required, in the TOML file or as `TPROXY__*`
   environment variables. The other settings take their defaults when they are left out: no upstream,
   protocol version 2, `downstream_extranonce2_size = 4`, `aggregate_channels = false`, and in

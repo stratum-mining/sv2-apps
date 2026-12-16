@@ -351,15 +351,6 @@ impl TranslatorRuntime<Sv1ServerReady> {
         upstream: UpstreamEntry,
         attempt: FallbackCoordinator,
     ) -> Attempt<()> {
-        // Worked out before connecting, so that an upstream that cannot be used is left alone.
-        let payout_mode = match self.translator.payout_mode(&upstream.user_identity) {
-            Ok(payout_mode) => payout_mode,
-            Err(kind) => {
-                error!("Cannot use {upstream}: {kind}");
-                return Attempt::Failed;
-            }
-        };
-
         if let Err(e) = self
             .try_initialize_upstream_single(&upstream, attempt)
             .await
@@ -368,7 +359,7 @@ impl TranslatorRuntime<Sv1ServerReady> {
             return Attempt::Failed;
         }
 
-        if let Some(distribution) = &payout_mode {
+        if let Some(distribution) = &upstream.payout_mode {
             info!(
                 "Payout verification enabled for configured user_identity: {}",
                 distribution
@@ -376,7 +367,7 @@ impl TranslatorRuntime<Sv1ServerReady> {
         }
         self.state
             .channel_manager
-            .set_expected_payout_distribution(payout_mode);
+            .set_expected_payout_distribution(upstream.payout_mode);
         self.state
             .sv1_server
             .set_user_identity(upstream.user_identity);
@@ -506,7 +497,6 @@ impl TranslatorRuntime<UpstreamReady> {
     fn start_upstream_probe(&self) {
         let mining_run = self.mining_run.clone();
         let required_extensions = self.translator.config.required_extensions.clone();
-        let translator = self.translator.clone();
 
         self.upstreams.start_probe(
             &self.mining_run,
@@ -514,10 +504,7 @@ impl TranslatorRuntime<UpstreamReady> {
             move |upstream, fallback_coordinator| {
                 let mining_run = mining_run.clone();
                 let required_extensions = required_extensions.clone();
-                // An upstream that a walk leaves alone is not one to switch to.
-                let usable = translator.payout_mode(&upstream.user_identity);
                 async move {
-                    usable?;
                     // Channels connected to nothing: a probed upstream is never started.
                     Upstream::new(
                         &upstream,

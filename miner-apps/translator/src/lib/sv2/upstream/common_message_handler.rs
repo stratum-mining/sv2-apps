@@ -116,6 +116,7 @@ mod tests {
             )
             .unwrap(),
             user_identity: "miner".to_string(),
+            payout_mode: None,
         }
     }
 

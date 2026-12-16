@@ -729,6 +729,7 @@ mod tests {
                     .parse()
                     .expect("valid public key"),
                 user_identity: "".to_string(),
+                payout_mode: None,
             },
             protocol_reconnect: SharedLock::new(ProtocolReconnect::default()),
         };

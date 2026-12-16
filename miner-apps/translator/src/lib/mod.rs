@@ -22,7 +22,6 @@ use std::{
 use stratum_apps::{
     app_state::ReasonCode,
     mining_run::MiningRun,
-    payout::PayoutMode,
     task_manager::TaskManager,
     upstream_selector::{INITIAL_BACKOFF, UpstreamSelector},
     utils::types::GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS,
@@ -111,8 +110,9 @@ impl TranslatorSv2 {
     /// this returns. Then the translator mines, one [`TranslatorRuntime`] after the other: when one
     /// stops on an error, the next one builds everything anew, on the same downstream address.
     ///
-    /// With no upstream configured there is nothing to mine on: the translator accepts no miner
-    /// and connects to nothing, and only its monitoring server runs.
+    /// With no upstream configured, or none it can verify the payout of when it has to, there is
+    /// nothing to mine on: the translator accepts no miner and connects to nothing, and only its
+    /// monitoring server runs.
     pub async fn start(&self) -> Result<(), TproxyErrorKind> {
         info!("Starting Translator Proxy...");
 
@@ -130,8 +130,7 @@ impl TranslatorSv2 {
             }
         };
 
-        if self.config.upstreams.is_empty() {
-            let missing = "No upstream is configured";
+        if let Some(missing) = self.not_configured(&upstreams) {
             warn!("{missing}: not mining, and SV1 miners cannot connect");
             mining_run.report_not_ready(ReasonCode::NotConfigured, missing);
             self.cancellation_token.cancelled().await;
@@ -173,14 +172,29 @@ impl TranslatorSv2 {
         Ok(())
     }
 
+    // The upstreams the translator can use, in priority order. When payouts are to be verified,
+    // an upstream whose `user_identity` holds no payout to verify can never be used: it is left
+    // out, and why is logged here.
     fn upstreams(&self) -> UpstreamSelector<UpstreamEntry> {
-        UpstreamSelector::new(self.config.upstreams.iter().map(|u| UpstreamEntry {
-            host: u.address.clone(),
-            port: u.port,
-            authority_pubkey: u.authority_pubkey,
-            user_identity: u.user_identity.clone(),
-        }))
-        .with_initial_backoff(self.initial_upstream_backoff)
+        let usable = self.config.upstreams.iter().filter_map(|u| {
+            match self.config.expected_payout_distribution(&u.user_identity) {
+                Ok(payout_mode) => Some(UpstreamEntry {
+                    host: u.address.clone(),
+                    port: u.port,
+                    authority_pubkey: u.authority_pubkey,
+                    user_identity: u.user_identity.clone(),
+                    payout_mode,
+                }),
+                Err(e) => {
+                    error!(
+                        "Cannot use {}:{}: invalid payout user_identity `{}`: {e}",
+                        u.address, u.port, u.user_identity
+                    );
+                    None
+                }
+            }
+        });
+        UpstreamSelector::new(usable).with_initial_backoff(self.initial_upstream_backoff)
     }
 
     // Returns the address to accept miners on, and starts the monitoring server, if an address is
@@ -238,14 +252,20 @@ impl TranslatorSv2 {
         }
     }
 
-    fn payout_mode(&self, user_identity: &str) -> Result<Option<PayoutMode>, TproxyErrorKind> {
-        self.config
-            .expected_payout_distribution(user_identity)
-            .map_err(|e| {
-                TproxyErrorKind::InvalidUserIdentity(format!(
-                    "invalid payout user_identity `{user_identity}`: {e}"
-                ))
-            })
+    // What the translator lacks to mine, if anything: an upstream, or one it can use among those
+    // configured, which are the ones in `upstreams`. The monitoring API reports what this returns,
+    // so it names no `user_identity`: why an upstream cannot be used is in the log.
+    fn not_configured(&self, upstreams: &UpstreamSelector<UpstreamEntry>) -> Option<&'static str> {
+        if self.config.upstreams.is_empty() {
+            Some("No upstream is configured")
+        } else if upstreams.is_empty() {
+            Some(
+                "verify_payout is enabled, but no upstream has a user_identity with a payout it \
+                 can verify: disable verify_payout, or use a user_identity with a payout address",
+            )
+        } else {
+            None
+        }
     }
 
     pub async fn shutdown(&self) {

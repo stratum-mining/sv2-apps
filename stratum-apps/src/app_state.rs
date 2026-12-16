@@ -18,7 +18,7 @@ use std::{
 pub enum ReasonCode {
     /// The application is connecting, or waiting for its first block template.
     Starting,
-    /// A setting the application cannot mine without is missing.
+    /// A setting the application cannot mine without is missing, or cannot be used.
     NotConfigured,
     /// The Template Provider cannot be reached, or the connection to it was lost.
     TemplateProviderUnreachable,
