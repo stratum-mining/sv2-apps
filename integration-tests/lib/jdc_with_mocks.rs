@@ -5,8 +5,12 @@ use crate::{
 };
 use jd_client_sv2::JobDeclaratorClient;
 use std::net::SocketAddr;
-use stratum_apps::stratum_core::common_messages_sv2::{
-    MESSAGE_TYPE_SETUP_CONNECTION, MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS, Protocol,
+use stratum_apps::stratum_core::{
+    common_messages_sv2::{
+        MESSAGE_TYPE_SETUP_CONNECTION, MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS, Protocol,
+    },
+    parsers_sv2::{AnyMessageOwned, TemplateDistributionOwned},
+    template_distribution_sv2::{NewTemplateOwned, SetNewPrevHashOwned},
 };
 
 /// A JDC whose Template Provider, Pool and JDS are mocks, so a test decides what every peer sends
@@ -72,6 +76,53 @@ impl JdcWithMocks {
             _jds: jds,
             _next_jds: next_jds,
         }
+    }
+
+    /// Has the Template Provider send future template 1 and the prevhash activating it, the chain
+    /// tip JDC needs before it accepts downstreams.
+    pub async fn send_chain_tip(&self) {
+        self.tp
+            .send(
+                0,
+                AnyMessageOwned::TemplateDistribution(TemplateDistributionOwned::NewTemplate(
+                    NewTemplateOwned {
+                        template_id: 1,
+                        future_template: true,
+                        version: 536_870_912,
+                        coinbase_tx_version: 2,
+                        coinbase_prefix: vec![82, 0]
+                            .try_into()
+                            .expect("coinbase prefix must fit into B0255"),
+                        coinbase_tx_input_sequence: u32::MAX,
+                        coinbase_tx_value_remaining: 5_000_000_000,
+                        coinbase_tx_outputs_count: 1,
+                        coinbase_tx_outputs: vec![
+                            0, 0, 0, 0, 0, 0, 0, 0, 38, 106, 36, 170, 33, 169, 237, 226, 246, 28,
+                            63, 113, 209, 222, 253, 63, 169, 153, 223, 163, 105, 83, 117, 92, 105,
+                            6, 137, 121, 153, 98, 180, 139, 235, 216, 54, 151, 78, 140, 249,
+                        ]
+                        .try_into()
+                        .expect("coinbase outputs must fit into B064K"),
+                        coinbase_tx_locktime: 0,
+                        merkle_path: vec![].try_into().expect("empty merkle path must be valid"),
+                    },
+                )),
+            )
+            .await;
+        self.tp
+            .send(
+                0,
+                AnyMessageOwned::TemplateDistribution(TemplateDistributionOwned::SetNewPrevHash(
+                    SetNewPrevHashOwned {
+                        template_id: 1,
+                        prev_hash: [1; 32].into(),
+                        ntime_start: 1_700_000_000,
+                        n_bits: 0x1d00ffff,
+                        target: [0xff; 32].into(),
+                    },
+                )),
+            )
+            .await;
     }
 
     /// Waits for JDC to fall back from the first Pool/JDS pair and set up the next Pool.

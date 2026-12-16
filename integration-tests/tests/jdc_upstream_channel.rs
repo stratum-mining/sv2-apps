@@ -21,8 +21,7 @@ use stratum_apps::{
             OpenExtendedMiningChannelSuccessOwned, OpenMiningChannelErrorOwned,
             OpenStandardMiningChannelOwned, UpdateChannelOwned,
         },
-        parsers_sv2::{AnyMessageOwned, MiningOwned, TemplateDistributionOwned},
-        template_distribution_sv2::{NewTemplateOwned, SetNewPrevHashOwned},
+        parsers_sv2::{AnyMessageOwned, MiningOwned},
     },
     utils::types::OutboundFrame,
 };
@@ -34,49 +33,7 @@ use stratum_apps::{
 async fn jdc_ignores_replayed_upstream_channel_open_answers() {
     integration_tests_sv2::start_tracing();
     let jdc = JdcWithMocks::start().await;
-    // The Template Provider sends future template 1 and the prevhash activating it.
-    jdc.tp
-        .send(
-            0,
-            AnyMessageOwned::TemplateDistribution(TemplateDistributionOwned::NewTemplate(
-                NewTemplateOwned {
-                    template_id: 1,
-                    future_template: true,
-                    version: 536_870_912,
-                    coinbase_tx_version: 2,
-                    coinbase_prefix: vec![82, 0]
-                        .try_into()
-                        .expect("coinbase prefix must fit into B0255"),
-                    coinbase_tx_input_sequence: u32::MAX,
-                    coinbase_tx_value_remaining: 5_000_000_000,
-                    coinbase_tx_outputs_count: 1,
-                    coinbase_tx_outputs: vec![
-                        0, 0, 0, 0, 0, 0, 0, 0, 38, 106, 36, 170, 33, 169, 237, 226, 246, 28, 63,
-                        113, 209, 222, 253, 63, 169, 153, 223, 163, 105, 83, 117, 92, 105, 6, 137,
-                        121, 153, 98, 180, 139, 235, 216, 54, 151, 78, 140, 249,
-                    ]
-                    .try_into()
-                    .expect("coinbase outputs must fit into B064K"),
-                    coinbase_tx_locktime: 0,
-                    merkle_path: vec![].try_into().expect("empty merkle path must be valid"),
-                },
-            )),
-        )
-        .await;
-    jdc.tp
-        .send(
-            0,
-            AnyMessageOwned::TemplateDistribution(TemplateDistributionOwned::SetNewPrevHash(
-                SetNewPrevHashOwned {
-                    template_id: 1,
-                    prev_hash: [1; 32].into(),
-                    ntime_start: 1_700_000_000,
-                    n_bits: 0x1d00ffff,
-                    target: [0xff; 32].into(),
-                },
-            )),
-        )
-        .await;
+    jdc.send_chain_tip().await;
     let first = jdc.connect_downstream().await;
     first
         .send(AnyMessageOwned::Mining(
@@ -202,49 +159,7 @@ async fn jdc_ignores_replayed_upstream_channel_open_answers() {
 async fn jdc_ignores_upstream_channel_open_answers_for_another_request() {
     integration_tests_sv2::start_tracing();
     let jdc = JdcWithMocks::start().await;
-    // The Template Provider sends future template 1 and the prevhash activating it.
-    jdc.tp
-        .send(
-            0,
-            AnyMessageOwned::TemplateDistribution(TemplateDistributionOwned::NewTemplate(
-                NewTemplateOwned {
-                    template_id: 1,
-                    future_template: true,
-                    version: 536_870_912,
-                    coinbase_tx_version: 2,
-                    coinbase_prefix: vec![82, 0]
-                        .try_into()
-                        .expect("coinbase prefix must fit into B0255"),
-                    coinbase_tx_input_sequence: u32::MAX,
-                    coinbase_tx_value_remaining: 5_000_000_000,
-                    coinbase_tx_outputs_count: 1,
-                    coinbase_tx_outputs: vec![
-                        0, 0, 0, 0, 0, 0, 0, 0, 38, 106, 36, 170, 33, 169, 237, 226, 246, 28, 63,
-                        113, 209, 222, 253, 63, 169, 153, 223, 163, 105, 83, 117, 92, 105, 6, 137,
-                        121, 153, 98, 180, 139, 235, 216, 54, 151, 78, 140, 249,
-                    ]
-                    .try_into()
-                    .expect("coinbase outputs must fit into B064K"),
-                    coinbase_tx_locktime: 0,
-                    merkle_path: vec![].try_into().expect("empty merkle path must be valid"),
-                },
-            )),
-        )
-        .await;
-    jdc.tp
-        .send(
-            0,
-            AnyMessageOwned::TemplateDistribution(TemplateDistributionOwned::SetNewPrevHash(
-                SetNewPrevHashOwned {
-                    template_id: 1,
-                    prev_hash: [1; 32].into(),
-                    ntime_start: 1_700_000_000,
-                    n_bits: 0x1d00ffff,
-                    target: [0xff; 32].into(),
-                },
-            )),
-        )
-        .await;
+    jdc.send_chain_tip().await;
     let downstream = jdc.connect_downstream().await;
     downstream
         .send(AnyMessageOwned::Mining(
@@ -345,49 +260,7 @@ async fn jdc_ignores_upstream_channel_open_answers_for_another_request() {
 async fn jdc_falls_back_from_a_pool_assigning_a_target_easier_than_requested() {
     integration_tests_sv2::start_tracing();
     let jdc = JdcWithMocks::start().await;
-    // The Template Provider sends future template 1 and the prevhash activating it.
-    jdc.tp
-        .send(
-            0,
-            AnyMessageOwned::TemplateDistribution(TemplateDistributionOwned::NewTemplate(
-                NewTemplateOwned {
-                    template_id: 1,
-                    future_template: true,
-                    version: 536_870_912,
-                    coinbase_tx_version: 2,
-                    coinbase_prefix: vec![82, 0]
-                        .try_into()
-                        .expect("coinbase prefix must fit into B0255"),
-                    coinbase_tx_input_sequence: u32::MAX,
-                    coinbase_tx_value_remaining: 5_000_000_000,
-                    coinbase_tx_outputs_count: 1,
-                    coinbase_tx_outputs: vec![
-                        0, 0, 0, 0, 0, 0, 0, 0, 38, 106, 36, 170, 33, 169, 237, 226, 246, 28, 63,
-                        113, 209, 222, 253, 63, 169, 153, 223, 163, 105, 83, 117, 92, 105, 6, 137,
-                        121, 153, 98, 180, 139, 235, 216, 54, 151, 78, 140, 249,
-                    ]
-                    .try_into()
-                    .expect("coinbase outputs must fit into B064K"),
-                    coinbase_tx_locktime: 0,
-                    merkle_path: vec![].try_into().expect("empty merkle path must be valid"),
-                },
-            )),
-        )
-        .await;
-    jdc.tp
-        .send(
-            0,
-            AnyMessageOwned::TemplateDistribution(TemplateDistributionOwned::SetNewPrevHash(
-                SetNewPrevHashOwned {
-                    template_id: 1,
-                    prev_hash: [1; 32].into(),
-                    ntime_start: 1_700_000_000,
-                    n_bits: 0x1d00ffff,
-                    target: [0xff; 32].into(),
-                },
-            )),
-        )
-        .await;
+    jdc.send_chain_tip().await;
     let downstream = jdc.connect_downstream().await;
     // 2^248 - 1, in little-endian: the all-ones target the Pool assigns below is easier.
     let mut max_target = [0xff; 32];
@@ -457,49 +330,7 @@ async fn jdc_falls_back_from_a_pool_assigning_a_target_easier_than_requested() {
 async fn jdc_falls_back_from_a_pool_extranonce_layout_it_cannot_allocate_from() {
     integration_tests_sv2::start_tracing();
     let jdc = JdcWithMocks::start().await;
-    // The Template Provider sends future template 1 and the prevhash activating it.
-    jdc.tp
-        .send(
-            0,
-            AnyMessageOwned::TemplateDistribution(TemplateDistributionOwned::NewTemplate(
-                NewTemplateOwned {
-                    template_id: 1,
-                    future_template: true,
-                    version: 536_870_912,
-                    coinbase_tx_version: 2,
-                    coinbase_prefix: vec![82, 0]
-                        .try_into()
-                        .expect("coinbase prefix must fit into B0255"),
-                    coinbase_tx_input_sequence: u32::MAX,
-                    coinbase_tx_value_remaining: 5_000_000_000,
-                    coinbase_tx_outputs_count: 1,
-                    coinbase_tx_outputs: vec![
-                        0, 0, 0, 0, 0, 0, 0, 0, 38, 106, 36, 170, 33, 169, 237, 226, 246, 28, 63,
-                        113, 209, 222, 253, 63, 169, 153, 223, 163, 105, 83, 117, 92, 105, 6, 137,
-                        121, 153, 98, 180, 139, 235, 216, 54, 151, 78, 140, 249,
-                    ]
-                    .try_into()
-                    .expect("coinbase outputs must fit into B064K"),
-                    coinbase_tx_locktime: 0,
-                    merkle_path: vec![].try_into().expect("empty merkle path must be valid"),
-                },
-            )),
-        )
-        .await;
-    jdc.tp
-        .send(
-            0,
-            AnyMessageOwned::TemplateDistribution(TemplateDistributionOwned::SetNewPrevHash(
-                SetNewPrevHashOwned {
-                    template_id: 1,
-                    prev_hash: [1; 32].into(),
-                    ntime_start: 1_700_000_000,
-                    n_bits: 0x1d00ffff,
-                    target: [0xff; 32].into(),
-                },
-            )),
-        )
-        .await;
+    jdc.send_chain_tip().await;
     let downstream = jdc.connect_downstream().await;
     downstream
         .send(AnyMessageOwned::Mining(
@@ -570,49 +401,7 @@ async fn jdc_falls_back_from_a_pool_extranonce_layout_it_cannot_allocate_from() 
 async fn jdc_falls_back_from_a_pool_extranonce_too_large_for_the_coinbase() {
     integration_tests_sv2::start_tracing();
     let jdc = JdcWithMocks::start_with_signature(&"x".repeat(60)).await;
-    // The Template Provider sends future template 1 and the prevhash activating it.
-    jdc.tp
-        .send(
-            0,
-            AnyMessageOwned::TemplateDistribution(TemplateDistributionOwned::NewTemplate(
-                NewTemplateOwned {
-                    template_id: 1,
-                    future_template: true,
-                    version: 536_870_912,
-                    coinbase_tx_version: 2,
-                    coinbase_prefix: vec![82, 0]
-                        .try_into()
-                        .expect("coinbase prefix must fit into B0255"),
-                    coinbase_tx_input_sequence: u32::MAX,
-                    coinbase_tx_value_remaining: 5_000_000_000,
-                    coinbase_tx_outputs_count: 1,
-                    coinbase_tx_outputs: vec![
-                        0, 0, 0, 0, 0, 0, 0, 0, 38, 106, 36, 170, 33, 169, 237, 226, 246, 28, 63,
-                        113, 209, 222, 253, 63, 169, 153, 223, 163, 105, 83, 117, 92, 105, 6, 137,
-                        121, 153, 98, 180, 139, 235, 216, 54, 151, 78, 140, 249,
-                    ]
-                    .try_into()
-                    .expect("coinbase outputs must fit into B064K"),
-                    coinbase_tx_locktime: 0,
-                    merkle_path: vec![].try_into().expect("empty merkle path must be valid"),
-                },
-            )),
-        )
-        .await;
-    jdc.tp
-        .send(
-            0,
-            AnyMessageOwned::TemplateDistribution(TemplateDistributionOwned::SetNewPrevHash(
-                SetNewPrevHashOwned {
-                    template_id: 1,
-                    prev_hash: [1; 32].into(),
-                    ntime_start: 1_700_000_000,
-                    n_bits: 0x1d00ffff,
-                    target: [0xff; 32].into(),
-                },
-            )),
-        )
-        .await;
+    jdc.send_chain_tip().await;
     let downstream = jdc.connect_downstream().await;
     downstream
         .send(AnyMessageOwned::Mining(
@@ -680,49 +469,7 @@ async fn jdc_falls_back_from_a_pool_extranonce_too_large_for_the_coinbase() {
 async fn jdc_opens_the_channels_queued_behind_a_disconnected_requester() {
     integration_tests_sv2::start_tracing();
     let jdc = JdcWithMocks::start().await;
-    // The Template Provider sends future template 1 and the prevhash activating it.
-    jdc.tp
-        .send(
-            0,
-            AnyMessageOwned::TemplateDistribution(TemplateDistributionOwned::NewTemplate(
-                NewTemplateOwned {
-                    template_id: 1,
-                    future_template: true,
-                    version: 536_870_912,
-                    coinbase_tx_version: 2,
-                    coinbase_prefix: vec![82, 0]
-                        .try_into()
-                        .expect("coinbase prefix must fit into B0255"),
-                    coinbase_tx_input_sequence: u32::MAX,
-                    coinbase_tx_value_remaining: 5_000_000_000,
-                    coinbase_tx_outputs_count: 1,
-                    coinbase_tx_outputs: vec![
-                        0, 0, 0, 0, 0, 0, 0, 0, 38, 106, 36, 170, 33, 169, 237, 226, 246, 28, 63,
-                        113, 209, 222, 253, 63, 169, 153, 223, 163, 105, 83, 117, 92, 105, 6, 137,
-                        121, 153, 98, 180, 139, 235, 216, 54, 151, 78, 140, 249,
-                    ]
-                    .try_into()
-                    .expect("coinbase outputs must fit into B064K"),
-                    coinbase_tx_locktime: 0,
-                    merkle_path: vec![].try_into().expect("empty merkle path must be valid"),
-                },
-            )),
-        )
-        .await;
-    jdc.tp
-        .send(
-            0,
-            AnyMessageOwned::TemplateDistribution(TemplateDistributionOwned::SetNewPrevHash(
-                SetNewPrevHashOwned {
-                    template_id: 1,
-                    prev_hash: [1; 32].into(),
-                    ntime_start: 1_700_000_000,
-                    n_bits: 0x1d00ffff,
-                    target: [0xff; 32].into(),
-                },
-            )),
-        )
-        .await;
+    jdc.send_chain_tip().await;
     let waiting = jdc.connect_downstream().await;
     let gone = MockClient::new(
         jdc.address,
@@ -801,49 +548,7 @@ async fn jdc_opens_the_channels_queued_behind_a_disconnected_requester() {
 async fn jdc_answers_a_refused_update_channel_only_to_its_downstream() {
     integration_tests_sv2::start_tracing();
     let jdc = JdcWithMocks::start().await;
-    // The Template Provider sends future template 1 and the prevhash activating it.
-    jdc.tp
-        .send(
-            0,
-            AnyMessageOwned::TemplateDistribution(TemplateDistributionOwned::NewTemplate(
-                NewTemplateOwned {
-                    template_id: 1,
-                    future_template: true,
-                    version: 536_870_912,
-                    coinbase_tx_version: 2,
-                    coinbase_prefix: vec![82, 0]
-                        .try_into()
-                        .expect("coinbase prefix must fit into B0255"),
-                    coinbase_tx_input_sequence: u32::MAX,
-                    coinbase_tx_value_remaining: 5_000_000_000,
-                    coinbase_tx_outputs_count: 1,
-                    coinbase_tx_outputs: vec![
-                        0, 0, 0, 0, 0, 0, 0, 0, 38, 106, 36, 170, 33, 169, 237, 226, 246, 28, 63,
-                        113, 209, 222, 253, 63, 169, 153, 223, 163, 105, 83, 117, 92, 105, 6, 137,
-                        121, 153, 98, 180, 139, 235, 216, 54, 151, 78, 140, 249,
-                    ]
-                    .try_into()
-                    .expect("coinbase outputs must fit into B064K"),
-                    coinbase_tx_locktime: 0,
-                    merkle_path: vec![].try_into().expect("empty merkle path must be valid"),
-                },
-            )),
-        )
-        .await;
-    jdc.tp
-        .send(
-            0,
-            AnyMessageOwned::TemplateDistribution(TemplateDistributionOwned::SetNewPrevHash(
-                SetNewPrevHashOwned {
-                    template_id: 1,
-                    prev_hash: [1; 32].into(),
-                    ntime_start: 1_700_000_000,
-                    n_bits: 0x1d00ffff,
-                    target: [0xff; 32].into(),
-                },
-            )),
-        )
-        .await;
+    jdc.send_chain_tip().await;
     let downstream = jdc.connect_downstream().await;
     downstream
         .send(AnyMessageOwned::Mining(
@@ -1003,49 +708,7 @@ async fn assert_refused_open_stays_local(jdc: &JdcWithMocks) {
 async fn jdc_refuses_a_first_open_with_an_invalid_hash_rate_without_touching_the_pool() {
     integration_tests_sv2::start_tracing();
     let jdc = JdcWithMocks::start().await;
-    // The Template Provider sends future template 1 and the prevhash activating it.
-    jdc.tp
-        .send(
-            0,
-            AnyMessageOwned::TemplateDistribution(TemplateDistributionOwned::NewTemplate(
-                NewTemplateOwned {
-                    template_id: 1,
-                    future_template: true,
-                    version: 536_870_912,
-                    coinbase_tx_version: 2,
-                    coinbase_prefix: vec![82, 0]
-                        .try_into()
-                        .expect("coinbase prefix must fit into B0255"),
-                    coinbase_tx_input_sequence: u32::MAX,
-                    coinbase_tx_value_remaining: 5_000_000_000,
-                    coinbase_tx_outputs_count: 1,
-                    coinbase_tx_outputs: vec![
-                        0, 0, 0, 0, 0, 0, 0, 0, 38, 106, 36, 170, 33, 169, 237, 226, 246, 28, 63,
-                        113, 209, 222, 253, 63, 169, 153, 223, 163, 105, 83, 117, 92, 105, 6, 137,
-                        121, 153, 98, 180, 139, 235, 216, 54, 151, 78, 140, 249,
-                    ]
-                    .try_into()
-                    .expect("coinbase outputs must fit into B064K"),
-                    coinbase_tx_locktime: 0,
-                    merkle_path: vec![].try_into().expect("empty merkle path must be valid"),
-                },
-            )),
-        )
-        .await;
-    jdc.tp
-        .send(
-            0,
-            AnyMessageOwned::TemplateDistribution(TemplateDistributionOwned::SetNewPrevHash(
-                SetNewPrevHashOwned {
-                    template_id: 1,
-                    prev_hash: [1; 32].into(),
-                    ntime_start: 1_700_000_000,
-                    n_bits: 0x1d00ffff,
-                    target: [0xff; 32].into(),
-                },
-            )),
-        )
-        .await;
+    jdc.send_chain_tip().await;
     let downstream = MockClient::new(
         jdc.address,
         Some(ClientSetupConnection::new(Protocol::MiningProtocol)),
@@ -1139,49 +802,7 @@ async fn jdc_refuses_a_first_open_with_an_invalid_hash_rate_without_touching_the
 async fn jdc_refuses_a_first_open_with_a_zero_max_target_without_touching_the_pool() {
     integration_tests_sv2::start_tracing();
     let jdc = JdcWithMocks::start().await;
-    // The Template Provider sends future template 1 and the prevhash activating it.
-    jdc.tp
-        .send(
-            0,
-            AnyMessageOwned::TemplateDistribution(TemplateDistributionOwned::NewTemplate(
-                NewTemplateOwned {
-                    template_id: 1,
-                    future_template: true,
-                    version: 536_870_912,
-                    coinbase_tx_version: 2,
-                    coinbase_prefix: vec![82, 0]
-                        .try_into()
-                        .expect("coinbase prefix must fit into B0255"),
-                    coinbase_tx_input_sequence: u32::MAX,
-                    coinbase_tx_value_remaining: 5_000_000_000,
-                    coinbase_tx_outputs_count: 1,
-                    coinbase_tx_outputs: vec![
-                        0, 0, 0, 0, 0, 0, 0, 0, 38, 106, 36, 170, 33, 169, 237, 226, 246, 28, 63,
-                        113, 209, 222, 253, 63, 169, 153, 223, 163, 105, 83, 117, 92, 105, 6, 137,
-                        121, 153, 98, 180, 139, 235, 216, 54, 151, 78, 140, 249,
-                    ]
-                    .try_into()
-                    .expect("coinbase outputs must fit into B064K"),
-                    coinbase_tx_locktime: 0,
-                    merkle_path: vec![].try_into().expect("empty merkle path must be valid"),
-                },
-            )),
-        )
-        .await;
-    jdc.tp
-        .send(
-            0,
-            AnyMessageOwned::TemplateDistribution(TemplateDistributionOwned::SetNewPrevHash(
-                SetNewPrevHashOwned {
-                    template_id: 1,
-                    prev_hash: [1; 32].into(),
-                    ntime_start: 1_700_000_000,
-                    n_bits: 0x1d00ffff,
-                    target: [0xff; 32].into(),
-                },
-            )),
-        )
-        .await;
+    jdc.send_chain_tip().await;
     let downstream = MockClient::new(
         jdc.address,
         Some(ClientSetupConnection::new(Protocol::MiningProtocol)),
@@ -1271,49 +892,7 @@ async fn jdc_refuses_a_first_open_with_a_zero_max_target_without_touching_the_po
 async fn jdc_refuses_a_standard_first_open_with_an_invalid_hash_rate_without_touching_the_pool() {
     integration_tests_sv2::start_tracing();
     let jdc = JdcWithMocks::start().await;
-    // The Template Provider sends future template 1 and the prevhash activating it.
-    jdc.tp
-        .send(
-            0,
-            AnyMessageOwned::TemplateDistribution(TemplateDistributionOwned::NewTemplate(
-                NewTemplateOwned {
-                    template_id: 1,
-                    future_template: true,
-                    version: 536_870_912,
-                    coinbase_tx_version: 2,
-                    coinbase_prefix: vec![82, 0]
-                        .try_into()
-                        .expect("coinbase prefix must fit into B0255"),
-                    coinbase_tx_input_sequence: u32::MAX,
-                    coinbase_tx_value_remaining: 5_000_000_000,
-                    coinbase_tx_outputs_count: 1,
-                    coinbase_tx_outputs: vec![
-                        0, 0, 0, 0, 0, 0, 0, 0, 38, 106, 36, 170, 33, 169, 237, 226, 246, 28, 63,
-                        113, 209, 222, 253, 63, 169, 153, 223, 163, 105, 83, 117, 92, 105, 6, 137,
-                        121, 153, 98, 180, 139, 235, 216, 54, 151, 78, 140, 249,
-                    ]
-                    .try_into()
-                    .expect("coinbase outputs must fit into B064K"),
-                    coinbase_tx_locktime: 0,
-                    merkle_path: vec![].try_into().expect("empty merkle path must be valid"),
-                },
-            )),
-        )
-        .await;
-    jdc.tp
-        .send(
-            0,
-            AnyMessageOwned::TemplateDistribution(TemplateDistributionOwned::SetNewPrevHash(
-                SetNewPrevHashOwned {
-                    template_id: 1,
-                    prev_hash: [1; 32].into(),
-                    ntime_start: 1_700_000_000,
-                    n_bits: 0x1d00ffff,
-                    target: [0xff; 32].into(),
-                },
-            )),
-        )
-        .await;
+    jdc.send_chain_tip().await;
     let downstream = MockClient::new(
         jdc.address,
         Some(ClientSetupConnection::new(Protocol::MiningProtocol)),
