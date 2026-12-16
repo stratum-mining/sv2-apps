@@ -228,6 +228,10 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         self.extranonce_allocator
             .set(extranonce_allocator)
             .map_err(JDCError::shutdown)?;
+        // Set before the upstream channel: without it, no `UpdateChannel` goes out.
+        self.upstream_max_target
+            .set(Some(requested_max_target))
+            .map_err(JDCError::shutdown)?;
         self.upstream_channel
             .set(Some(extended_channel))
             .map_err(JDCError::shutdown)?;

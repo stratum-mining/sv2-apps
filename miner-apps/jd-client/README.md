@@ -147,6 +147,10 @@ as usual. Shares found on the refused template don't reach the Pool.
 JDC still leaves a JDS that keeps refusing: ten declarations in a row refused with
 `stale-chain-tip` or `missing-txs`, with none accepted in between, make it fall back.
 
+JDC tells the Pool every change of its downstream channels: whenever one opens, closes, or changes
+its nominal hashrate or target, it sends an `UpdateChannel` with their total nominal hashrate and,
+as `max_target`, the hardest of their targets, unless both are what it last asked the Pool for.
+
 ### Miner Telemetry
 
 JDC can enrich the monitoring API with telemetry from SV2 ASIC miners that connect directly to JDC.

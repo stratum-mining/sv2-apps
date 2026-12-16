@@ -9,7 +9,11 @@ use stratum_apps::stratum_core::{
     common_messages_sv2::{
         MESSAGE_TYPE_SETUP_CONNECTION, MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS, Protocol,
     },
-    parsers_sv2::{AnyMessageOwned, TemplateDistributionOwned},
+    mining_sv2::{
+        MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL, MESSAGE_TYPE_UPDATE_CHANNEL,
+        OpenExtendedMiningChannelSuccessOwned,
+    },
+    parsers_sv2::{AnyMessageOwned, MiningOwned, TemplateDistributionOwned},
     template_distribution_sv2::{NewTemplateOwned, SetNewPrevHashOwned},
 };
 
@@ -123,6 +127,62 @@ impl JdcWithMocks {
                 )),
             )
             .await;
+    }
+
+    /// Answers the `OpenExtendedMiningChannel` JDC sends the Pool by opening channel 9 at `target`.
+    pub async fn accept_upstream_open(&self, target: [u8; 32]) {
+        self.pool
+            .wait_for_message_type(0, MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL)
+            .await;
+        let request = loop {
+            match self.pool.next_message(0) {
+                Some((
+                    _,
+                    AnyMessageOwned::Mining(MiningOwned::OpenExtendedMiningChannel(request)),
+                )) => {
+                    break request;
+                }
+                Some(_) => continue,
+                None => {
+                    panic!("OpenExtendedMiningChannel left the Pool's queue before it was read")
+                }
+            }
+        };
+        self.pool
+            .send(
+                0,
+                AnyMessageOwned::Mining(MiningOwned::OpenExtendedMiningChannelSuccess(
+                    OpenExtendedMiningChannelSuccessOwned {
+                        request_id: request.request_id,
+                        channel_id: 9,
+                        target: target.into(),
+                        extranonce_size: request.min_extranonce_size,
+                        extranonce_prefix: vec![0; 4]
+                            .try_into()
+                            .expect("extranonce prefix must fit into B032"),
+                        group_channel_id: 1,
+                    },
+                )),
+            )
+            .await;
+    }
+
+    /// The next `UpdateChannel` JDC sends the Pool for channel 9, as its nominal hashrate and
+    /// `max_target`.
+    pub async fn next_update_channel(&self) -> (f32, [u8; 32]) {
+        self.pool
+            .wait_for_message_type(0, MESSAGE_TYPE_UPDATE_CHANNEL)
+            .await;
+        loop {
+            match self.pool.next_message(0) {
+                Some((_, AnyMessageOwned::Mining(MiningOwned::UpdateChannel(update)))) => {
+                    assert_eq!(update.channel_id, 9);
+                    break (update.nominal_hash_rate, update.max_target.to_array());
+                }
+                Some(_) => continue,
+                None => panic!("UpdateChannel left the Pool's queue before it was read"),
+            }
+        }
     }
 
     /// Waits for JDC to fall back from the first Pool/JDS pair and set up the next Pool.
