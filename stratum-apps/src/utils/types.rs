@@ -8,6 +8,14 @@ pub const GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS: u64 = 5;
 /// The SV2 protocol version supported by the apps in this workspace.
 pub const SUPPORTED_PROTOCOL_VERSION: u16 = 2;
 
+/// How often a mining server acknowledges the accepted shares still waiting for their batch to
+/// fill.
+///
+/// The Mining Protocol has a server acknowledge each accepted share within 60 seconds of receiving
+/// it. A share waits for at most one period, so half of that time is left for a busy channel
+/// manager and for the network.
+pub const SHARE_ACKNOWLEDGMENT_PERIOD: std::time::Duration = std::time::Duration::from_secs(30);
+
 pub type TemplateId = u64;
 pub type UpstreamJobId = u32;
 pub type JobId = u32;

@@ -21,6 +21,7 @@ async fn pool_propagates_block_with_bitcoin_core_ipc() {
         vec![],
         vec![],
         false,
+        1,
     )
     .await;
     let (translator, tproxy_addr, _) =

@@ -2233,3 +2233,57 @@ async fn pool_rejects_set_custom_mining_job_with_a_time_before_the_median_time_p
 
     shutdown_all!(recorded.jdc, recorded.pool);
 }
+
+// This test verifies that JDC acknowledges the accepted shares of a downstream channel whose batch
+// never fills: JDC acknowledges in batches of 1,000,000 shares, far more than the miner submits
+// while the test runs. The network difficulty is high, so no share is acknowledged for finding a
+// block.
+#[tokio::test]
+async fn jdc_acknowledges_a_partial_share_batch() {
+    const SHARE_BATCH_SIZE: usize = 1_000_000;
+    start_tracing();
+    let (tp, tp_addr) = start_template_provider(None, DifficultyLevel::High);
+    let (pool, pool_addr, jds_addr, _) =
+        start_pool_with_jds(tp.bitcoin_core(), vec![], vec![], false).await;
+    let (jdc, jdc_addr, _) = start_jdc_with_share_batch_size(
+        &[(pool_addr, jds_addr)],
+        sv2_tp_config(tp_addr),
+        SHARE_BATCH_SIZE,
+    );
+    let (sniffer, sniffer_addr) = start_sniffer("0", jdc_addr, false, vec![], None);
+    let (translator, tproxy_addr, _) =
+        start_sv2_translator(&[sniffer_addr], false, vec![], vec![], None, false).await;
+    let (_minerd_process, _minerd_addr) = start_minerd(tproxy_addr, None, None, false).await;
+
+    sniffer
+        .wait_for_message_type(
+            MessageDirection::ToUpstream,
+            MESSAGE_TYPE_SUBMIT_SHARES_EXTENDED,
+        )
+        .await;
+    sniffer
+        .wait_for_message_type(
+            MessageDirection::ToDownstream,
+            MESSAGE_TYPE_SUBMIT_SHARES_SUCCESS,
+        )
+        .await;
+    let first_share = loop {
+        match sniffer.next_message_from_downstream() {
+            Some((_, AnyMessageOwned::Mining(MiningOwned::SubmitSharesExtended(msg)))) => {
+                break msg;
+            }
+            _ => continue,
+        }
+    };
+    let success = loop {
+        match sniffer.next_message_from_upstream() {
+            Some((_, AnyMessageOwned::Mining(MiningOwned::SubmitSharesSuccess(msg)))) => break msg,
+            _ => continue,
+        }
+    };
+    // the miner keeps submitting, so the acknowledgment may cover more than the first share
+    assert_eq!(success.channel_id, first_share.channel_id);
+    assert!(success.last_sequence_number >= first_share.sequence_number);
+    assert!(success.new_submits_accepted_count >= 1);
+    shutdown_all!(translator, jdc, pool);
+}
