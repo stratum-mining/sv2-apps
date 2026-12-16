@@ -46,7 +46,8 @@ async fn inner_main() {
         }
     });
 
-    if jdc.start().await.is_err() {
+    if let Err(e) = jdc.start().await {
+        tracing::error!("Job Declarator Client could not start: {e}");
         std::process::exit(1);
     }
 }

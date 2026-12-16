@@ -3,6 +3,7 @@ use stratum_apps::stratum_core::parsers_sv2::{AnyMessageOwned, JobDeclarationOwn
 
 use async_channel::{Receiver, RecvError, Sender, unbounded};
 use stratum_apps::{
+    app_state::{ReasonCode, StopHandle},
     bitcoin_core_sv2::CancellationToken,
     channel_utils::ReceiverCleanup,
     fallback_coordinator::FallbackCoordinator,
@@ -66,10 +67,10 @@ impl JobDeclarator {
     fn handle_error_action(
         context: &str,
         e: &JDCError<error::JobDeclarator>,
-        cancellation_token: &CancellationToken,
+        stop_handle: &StopHandle,
         fallback_token: &CancellationToken,
     ) -> LoopControl {
-        if cancellation_token.is_cancelled() {
+        if stop_handle.is_cancelled() {
             debug!(
                 error_kind = ?e.kind,
                 "{context} returned an error after it was told to stop"
@@ -106,7 +107,7 @@ impl JobDeclarator {
                     error_kind = ?e.kind,
                     "{context} requested to stop mining"
                 );
-                cancellation_token.cancel();
+                stop_handle.fail(ReasonCode::InternalError, &e.kind);
                 LoopControl::Break
             }
             other => {
@@ -202,7 +203,7 @@ impl JobDeclarator {
     /// - Cleans up on termination.
     pub async fn start(
         self,
-        cancellation_token: CancellationToken,
+        stop_handle: StopHandle,
         fallback_coordinator: FallbackCoordinator,
         task_manager: Arc<TaskManager>,
     ) {
@@ -218,7 +219,7 @@ impl JobDeclarator {
                 // has to be bounded.
                 tokio::select! {
                     biased;
-                    _ = cancellation_token.cancelled() => {
+                    _ = stop_handle.cancelled() => {
                         info!("Job Declarator: received stop signal");
                         break;
                     }
@@ -232,7 +233,7 @@ impl JobDeclarator {
                             if let LoopControl::Break = Self::handle_error_action(
                                 "JobDeclarator::handle_message_from_jds",
                                 &e,
-                                &cancellation_token,
+                                &stop_handle,
                                 &fallback_token,
                             ) {
                                 break;
@@ -245,7 +246,7 @@ impl JobDeclarator {
                             if let LoopControl::Break = Self::handle_error_action(
                                 "JobDeclarator::handle_message_from_channel_manager",
                                 &e,
-                                &cancellation_token,
+                                &stop_handle,
                                 &fallback_token,
                             ) {
                                 break;
@@ -482,7 +483,7 @@ mod tests {
             mode: JDMode::new(ConfigJDCMode::FullTemplate),
         };
         jd.start(
-            CancellationToken::new(),
+            StopHandle::default(),
             FallbackCoordinator::new(),
             Arc::new(TaskManager::new()),
         )

@@ -11,6 +11,7 @@ use async_channel::{Receiver, RecvError, Sender, unbounded};
 #[cfg(feature = "monitoring")]
 use stratum_apps::monitoring::client::Sv2ClientKind;
 use stratum_apps::{
+    app_state::{ReasonCode, StopHandle},
     bitcoin_core_sv2::CancellationToken,
     channel_utils::ReceiverCleanup,
     fallback_coordinator::FallbackCoordinator,
@@ -84,7 +85,7 @@ pub struct Downstream {
     pub required_extensions: Vec<u16>,
     downstream_io: DownstreamIo,
     pub downstream_id: DownstreamId,
-    /// Per-connection cancellation token (child of the global token).
+    /// Per-connection cancellation token (child of the mining run's stop token).
     /// Cancelled when this downstream's message loop exits, causing
     /// the associated I/O tasks to shut down.
     pub downstream_cancellation_token: CancellationToken,
@@ -96,10 +97,10 @@ impl Downstream {
         &self,
         context: &str,
         e: &JDCError<error::Downstream>,
-        cancellation_token: &CancellationToken,
+        stop_handle: &StopHandle,
         fallback_token: &CancellationToken,
     ) -> LoopControl {
-        if cancellation_token.is_cancelled() {
+        if stop_handle.is_cancelled() {
             debug!(
                 downstream_id = self.downstream_id,
                 error_kind = ?e.kind,
@@ -139,9 +140,9 @@ impl Downstream {
                 warn!(
                     downstream_id = self.downstream_id,
                     error_kind = ?e.kind,
-                    "{context} requested shutdown; cancelling global token"
+                    "{context} requested to stop mining"
                 );
-                cancellation_token.cancel();
+                stop_handle.fail(ReasonCode::InternalError, &e.kind);
                 LoopControl::Break
             }
             other => {
@@ -250,7 +251,7 @@ impl Downstream {
     /// - Forwards channel manager messages back to the downstream peer.
     pub async fn start(
         mut self,
-        cancellation_token: CancellationToken,
+        stop_handle: StopHandle,
         fallback_coordinator: FallbackCoordinator,
         task_manager: Arc<TaskManager>,
         on_disconnect: impl FnOnce(DownstreamId) + Send + 'static,
@@ -267,7 +268,7 @@ impl Downstream {
             _ = self.handle_error_action(
                 "Downstream::setup_connection_with_downstream",
                 &e,
-                &cancellation_token,
+                &stop_handle,
                 &fallback_token,
             );
             on_disconnect(self.downstream_id);
@@ -287,7 +288,7 @@ impl Downstream {
                 // has to be bounded.
                 tokio::select! {
                     biased;
-                    _ = cancellation_token.cancelled() => {
+                    _ = stop_handle.cancelled() => {
                         debug!("Downstream {downstream_id}: received stop signal");
                         break;
                     }
@@ -311,7 +312,7 @@ impl Downstream {
                             if let LoopControl::Break = self.handle_error_action(
                                 "Downstream::handle_message_from_downstream",
                                 &e,
-                                &cancellation_token,
+                                &stop_handle,
                                 &fallback_token,
                             ) {
                                 break;
@@ -324,7 +325,7 @@ impl Downstream {
                             if let LoopControl::Break = self.handle_error_action(
                                 "Downstream::handle_message_from_channel_manager",
                                 &e,
-                                &cancellation_token,
+                                &stop_handle,
                                 &fallback_token,
                             ) {
                                 break;
@@ -334,7 +335,7 @@ impl Downstream {
 
                 }
             }
-            if !cancellation_token.is_cancelled() && !fallback_token.is_cancelled() {
+            if !stop_handle.is_cancelled() && !fallback_token.is_cancelled() {
                 // Only remove downstream when system is not going through shutdown
                 // or fallback. As in those cases we initialize new set of subsystems
                 // and free old allocated memory.
@@ -503,7 +504,7 @@ mod tests {
             .unwrap();
         downstream
             .start(
-                CancellationToken::new(),
+                StopHandle::default(),
                 FallbackCoordinator::new(),
                 Arc::new(TaskManager::new()),
                 |_| {},

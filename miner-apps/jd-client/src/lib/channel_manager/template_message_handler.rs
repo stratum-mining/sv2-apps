@@ -623,9 +623,10 @@ impl ChannelManager {
             return Ok(false);
         };
         // A template whose declaration can't be built would leave the downstreams mining work
-        // whose shares could never reach the Pool. JDC shuts down instead, as it does when a
-        // coinbase-only custom job can't be built. The JDS's outputs were checked when its token
-        // answer arrived, so only Template Provider input gets here.
+        // whose shares could never reach the Pool. JDC ends the mining run instead (see
+        // `jdc_runtime`), as it does when a coinbase-only custom job can't be built. The JDS's
+        // outputs were checked when its token answer arrived, so only Template Provider input gets
+        // here.
         let (coinbase_tx_prefix, coinbase_tx_suffix) = coinbase_parts.map_err(|e| {
             error!(
                 error = ?e,
@@ -704,7 +705,7 @@ mod tests {
     use async_channel::{Receiver, unbounded};
     use std::{sync::Arc, time::Duration};
     use stratum_apps::{
-        bitcoin_core_sv2::CancellationToken,
+        app_state::StopHandle,
         coinbase_output_constraints::coinbase_output_constraints_message,
         config_helpers::CoinbaseRewardScript,
         fallback_coordinator::FallbackCoordinator,
@@ -1012,10 +1013,11 @@ mod tests {
         assert_eq!(custom_job.token, token());
     }
 
-    // A template whose custom job is rejected shuts JDC down rather than leave its downstreams
-    // mining work whose shares could never reach the Pool, and nothing goes to the Pool.
+    // A template whose custom job is rejected ends the mining run rather than leave its
+    // downstreams mining work whose shares could never reach the Pool, and nothing goes to the
+    // Pool.
     #[tokio::test]
-    async fn template_whose_custom_job_is_rejected_shuts_jdc_down() {
+    async fn template_whose_custom_job_is_rejected_ends_the_mining_run() {
         let (mut manager, sent_to_pool_receiver, _sent_to_jds) = channel_manager().await;
 
         let error = manager
@@ -1029,10 +1031,10 @@ mod tests {
     }
 
     // The downstream channels were handed an activated template's jobs when it arrived. Their
-    // shares have nowhere upstream to go without its custom job, so a rejected one shuts JDC
-    // down, and nothing goes to the Pool.
+    // shares have nowhere upstream to go without its custom job, so a rejected one ends the
+    // mining run, and nothing goes to the Pool.
     #[tokio::test]
-    async fn activation_whose_custom_job_is_rejected_shuts_jdc_down() {
+    async fn activation_whose_custom_job_is_rejected_ends_the_mining_run() {
         let (mut manager, sent_to_pool_receiver, _sent_to_jds) = channel_manager().await;
         manager
             .last_future_template
@@ -2110,10 +2112,10 @@ mod tests {
     }
 
     // A declaration the job factory can't build, here because the template leaves no room in the
-    // scriptSig for JDC's tags, shuts JDC down, as a coinbase-only custom job does, and nothing is
-    // declared.
+    // scriptSig for JDC's tags, ends the mining run, as a coinbase-only custom job does, and
+    // nothing is declared.
     #[tokio::test]
-    async fn declaration_that_cant_be_built_shuts_jdc_down() {
+    async fn declaration_that_cant_be_built_ends_the_mining_run() {
         let (mut manager, sent) = channel_manager_in(ConfigJDCMode::FullTemplate).await;
         manager
             .handle_new_template(None, oversized_template(2, false), None)
@@ -2129,10 +2131,10 @@ mod tests {
         assert_eq!(declarations_sent(&sent.jds), 0);
     }
 
-    // A custom job the job factory rejects after the JDS accepted its declaration shuts JDC down,
-    // as a coinbase-only custom job does, and nothing goes to the Pool.
+    // A custom job the job factory rejects after the JDS accepted its declaration ends the
+    // mining run, as a coinbase-only custom job does, and nothing goes to the Pool.
     #[tokio::test]
-    async fn custom_job_rejected_after_its_declaration_shuts_jdc_down() {
+    async fn custom_job_rejected_after_its_declaration_ends_the_mining_run() {
         let (mut manager, sent) = channel_manager_in(ConfigJDCMode::FullTemplate).await;
         let outputs = manager.coinbase_outputs_for(&template(2, false)).unwrap();
         manager
@@ -3541,7 +3543,7 @@ mod tests {
         manager
             .clone()
             .start(
-                CancellationToken::new(),
+                StopHandle::default(),
                 FallbackCoordinator::new(),
                 Arc::new(TaskManager::new()),
                 parsed(&jds_coinbase_outputs()),

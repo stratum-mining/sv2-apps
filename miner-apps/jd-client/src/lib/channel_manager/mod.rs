@@ -22,6 +22,7 @@ use stratum_apps::stratum_core::{
 
 use async_channel::{Receiver, RecvError, Sender, unbounded};
 use stratum_apps::{
+    app_state::{ReasonCode, StopHandle},
     bitcoin_core_sv2::CancellationToken,
     channel_utils::ReceiverCleanup,
     coinbase_output_constraints::coinbase_output_constraints_message,
@@ -823,10 +824,10 @@ impl ChannelManager {
         &self,
         context: &str,
         e: &JDCError<error::ChannelManager>,
-        cancellation_token: &CancellationToken,
+        stop_handle: &StopHandle,
         fallback_token: &CancellationToken,
     ) -> LoopControl {
-        if cancellation_token.is_cancelled() {
+        if stop_handle.is_cancelled() {
             debug!(
                 error_kind = ?e.kind,
                 "{context} returned an error after it was told to stop"
@@ -863,7 +864,7 @@ impl ChannelManager {
                     error_kind = ?e.kind,
                     "{context} requested to stop mining"
                 );
-                cancellation_token.cancel();
+                stop_handle.fail(ReasonCode::InternalError, &e.kind);
                 LoopControl::Break
             }
             Action::Disconnect(downstream_id) => {
@@ -1104,7 +1105,7 @@ impl ChannelManager {
         credentials: ResponderCredentials,
         listening_address: SocketAddr,
         task_manager: Arc<TaskManager>,
-        cancellation_token: CancellationToken,
+        stop_handle: StopHandle,
         fallback_coordinator: FallbackCoordinator,
         channel_manager_sender: Sender<(DownstreamId, MiningOwned, Option<Vec<Tlv>>)>,
         supported_downstream_extensions: Vec<u16>,
@@ -1145,20 +1146,25 @@ impl ChannelManager {
                     (Ok(has_template), Ok(has_prev_hash)) => has_template && has_prev_hash,
                     _ => {
                         error!("Channel Manager: shared state poisoned while waiting for templates");
-                        cancellation_token.cancel();
+                        stop_handle.fail(
+                            ReasonCode::InternalError,
+                            "Poisoned lock while waiting for templates",
+                        );
                         break false;
                     }
                 };
 
                 if has_required_data {
                     info!("Required template data received, ready to accept connections");
+                    stop_handle.report_ready();
                     break true;
                 }
 
                 warn!("Waiting for initial template and prevhash from Template Provider...");
                 warn!("Is the Bitcoin node undergoing IBD?");
+                stop_handle.state().waiting_for_template();
                 select! {
-                    _ = cancellation_token.cancelled() => {
+                    _ = stop_handle.cancelled() => {
                         info!("Channel Manager: received stop signal while waiting for templates");
                         break false;
                     }
@@ -1176,7 +1182,7 @@ impl ChannelManager {
 
             loop {
                 select! {
-                    _ = cancellation_token.cancelled() => {
+                    _ = stop_handle.cancelled() => {
                         info!("Downstream Server: received stop signal");
                         break;
                     }
@@ -1190,7 +1196,7 @@ impl ChannelManager {
                                 info!(%socket_address, "New downstream connection");
 
                                 let this = Arc::clone(&this);
-                                let cancellation_token_inner = cancellation_token.clone();
+                                let stop_handle_inner = stop_handle.clone();
                                 let fallback_token_inner = fallback_token.clone();
                                 let fallback_coordinator_inner = fallback_coordinator.clone();
                                 let channel_manager_sender_inner = channel_manager_sender.clone();
@@ -1207,7 +1213,7 @@ impl ChannelManager {
                                 task_manager_clone.spawn(fallback_coordinator_inner.clone().track(async move {
                                     let noise_stream = tokio::select! {
                                         biased;
-                                        _ = cancellation_token_inner.cancelled() => {
+                                        _ = stop_handle_inner.cancelled() => {
                                             info!("Stop signal received during handshake, dropping connection");
                                             return;
                                         }
@@ -1235,7 +1241,10 @@ impl ChannelManager {
                                         Some(group_channel) => group_channel,
                                         None => {
                                             error!("Failed to bootstrap group channel - disconnecting downstream {downstream_id}");
-                                            cancellation_token_inner.cancel();
+                                            stop_handle_inner.fail(
+                                                ReasonCode::InternalError,
+                                                "Could not open the group channel of a client",
+                                            );
                                             return;
                                         }
                                     };
@@ -1249,7 +1258,7 @@ impl ChannelManager {
                                         channel_manager_sender_inner,
                                         channel_manager_receiver_downstream,
                                         noise_stream,
-                                        cancellation_token_inner.clone(),
+                                        (*stop_handle_inner).clone(),
                                         fallback_coordinator_inner.clone(),
                                         task_manager_inner.clone(),
                                         supported_extensions_inner,
@@ -1264,7 +1273,7 @@ impl ChannelManager {
 
                                     downstream
                                         .start(
-                                            cancellation_token_inner,
+                                            stop_handle_inner,
                                             fallback_coordinator_inner,
                                             task_manager_inner,
                                             move |downstream_id| this.remove_downstream(downstream_id)
@@ -1296,7 +1305,7 @@ impl ChannelManager {
     /// the internal state of the Channel Manager as needed.
     pub async fn start(
         self,
-        cancellation_token: CancellationToken,
+        stop_handle: StopHandle,
         fallback_coordinator: FallbackCoordinator,
         task_manager: Arc<TaskManager>,
         coinbase_outputs: Vec<TxOut>,
@@ -1323,7 +1332,7 @@ impl ChannelManager {
                 // has to be bounded.
                 tokio::select! {
                     biased;
-                    _ = cancellation_token.cancelled() => {
+                    _ = stop_handle.cancelled() => {
                         info!("Channel Manager: received stop signal");
                         break;
                     }
@@ -1346,7 +1355,7 @@ impl ChannelManager {
                             if let LoopControl::Break = cm.handle_error_action(
                                 "ChannelManager::handle_message_from_jds",
                                 &e,
-                                &cancellation_token,
+                                &stop_handle,
                                 &fallback_token,
                             ) {
                                 break;
@@ -1362,7 +1371,7 @@ impl ChannelManager {
                             if let LoopControl::Break = cm.handle_error_action(
                                 "ChannelManager::handle_message_from_upstream",
                                 &e,
-                                &cancellation_token,
+                                &stop_handle,
                                 &fallback_token,
                             ) {
                                 break;
@@ -1375,7 +1384,7 @@ impl ChannelManager {
                             if let LoopControl::Break = cm.handle_error_action(
                                 "ChannelManager::handle_message_from_template_provider",
                                 &e,
-                                &cancellation_token,
+                                &stop_handle,
                                 &fallback_token,
                             ) {
                                 break;
@@ -1388,7 +1397,7 @@ impl ChannelManager {
                             if let LoopControl::Break = cm.handle_error_action(
                                 "ChannelManager::handle_message_from_downstream",
                                 &e,
-                                &cancellation_token,
+                                &stop_handle,
                                 &fallback_token,
                             ) {
                                 break;
@@ -1399,7 +1408,7 @@ impl ChannelManager {
             }
 
             let close_template_provider =
-                cancellation_token.is_cancelled() || !fallback_token.is_cancelled();
+                stop_handle.is_cancelled() || !fallback_token.is_cancelled();
             self.channel_manager_io.close(close_template_provider);
         }));
 
@@ -2004,8 +2013,8 @@ impl ChannelManager {
             return Ok(None);
         };
         // A rejected custom job would leave the downstreams mining work whose shares could never
-        // reach the Pool. JDC shuts down instead, as it does when the downstream channels
-        // themselves cannot build a job from a template.
+        // reach the Pool. JDC ends the mining run instead (see `jdc_runtime`), as it does when the
+        // downstream channels themselves cannot build a job from a template.
         let custom_job = custom_job.map_err(|e| {
             error!(
                 error = ?e,

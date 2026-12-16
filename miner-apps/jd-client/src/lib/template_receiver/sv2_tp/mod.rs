@@ -15,6 +15,7 @@ use stratum_apps::stratum_core::parsers_sv2::AnyMessageOwned;
 
 use async_channel::{Receiver, RecvError, Sender, unbounded};
 use stratum_apps::{
+    app_state::{ReasonCode, StopHandle},
     bitcoin_core_sv2::CancellationToken,
     channel_utils::ReceiverCleanup,
     key_utils::Secp256k1PublicKey,
@@ -90,9 +91,9 @@ impl Sv2Tp {
     fn handle_error_action(
         context: &str,
         e: &JDCError<error::TemplateProvider>,
-        cancellation_token: &CancellationToken,
+        stop_handle: &StopHandle,
     ) -> LoopControl {
-        if cancellation_token.is_cancelled() {
+        if stop_handle.is_cancelled() {
             debug!(
                 error_kind = ?e.kind,
                 "{context} returned an error after it was told to stop"
@@ -111,9 +112,12 @@ impl Sv2Tp {
             Action::StopMining => {
                 warn!(
                     error_kind = ?e.kind,
-                    "{context} requested to stop mining"
+                    "{context} requested to close the Template Provider connection"
                 );
-                cancellation_token.cancel();
+                stop_handle.fail(
+                    ReasonCode::TemplateProviderUnreachable,
+                    format_args!("Lost the connection to the Template Provider: {}", e.kind),
+                );
                 LoopControl::Break
             }
             other => {
@@ -233,7 +237,7 @@ impl Sv2Tp {
     pub async fn start(
         mut self,
         socket_address: String,
-        cancellation_token: CancellationToken,
+        stop_handle: StopHandle,
         task_manager: Arc<TaskManager>,
     ) -> JDCResult<(), error::TemplateProvider> {
         info!("Initialized state for starting template receiver");
@@ -254,7 +258,7 @@ impl Sv2Tp {
                 tokio::select! {
                     biased;
 
-                    _ = cancellation_token.cancelled() => {
+                    _ = stop_handle.cancelled() => {
                         info!("TemplateReceiver received stop signal");
                         break;
                     }
@@ -264,7 +268,7 @@ impl Sv2Tp {
                             if let LoopControl::Break = Self::handle_error_action(
                                 "TemplateReceiver::handle_message_from_template_provider",
                                 &e,
-                                &cancellation_token,
+                                &stop_handle,
                             ) {
                                 break;
                             }
@@ -276,7 +280,7 @@ impl Sv2Tp {
                             if let LoopControl::Break = Self::handle_error_action(
                                 "TemplateReceiver::handle_message_from_channel_manager",
                                 &e,
-                                &cancellation_token,
+                                &stop_handle,
                             ) {
                                 break;
                             }
@@ -513,7 +517,7 @@ mod tests {
         sv2_tp
             .start(
                 "127.0.0.1:1234".to_string(),
-                CancellationToken::new(),
+                StopHandle::default(),
                 Arc::new(TaskManager::new()),
             )
             .await
