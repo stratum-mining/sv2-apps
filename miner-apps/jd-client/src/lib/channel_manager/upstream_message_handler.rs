@@ -105,8 +105,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         };
 
         let reserved_downstream_rollable = self.reserved_downstream_rollable_extranonce_size;
-        let min_extranonce_size =
-            JDC_LOCAL_PREFIX_BYTES as u16 + reserved_downstream_rollable as u16;
+        let min_extranonce_size = self.upstream_min_extranonce_size();
         if msg.extranonce_size < min_extranonce_size {
             warn!(
                 "Pool granted extranonce_size={} but JDC requires at least {} \

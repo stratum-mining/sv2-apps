@@ -723,9 +723,10 @@ mod tests {
                 ERROR_CODE_DECLARE_MINING_JOB_STALE_CHAIN_TIP, ProvideMissingTransactionsOwned,
             },
             mining_sv2::{
-                CloseChannelOwned, ERROR_CODE_SET_CUSTOM_MINING_JOB_STALE_CHAIN_TIP,
-                SetCustomMiningJobErrorOwned, SetCustomMiningJobOwned,
-                SetCustomMiningJobSuccessOwned,
+                CloseChannelOwned, ERROR_CODE_OPEN_MINING_CHANNEL_MIN_EXTRANONCE_SIZE_TOO_LARGE,
+                ERROR_CODE_SET_CUSTOM_MINING_JOB_STALE_CHAIN_TIP, OpenExtendedMiningChannelOwned,
+                OpenExtendedMiningChannelSuccessOwned, SetCustomMiningJobErrorOwned,
+                SetCustomMiningJobOwned, SetCustomMiningJobSuccessOwned,
             },
             parsers_sv2::{Mining, TemplateDistributionOwned},
         },
@@ -738,8 +739,9 @@ mod tests {
 
     use crate::{
         channel_manager::{
-            MAX_CONSECUTIVE_DECLARATION_REFUSALS, MAX_REQUESTED_TEMPLATES, MAX_WAITING_FOR_TOKEN,
-            MiningJobTokens, OutputSets, SOLO_FULL_EXTRANONCE_SIZE,
+            JDC_LOCAL_PREFIX_BYTES, MAX_CONSECUTIVE_DECLARATION_REFUSALS, MAX_REQUESTED_TEMPLATES,
+            MAX_WAITING_FOR_TOKEN, MiningJobTokens, OutputSets, SOLO_FULL_EXTRANONCE_SIZE,
+            UPSTREAM_CHANNEL_REQUEST_ID,
         },
         config::{ConfigJDCMode, JobDeclaratorClientConfig, ProtocolConfig},
         downstream::Downstream,
@@ -3584,5 +3586,117 @@ mod tests {
         })
         .await
         .expect("the JDS's message was never handled");
+    }
+
+    fn open_extended_channel(min_extranonce_size: u16) -> OpenExtendedMiningChannelOwned {
+        OpenExtendedMiningChannelOwned {
+            request_id: 1,
+            user_identity: "miner".try_into().unwrap(),
+            nominal_hash_rate: 1.0,
+            max_target: [0xff; 32].into(),
+            min_extranonce_size,
+        }
+    }
+
+    // The Pool's answer to the open JDC waits for, with a 4-byte prefix.
+    fn upstream_channel_granted(extranonce_size: u16) -> OpenExtendedMiningChannelSuccessOwned {
+        OpenExtendedMiningChannelSuccessOwned {
+            request_id: UPSTREAM_CHANNEL_REQUEST_ID,
+            channel_id: 7,
+            target: [0xff; 32].into(),
+            extranonce_size,
+            extranonce_prefix: vec![0, 0, 0, 1].try_into().unwrap(),
+            group_channel_id: 100,
+        }
+    }
+
+    // A channel manager with no upstream channel yet, downstream 1 connected, and what it sends
+    // the Pool and that downstream.
+    async fn channel_manager_before_upstream_channel() -> (
+        ChannelManager,
+        Receiver<OutboundFrame>,
+        Receiver<(MiningOwned, Option<Vec<Tlv>>)>,
+    ) {
+        let (manager, sent_to_pool, _sent_to_jds) = channel_manager().await;
+        manager.upstream_state.set(UpstreamState::NoChannel);
+        manager.upstream_channel.set(None).unwrap();
+        manager
+            .last_future_template
+            .set(Some(template(1, true)))
+            .unwrap();
+        let group_channel = GroupChannel::new_for_job_declaration_client(
+            1,
+            SOLO_FULL_EXTRANONCE_SIZE as usize,
+            true,
+            None,
+            "test-jdc".to_string(),
+        )
+        .unwrap();
+        manager
+            .downstream
+            .insert(1, Downstream::for_test(1, group_channel));
+        let (downstream_sender, sent_to_downstream) = unbounded();
+        manager
+            .channel_manager_io
+            .downstream_sender
+            .insert(1, downstream_sender);
+        (manager, sent_to_pool, sent_to_downstream)
+    }
+
+    // What the first downstream asks for never reaches the Pool, which could refuse it and make
+    // JDC fall back. The Pool here grants 16 rollable bytes, 14 of them left for a downstream: one
+    // that asks for more is refused alone, and JDC keeps its upstream channel.
+    #[tokio::test]
+    async fn downstream_extranonce_request_never_costs_jdc_its_pool() {
+        use stratum_apps::stratum_core::handlers_sv2::HandleMiningMessagesFromServerOwnedAsync;
+        for (requested, served) in [
+            (0, true),
+            (14, true),
+            (15, false),
+            (40, false),
+            (u16::MAX - JDC_LOCAL_PREFIX_BYTES as u16, false),
+            (u16::MAX, false),
+        ] {
+            let (mut manager, sent_to_pool_rx, sent_to_downstream) =
+                channel_manager_before_upstream_channel().await;
+
+            manager
+                .handle_message_from_downstream(Ok((
+                    1,
+                    MiningOwned::OpenExtendedMiningChannel(open_extended_channel(requested)),
+                    None,
+                )))
+                .await
+                .unwrap();
+            let sent = sent_to_pool(&sent_to_pool_rx);
+            let [MiningOwned::OpenExtendedMiningChannel(open)] = sent.as_slice() else {
+                panic!("expected one upstream open, got {sent:?}");
+            };
+            assert_eq!(open.min_extranonce_size, 10, "requested {requested}");
+
+            manager
+                .handle_open_extended_mining_channel_success(
+                    None,
+                    upstream_channel_granted(16),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(manager.upstream_state.get(), UpstreamState::Connected);
+            match sent_to_downstream.try_recv().unwrap().0 {
+                MiningOwned::OpenExtendedMiningChannelSuccess(success) => {
+                    assert!(served, "requested {requested}");
+                    assert_eq!(success.extranonce_size, 14);
+                }
+                MiningOwned::OpenMiningChannelError(error) => {
+                    assert!(!served, "requested {requested}");
+                    assert_eq!(
+                        error.error_code.as_str(),
+                        ERROR_CODE_OPEN_MINING_CHANNEL_MIN_EXTRANONCE_SIZE_TOO_LARGE
+                    );
+                }
+                message => panic!("unexpected message {message:?}"),
+            }
+        }
     }
 }
