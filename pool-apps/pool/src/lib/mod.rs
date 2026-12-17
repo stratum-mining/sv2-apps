@@ -89,6 +89,9 @@ impl PoolSv2 {
     ///
     /// A run that cannot be built is followed by the next one like one that failed, so the Pool
     /// waits for a Template Provider that cannot be reached.
+    ///
+    /// A Pool that is not configured, with no payout script, accepts no client and connects to
+    /// nothing, and only its monitoring server runs.
     pub async fn start(&self) -> Result<(), PoolErrorKind> {
         // What outlasts the mining runs: the monitoring server.
         let task_manager = TaskManager::new(self.cancellation_token.clone());
@@ -97,6 +100,12 @@ impl PoolSv2 {
         if let Err(kind) = self.initialize(&task_manager, &mining_run).await {
             self.mark_stopped();
             return Err(kind);
+        }
+
+        if let Some(missing) = self.not_configured() {
+            warn!("{missing}: not mining, and clients cannot connect");
+            mining_run.report_not_ready(ReasonCode::NotConfigured, missing);
+            self.cancellation_token.cancelled().await;
         }
 
         // Dropping a Pool shuts it down, so the runtimes share one.
@@ -189,6 +198,14 @@ impl PoolSv2 {
             .spawn(task_manager);
         }
         Ok(())
+    }
+
+    // What the Pool lacks to mine, if anything: a payout script.
+    fn not_configured(&self) -> Option<&'static str> {
+        self.config
+            .get_txout()
+            .is_none()
+            .then_some("No payout script is configured")
     }
 
     /// Marks the pool as stopped and releases anyone blocked on [`PoolSv2::shutdown`].

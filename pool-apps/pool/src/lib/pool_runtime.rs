@@ -89,7 +89,7 @@ pub(super) struct PoolRuntime<State> {
 impl PoolRuntime<Init> {
     /// The runtime of `mining_run`.
     pub(super) fn new(pool: Arc<PoolSv2>, mining_run: &MiningRun) -> Self {
-        let coinbase_outputs = vec![pool.config.get_txout()];
+        let coinbase_outputs: Vec<_> = pool.config.get_txout().into_iter().collect();
         PoolRuntime {
             encoded_outputs: serialize(&coinbase_outputs),
             coinbase_outputs,

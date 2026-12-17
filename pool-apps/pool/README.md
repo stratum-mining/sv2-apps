@@ -52,7 +52,7 @@ The configuration file contains the following information:
 1. The keys the Pool presents to downstreams in the Noise handshake, see [Server keys](#server-keys).
 2. The address which it will use to listen to new connection from downstream roles (`listen_address`)
 3. The coinbase reward script specified as a descriptor (`coinbase_reward_script`)
-4. A string that serves as signature on the coinbase tx (`pool_signature`).
+4. (Optional) A string that serves as signature on the coinbase tx (`pool_signature`). Defaults to none
 5. The `template_provider_type` section, which determines how the pool obtains block templates. There are two options:
    - `[template_provider_type.Sv2Tp]` - Connects to an SV2 Template Provider, with the following parameters:
      - `address` - The Template Provider's network address
@@ -176,6 +176,14 @@ that cannot be loaded, server keys that fail their check at startup, a `[jds]` s
 `BitcoinCoreIpc`, a Bitcoin Core data directory that cannot be worked out, or a monitoring address
 that cannot be bound.
 
+- `coinbase_reward_script` may be left out. Pool is not configured while it has none, and runs
+  without mining: its downstream port and the one of its Job Declaration Server stay closed, and it
+  does not connect to the Template Provider. An empty `coinbase_reward_script` counts as left out.
+- Only what Pool cannot know by itself is required, in the TOML file or as `POOL__*` environment
+  variables: `listen_address`, its keys, and the Template Provider. The other settings take their
+  defaults when they are left out: no `pool_signature`, `shares_per_minute = 6.0`,
+  `share_batch_size = 10`, and in `[template_provider_type.BitcoinCoreIpc]` `fee_threshold = 100`
+  and `min_interval = 5`.
 - While the Template Provider cannot be reached, at startup or after it was lost, Pool runs without
   mining: its downstream port is closed, and so is the one of its Job Declaration Server, so that
   miners and Job Declaration clients can go elsewhere. Once the Template Provider is back Pool mines

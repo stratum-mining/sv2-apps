@@ -15,7 +15,10 @@ use std::{
 
 pub use jd_server_sv2::config::{JDSConfig, JDSPartialConfig};
 use stratum_apps::{
-    config_helpers::{CoinbaseRewardScript, opt_path_from_toml},
+    config_helpers::{
+        CoinbaseRewardScript, default_share_batch_size, default_shares_per_minute,
+        opt_path_from_toml, opt_reward_script_from_toml,
+    },
     network_helpers::ResponderCredentials,
     stratum_core::bitcoin::{Amount, TxOut},
     tp_type::TemplateProviderType,
@@ -33,9 +36,18 @@ pub struct PoolConfig {
     /// [`ResponderCredentials`] for the fields that select it.
     #[serde(flatten)]
     credentials: ResponderCredentials,
-    coinbase_reward_script: CoinbaseRewardScript,
+    /// The script the block reward is paid to, unless a miner's `user_identity` says otherwise.
+    /// Without one the Pool is not configured, and runs without mining.
+    #[serde(default, deserialize_with = "opt_reward_script_from_toml")]
+    coinbase_reward_script: Option<CoinbaseRewardScript>,
+    /// A string identifying this Pool, which goes in the coinbase of its jobs. Defaults to none.
+    #[serde(default)]
     pool_signature: String,
+    /// Defaults to 6.
+    #[serde(default = "default_shares_per_minute")]
     shares_per_minute: SharesPerMinute,
+    /// Defaults to 10.
+    #[serde(default = "default_share_batch_size")]
     share_batch_size: SharesBatchSize,
     #[serde(default, deserialize_with = "opt_path_from_toml")]
     log_file: Option<PathBuf>,
@@ -88,7 +100,7 @@ impl PoolConfig {
             listen_address: pool_connection.listen_address,
             template_provider_type,
             credentials,
-            coinbase_reward_script,
+            coinbase_reward_script: Some(coinbase_reward_script),
             pool_signature: pool_connection.signature,
             shares_per_minute,
             share_batch_size,
@@ -103,9 +115,9 @@ impl PoolConfig {
         }
     }
 
-    /// Returns the coinbase output.
-    pub fn coinbase_reward_script(&self) -> &CoinbaseRewardScript {
-        &self.coinbase_reward_script
+    /// Returns the payout script, if one is configured.
+    pub fn coinbase_reward_script(&self) -> Option<&CoinbaseRewardScript> {
+        self.coinbase_reward_script.as_ref()
     }
 
     /// Returns Pool listenining address.
@@ -175,11 +187,12 @@ impl PoolConfig {
         self.server_id
     }
 
-    pub fn get_txout(&self) -> TxOut {
-        TxOut {
+    /// The coinbase output that pays the configured payout script, if one is configured.
+    pub fn get_txout(&self) -> Option<TxOut> {
+        self.coinbase_reward_script.as_ref().map(|script| TxOut {
             value: Amount::from_sat(0),
-            script_pubkey: self.coinbase_reward_script.script_pubkey(),
-        }
+            script_pubkey: script.script_pubkey(),
+        })
     }
 
     /// Returns the monitoring address (optional).
@@ -195,17 +208,20 @@ impl PoolConfig {
     /// Builds a complete [`JDSConfig`] from the partial `[jds]` TOML section
     /// plus shared fields inherited from Pool config.
     ///
-    /// Returns `Ok(None)` when the `[jds]` TOML section is absent.
+    /// Returns `Ok(None)` when the `[jds]` TOML section is absent, or when there is no payout
+    /// script, without which the Pool does not mine.
     #[allow(clippy::result_large_err)]
     pub fn build_jds_config(&self) -> Result<Option<JDSConfig>, PoolErrorKind> {
-        let Some(jds_partial) = self.jds.clone() else {
+        let (Some(jds_partial), Some(coinbase_reward_script)) =
+            (self.jds.clone(), self.coinbase_reward_script.clone())
+        else {
             return Ok(None);
         };
 
         let jds_config = JDSConfig::from_partial(
             jds_partial,
             self.credentials.clone(),
-            self.coinbase_reward_script.clone(),
+            coinbase_reward_script,
         );
 
         Ok(Some(jds_config))
@@ -230,18 +246,24 @@ impl ConnectionConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stratum_apps::config_helpers::load_config;
+    use stratum_apps::config_helpers::{ConfigError, load_config};
 
-    /// Writes a minimal pool config with `extra` spliced in, so each test varies exactly
-    /// one thing, and loads it through the SAME loader the binary uses — not a bare
-    /// `toml::from_str`. That way the test covers serde attributes, the env-override layer
-    /// and the enum handling, rather than just the struct definition.
-    fn load_with(extra: &str, name: &str) -> PoolConfig {
+    /// Loads `toml` through the SAME loader the binary uses — not a bare `toml::from_str`. That
+    /// way the tests cover serde attributes, the env-override layer and the enum handling, rather
+    /// than just the struct definition.
+    fn load(toml: &str, name: &str) -> Result<PoolConfig, ConfigError> {
         let path = std::env::temp_dir().join(format!("pool-config-{name}.toml"));
-        std::fs::write(
-            &path,
-            format!(
-                r#"
+        std::fs::write(&path, toml).expect("write temp config");
+        let config = load_config(&path, "POOL_TEST_UNUSED", &[], &["template_provider_type"]);
+        let _ = std::fs::remove_file(&path);
+        config
+    }
+
+    /// Loads a minimal pool config with `extra` spliced in, so each test varies exactly one
+    /// thing.
+    fn load_with(extra: &str, name: &str) -> PoolConfig {
+        let toml = format!(
+            r#"
 listen_address = "0.0.0.0:34254"
 static_private_key = "2Zdzjqd9c7EB4C9FBuqyDNzErruL4DNrJHoL5jhdE6QVArUTR8"
 certificate = "11HpWbvGUzBwSTTVZMX6Dc1bVAupxFfvzkFqWfcQzXwVWWeCFQ6rQTDtrNbv4ncSx11gBb1trRbuhuCuXNptqbQBHnyx4VJKULV9e4AWew"
@@ -256,13 +278,43 @@ share_batch_size = 10
 address = "127.0.0.1:8442"
 public_key = "9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72"
 "#
-            ),
-        )
-        .expect("write temp config");
-        let cfg = load_config(&path, "POOL_TEST_UNUSED", &[], &["template_provider_type"])
-            .expect("config loads");
-        let _ = std::fs::remove_file(&path);
-        cfg
+        );
+        load(&toml, name).expect("config loads")
+    }
+
+    // What only the host knows: where the Pool listens, its keys, and where its templates come
+    // from.
+    const HOST_SETTINGS: &str = r#"
+        listen_address = "127.0.0.1:34254"
+        static_private_key = "2Zdzjqd9c7EB4C9FBuqyDNzErruL4DNrJHoL5jhdE6QVArUTR8"
+        certificate = "11HpWbvGUzBwSTTVZMX6Dc1bVAupxFfvzkFqWfcQzXwVWWeCFQ6rQTDtrNbv4ncSx11gBb1trRbuhuCuXNptqbQBHnyx4VJKULV9e4AWew"
+
+        [template_provider_type.BitcoinCoreIpc]
+        network = "regtest"
+        "#;
+
+    #[test]
+    fn only_the_host_settings_are_required() {
+        let config = load(HOST_SETTINGS, "host-settings").unwrap();
+
+        assert!(config.get_txout().is_none());
+        assert_eq!(config.pool_signature(), "");
+        assert_eq!(config.shares_per_minute(), 6.0);
+        assert_eq!(config.share_batch_size(), 10);
+    }
+
+    #[test]
+    fn only_an_empty_payout_script_counts_as_left_out() {
+        let with_script = |script: &str| {
+            load(
+                &format!("coinbase_reward_script = \"{script}\"\n{HOST_SETTINGS}"),
+                "payout-script",
+            )
+        };
+        assert!(with_script("").unwrap().get_txout().is_none());
+        let script = "addr(tb1qa0sm0hxzj0x25rh8gw5xlzwlsfvvyz8u96w3p8)";
+        assert!(with_script(script).unwrap().get_txout().is_some());
+        assert!(with_script("addr(nonsense)").is_err());
     }
 
     #[test]
