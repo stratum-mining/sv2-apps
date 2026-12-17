@@ -26,6 +26,7 @@ pub mod segments {
     pub const SERVER: &str = "/server";
     pub const SERVER_CHANNELS: &str = "/server/channels";
     pub const CLIENTS: &str = "/clients";
+    pub const CHANNELS: &str = "/channels";
     pub const CLIENT_BY_ID: &str = "/clients/{client_id}";
     pub const CLIENT_CHANNELS: &str = "/clients/{client_id}/channels";
     pub const SV1_CLIENTS: &str = "/sv1/clients";
@@ -39,6 +40,7 @@ pub const GLOBAL: &str = "/api/v1/global";
 pub const SERVER: &str = "/api/v1/server";
 pub const SERVER_CHANNELS: &str = "/api/v1/server/channels";
 pub const CLIENTS: &str = "/api/v1/clients";
+pub const CHANNELS: &str = "/api/v1/channels";
 pub const SV1_CLIENTS: &str = "/api/v1/sv1/clients";
 
 // Templated full paths (with `{client_id}` placeholder) — used in API
