@@ -111,7 +111,7 @@ const JDC_MAX_CHANNELS: u32 = 65_536;
 
 /// Bytes consumed by JDC's per-channel `local_index`. Derived from
 /// [`JDC_MAX_CHANNELS`] so the two stay in sync.
-const JDC_LOCAL_PREFIX_BYTES: u8 = bytes_needed(JDC_MAX_CHANNELS);
+pub(crate) const JDC_LOCAL_PREFIX_BYTES: u8 = bytes_needed(JDC_MAX_CHANNELS);
 
 /// Random bytes the allocator adds to every extranonce prefix. None: JDC computes no payout
 /// from the shares it accepts from its clients. A value other than 0 also has to be
