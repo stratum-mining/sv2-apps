@@ -10,7 +10,7 @@ use std::{
 };
 use stratum_apps::{bitcoin_core_sv2::CancellationToken, mining_run::MiningRunEnd};
 use tokio::sync::Notify;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 #[cfg(feature = "monitoring")]
 use crate::channel_manager::ChannelManager;
@@ -84,6 +84,9 @@ impl PoolSv2 {
     /// A run that cannot be built is torn down and followed by the next one like one that failed,
     /// so the Pool waits for a Template Provider that cannot be reached. A configuration the Pool
     /// cannot run with is the exception: that error is returned.
+    ///
+    /// A Pool that is not configured, with no payout script, accepts no client and connects to
+    /// nothing, and only its monitoring server runs.
     pub async fn start(&self) -> Result<(), PoolErrorKind> {
         let mut runtime = match PoolRuntime::<Init>::new(self.clone()).await {
             Ok(runtime) => runtime,
@@ -97,6 +100,14 @@ impl PoolSv2 {
         if let Err(kind) = runtime.start_monitoring().await {
             runtime.shutdown().await;
             return Err(kind);
+        }
+
+        if let Some(missing) = runtime.not_configured() {
+            warn!("{missing}: not mining, and clients cannot connect");
+            runtime.report_not_configured(missing);
+            self.cancellation_token.cancelled().await;
+            runtime.shutdown().await;
+            return Ok(());
         }
 
         loop {

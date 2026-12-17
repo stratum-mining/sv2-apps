@@ -199,7 +199,7 @@ impl PoolRuntime<Init> {
         // mining run checks them again, as they can expire, or be replaced in their file.
         pool.config.responder_credentials().check().await?;
 
-        let coinbase_outputs = vec![pool.config.get_txout()];
+        let coinbase_outputs: Vec<_> = pool.config.get_txout().into_iter().collect();
         let mut encoded_outputs = vec![];
 
         coinbase_outputs
@@ -216,6 +216,20 @@ impl PoolRuntime<Init> {
             coinbase_outputs,
             encoded_outputs,
         })
+    }
+
+    /// What the Pool lacks to mine, if anything: a payout script.
+    pub(super) fn not_configured(&self) -> Option<&'static str> {
+        self.coinbase_outputs
+            .is_empty()
+            .then_some("No payout script is configured")
+    }
+
+    /// Reports that the Pool is not configured, because of what it lacks.
+    pub(super) fn report_not_configured(&self, missing: &str) {
+        self.mining_run
+            .state()
+            .not_ready(ReasonCode::NotConfigured, missing);
     }
 
     /// Starts the monitoring server, if an address is configured for it. An address that cannot

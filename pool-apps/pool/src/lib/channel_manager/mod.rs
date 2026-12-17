@@ -193,6 +193,12 @@ impl ChannelManager {
         )
         .map_err(PoolError::stop_mining)?;
 
+        let coinbase_reward_script = config.coinbase_reward_script().cloned().ok_or_else(|| {
+            PoolError::stop_mining(PoolErrorKind::Configuration(
+                "No payout script is configured".to_string(),
+            ))
+        })?;
+
         let channel_manager_io = ChannelManagerIo {
             tp_sender,
             tp_receiver,
@@ -221,7 +227,7 @@ impl ChannelManager {
             shares_per_minute: config.shares_per_minute(),
             max_past_jobs: config.max_past_jobs(),
             pool_tag_string: config.pool_signature().to_string(),
-            coinbase_reward_script: config.coinbase_reward_script().clone(),
+            coinbase_reward_script,
             supported_extensions: config.supported_extensions().to_vec(),
             required_extensions: config.required_extensions().to_vec(),
             job_declarator,
