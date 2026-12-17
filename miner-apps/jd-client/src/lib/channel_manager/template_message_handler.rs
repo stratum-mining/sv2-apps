@@ -3908,4 +3908,47 @@ mod tests {
             }
         }
     }
+
+    // The Pool picks both the prefix and the rollable size. A grant whose sum passes the longest
+    // extranonce makes JDC fall back with no upstream channel installed, also where the sum would
+    // wrap a `u8` or a `u16` to one that fits.
+    #[tokio::test]
+    async fn oversized_upstream_extranonce_falls_back() {
+        use stratum_apps::stratum_core::handlers_sv2::HandleMiningMessagesFromServerOwnedAsync;
+        for extranonce_size in [29, 252, 276, u16::MAX - 3, u16::MAX] {
+            let (mut manager, _sent_to_pool, sent_to_downstream) =
+                channel_manager_before_upstream_channel().await;
+            manager
+                .handle_message_from_downstream(Ok((
+                    1,
+                    MiningOwned::OpenExtendedMiningChannel(open_extended_channel(8)),
+                    None,
+                )))
+                .await
+                .unwrap();
+
+            let error = manager
+                .handle_open_extended_mining_channel_success(
+                    None,
+                    upstream_channel_granted(extranonce_size),
+                    None,
+                )
+                .await
+                .unwrap_err();
+
+            assert!(matches!(error.action, Action::Fallback));
+            assert!(
+                matches!(error.kind, JDCErrorKind::ExtranonceSizeTooLarge),
+                "granted {extranonce_size}: {:?}",
+                error.kind
+            );
+            assert!(
+                manager
+                    .upstream_channel
+                    .with(|channel| channel.is_none())
+                    .unwrap()
+            );
+            assert!(sent_to_downstream.try_recv().is_err());
+        }
+    }
 }
