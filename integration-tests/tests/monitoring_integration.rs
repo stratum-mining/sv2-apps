@@ -129,14 +129,16 @@ async fn pool_and_tproxy_monitoring_with_sv1_miner() {
 
     // Poll until the pool's cache has refreshed with tProxy's shares under the
     // specific (client, channel, user) this topology produces. tProxy forwards
-    // SV1 worker names by suffixing them onto its configured user_identity.
+    // SV1 worker names by suffixing them onto its configured user_identity. The
+    // miner's channel is the pool's third: the pool's group channel and tProxy's own
+    // channel, which it holds while no miner has one, come first.
     let pool_metrics = pool_mon
         .poll_metric_gte(
             Metric::with_labels(
                 "sv2_client_shares_accepted_total",
                 &[
                     ("client_id", "1"),
-                    ("channel_id", "2"),
+                    ("channel_id", "3"),
                     ("user_identity", "user_identity.miner1"),
                 ],
             ),
@@ -162,7 +164,7 @@ async fn pool_and_tproxy_monitoring_with_sv1_miner() {
             Metric::with_labels(
                 "sv2_server_shares_accepted_total",
                 &[
-                    ("channel_id", "2"),
+                    ("channel_id", "3"),
                     ("user_identity", "user_identity.miner1"),
                 ],
             ),
@@ -633,13 +635,14 @@ async fn tproxy_api_endpoints_with_miner() {
     assert_eq!(status, 404);
     assert!(!err.error.is_empty());
 
-    // Cross-surface: Prometheus must report the same upstream-channel accepted shares.
+    // Cross-surface: Prometheus must report the same upstream-channel accepted shares. The
+    // miner's channel is the pool's third, after its group channel and tProxy's own channel.
     let metrics = tproxy_mon
         .poll_metric_gte(
             Metric::with_labels(
                 "sv2_server_shares_accepted_total",
                 &[
-                    ("channel_id", "2"),
+                    ("channel_id", "3"),
                     ("user_identity", "user_identity.miner1"),
                 ],
             ),

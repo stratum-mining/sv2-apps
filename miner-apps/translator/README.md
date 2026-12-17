@@ -130,6 +130,8 @@ intentionally encodes an on-chain payout address:
 - `sri/donate/<worker>`: full donation mode; keep `verify_payout = false` because no miner payout address is present
 
 If verification fails, tProxy triggers upstream fallback instead of forwarding the job to SV1 miners.
+The jobs of the channel a non-aggregated tProxy holds while no miner has one reach no miner, so they
+are not verified.
 
 #### **Difficulty Configuration**
 - `min_individual_miner_hashrate`: Expected hashrate of weakest miner (in H/s)
@@ -386,10 +388,17 @@ authority_pubkey = "backup_pool_pubkey"
   - More efficient for large farms
   - Reduced upstream connection overhead
   - Shared work distribution
+  - Opened as soon as the upstream accepts `SetupConnection`, before any miner connects, declaring
+    no hashrate when vardiff is enabled
 
 - **Non-Aggregated Mode**: Each miner gets individual upstream channel
   - Better isolation between miners
   - Individual difficulty adjustment by the upstream Pool
+  - While no miner has a channel open or opening, from the moment the upstream accepts
+    `SetupConnection` and after the last miner leaves, tProxy holds a channel of its own, declaring
+    no hashrate, so the upstream keeps the connection. It closes that channel before requesting a
+    miner's, as an upstream may allow a single channel per connection. It serves no miner and
+    triggers no fallback
 
 ### **Upstream Fallback**
 
@@ -412,10 +421,14 @@ disconnects the SV1 miners like any other.
 
 A failed channel open triggers fallback in both channel modes, whether the upstream rejects it
 with `OpenMiningChannel.Error` or assigns a target easier than the requested `max_target`. In
+aggregated mode this applies even when no miner is connected yet, since the shared channel is opened
+on connection. A success answering a request tProxy never sent upstream is logged and dropped. In
 non-aggregated mode the channel belongs to a single miner, yet every miner is disconnected, since
 the next upstream may accept the same request. When the miner or the configuration causes the
 failure instead, the miner fails again after reconnecting and causes another fallback, as tProxy
-trusts the miners connected to it (see [Trust Model](#trust-model)).
+trusts the miners connected to it (see [Trust Model](#trust-model)). The channel a non-aggregated
+tProxy holds while no miner has one is the exception: it only keeps the connection, so tProxy
+carries on without it when the upstream refuses it, closes it or assigns it an easier target.
 
 An upstream can also ask tProxy to move with `Reconnect`, for example before maintenance. tProxy
 disconnects its miners as for a fallback, then connects to the requested host and port with the same

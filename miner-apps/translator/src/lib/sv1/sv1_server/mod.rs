@@ -248,6 +248,8 @@ pub struct Sv1Server {
     /// configured keepalive interval.
     aggregated_job_mutation_time: SharedLock<Option<Instant>>,
     pub(crate) downstream_id_factory: Arc<AtomicUsize>,
+    /// Request IDs for the miners' channel requests, shared with the channel manager, which sends
+    /// requests of its own on the same connection.
     pub(crate) request_id_factory: Arc<AtomicU32>,
     pub(crate) downstreams: SharedMap<DownstreamId, Downstream>,
     #[cfg(feature = "monitoring")]
@@ -423,6 +425,9 @@ impl Sv1Server {
     /// * `channel_manager_receiver` - Channel to receive messages from the channel manager
     /// * `channel_manager_sender` - Channel to send messages to the channel manager
     /// * `config` - Configuration settings for the translator
+    /// * `mode` - Whether miners share one upstream channel or get one each
+    /// * `request_id_factory` - Request IDs of the upstream connection, shared with the channel
+    ///   manager: it also sends requests of its own, and an ID must not be reused on a connection
     ///
     /// # Returns
     /// A new Sv1Server instance ready to accept connections
@@ -432,6 +437,7 @@ impl Sv1Server {
         channel_manager_sender: Sender<(MiningOwned, Option<String>)>,
         config: TranslatorConfig,
         mode: TproxyMode,
+        request_id_factory: Arc<AtomicU32>,
     ) -> Self {
         let shares_per_minute = config.downstream_difficulty_config.shares_per_minute;
         let sv1_server_io = Sv1ServerIo::new(channel_manager_receiver, channel_manager_sender);
@@ -445,7 +451,7 @@ impl Sv1Server {
             keepalive_job_id_counter: Arc::new(AtomicU32::new(0)),
             aggregated_job_mutation_time: SharedLock::new(None),
             downstream_id_factory: Arc::new(AtomicUsize::new(1)),
-            request_id_factory: Arc::new(AtomicU32::new(1)),
+            request_id_factory,
             downstreams: SharedMap::new(),
             #[cfg(feature = "monitoring")]
             miner_telemetry: MinerTelemetryState::new(),
@@ -463,7 +469,8 @@ impl Sv1Server {
             .expect("user identity already set");
     }
 
-    fn user_identity(&self) -> &String {
+    /// Returns the user identity set for the current upstream.
+    pub(crate) fn user_identity(&self) -> &String {
         self.user_identity
             .get()
             .expect("user identity should exist")
@@ -1445,7 +1452,6 @@ impl Sv1Server {
         request_id: RequestId,
         downstream_id: DownstreamId,
     ) -> TproxyResult<(), error::Sv1Server> {
-        let config = &self.config.downstream_difficulty_config;
         if !self.downstreams.contains_key(&downstream_id) {
             warn!(
                 "Downstream {} disconnected before channel could be opened, skipping",
@@ -1456,19 +1462,6 @@ impl Sv1Server {
                 downstream_id,
             ));
         }
-
-        let hashrate = config.min_individual_miner_hashrate as f64;
-        let shares_per_min = config.shares_per_minute as f64;
-        let min_extranonce_size = self.config.downstream_extranonce2_size;
-        let vardiff_enabled = config.enable_vardiff;
-
-        let max_target = if vardiff_enabled {
-            hash_rate_to_target(hashrate, shares_per_min).unwrap()
-        } else {
-            // If translator doesn't manage vardiff, we rely on upstream to do that,
-            // so we give it more freedom by setting max_target to maximum possible value
-            Target::from_le_bytes([0xff; 32])
-        };
 
         let miner_id = self.miner_counter.fetch_add(1, Ordering::SeqCst) + 1;
         let user_identity = self.user_identity();
@@ -1481,10 +1474,32 @@ impl Sv1Server {
             format!("{user_identity}.miner{miner_id}")
         };
 
+        self.send_open_channel_request(
+            request_id,
+            user_identity,
+            self.config
+                .downstream_difficulty_config
+                .min_individual_miner_hashrate,
+            self.channel_max_target(),
+        )
+        .await
+    }
+
+    /// Sends an `OpenExtendedMiningChannel` for `user_identity`, `hashrate` and `max_target` to
+    /// the channel manager, with the extranonce size that the configuration gives every miner.
+    pub(crate) async fn send_open_channel_request(
+        &self,
+        request_id: RequestId,
+        user_identity: String,
+        hashrate: Hashrate,
+        max_target: Target,
+    ) -> TproxyResult<(), error::Sv1Server> {
+        let min_extranonce_size = self.config.downstream_extranonce2_size;
+
         let open_channel_msg = build_sv2_open_extended_mining_channel(
             request_id,
-            user_identity.clone(),
-            hashrate as Hashrate,
+            user_identity,
+            hashrate,
             max_target,
             min_extranonce_size,
         )
@@ -1882,6 +1897,7 @@ impl Sv1Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::OWN_CHANNEL_REQUEST_ID;
 
     fn set_test_channel_owner(
         server: &Sv1Server,
@@ -1991,13 +2007,25 @@ mod tests {
         )
     }
 
+    /// The request IDs a channel manager shares with a new SV1 server.
+    fn test_request_id_factory() -> Arc<AtomicU32> {
+        Arc::new(AtomicU32::new(OWN_CHANNEL_REQUEST_ID + 1))
+    }
+
     fn create_test_sv1_server() -> Sv1Server {
         let (cm_sender, _cm_receiver) = unbounded();
         let (_downstream_sender, cm_receiver) = unbounded();
         let config = create_test_config();
         let addr = "127.0.0.1:3333".parse().unwrap();
         let tproxy_mode = TproxyMode::from(config.aggregate_channels);
-        Sv1Server::new(addr, cm_receiver, cm_sender, config, tproxy_mode)
+        Sv1Server::new(
+            addr,
+            cm_receiver,
+            cm_sender,
+            config,
+            tproxy_mode,
+            test_request_id_factory(),
+        )
     }
 
     fn register_test_downstream(
@@ -2286,6 +2314,7 @@ mod tests {
             channel_manager_sender,
             config,
             mode,
+            test_request_id_factory(),
         );
         let (_events, sv1_receiver) =
             register_test_downstream_with_sv1_receiver(&server, 7, Some(9), 100.0, false);
@@ -2909,7 +2938,14 @@ mod tests {
         let (_downstream_sender, cm_receiver) = unbounded();
         let addr = "127.0.0.1:3333".parse().unwrap();
         let tproxy_mode = TproxyMode::from(config.aggregate_channels);
-        let server = Sv1Server::new(addr, cm_receiver, cm_sender, config, tproxy_mode);
+        let server = Sv1Server::new(
+            addr,
+            cm_receiver,
+            cm_sender,
+            config,
+            tproxy_mode,
+            test_request_id_factory(),
+        );
 
         assert!(server.config.downstream_difficulty_config.enable_vardiff);
     }
@@ -2936,6 +2972,7 @@ mod tests {
             server_to_channel_manager_sender,
             config,
             mode,
+            test_request_id_factory(),
         );
         server.set_user_identity("test_user".to_string());
         let downstream_id = 7;
@@ -3032,6 +3069,7 @@ mod tests {
             server_to_channel_manager_sender,
             config,
             mode,
+            test_request_id_factory(),
         );
         register_test_downstream(&server, 7, None, 100.0, false);
         server.request_id_to_downstream_id.insert(42, 7);
@@ -3087,6 +3125,7 @@ mod tests {
             server_to_channel_manager_sender,
             config,
             mode,
+            test_request_id_factory(),
         );
         register_test_downstream(&server, 7, Some(42), 100.0, false);
         let downstream = server.downstreams.get_cloned(&7).unwrap();
@@ -3128,6 +3167,7 @@ mod tests {
             server_to_channel_manager_sender,
             config,
             mode,
+            test_request_id_factory(),
         );
         register_test_downstream(&server, 7, Some(42), 100.0, false);
         let downstream = server.downstreams.get_cloned(&7).unwrap();
@@ -3210,6 +3250,7 @@ mod tests {
             server_to_channel_manager_sender,
             config,
             mode,
+            test_request_id_factory(),
         );
         let downstream_receiver = register_test_downstream(&server, 7, Some(42), 100.0, false);
         let downstream = server.downstreams.get_cloned(&7).unwrap();
@@ -3263,6 +3304,7 @@ mod tests {
             server_to_channel_manager_sender,
             config,
             mode,
+            test_request_id_factory(),
         );
         let target = hash_rate_to_target(200.0, 5.0).unwrap();
         server.request_id_to_downstream_id.insert(42, 7);
@@ -3305,6 +3347,7 @@ mod tests {
             channel_manager_sender,
             config,
             mode,
+            test_request_id_factory(),
         );
         register_test_downstream(&server, 1, Some(1), 100.0, false);
         register_test_downstream(&server, 2, None, 100.0, false);
@@ -3321,6 +3364,42 @@ mod tests {
         assert_eq!(update.nominal_hash_rate, 100.0);
     }
 
+    // With no miner on the shared channel, it goes back to the hashrate and `max_target` it was
+    // opened with, so the next miner is not first given the difficulty of an unbounded target.
+    #[tokio::test]
+    async fn aggregated_state_change_without_open_channels_restores_the_opening_bound() {
+        let (channel_manager_sender, channel_manager_receiver) = unbounded();
+        let (_upstream_sender, upstream_receiver) = unbounded();
+        let config = create_test_config();
+        let addr = "127.0.0.1:3333".parse().unwrap();
+        let mode = TproxyMode::from(config.aggregate_channels);
+        let server = Sv1Server::new(
+            addr,
+            upstream_receiver,
+            channel_manager_sender,
+            config,
+            mode,
+            test_request_id_factory(),
+        );
+        // Its hashrate differs from the configured minimum, so the bound cannot come from it.
+        register_test_downstream(&server, 1, None, 200.0, false);
+
+        server
+            .send_update_channel_on_downstream_state_change()
+            .await
+            .unwrap();
+
+        let (message, _) = channel_manager_receiver.recv().await.unwrap();
+        let MiningOwned::UpdateChannel(update) = message else {
+            panic!("expected UpdateChannel");
+        };
+        assert_eq!(update.nominal_hash_rate, 0.0);
+        assert_eq!(
+            Target::from_le_bytes(update.max_target.to_array()),
+            hash_rate_to_target(100.0, 5.0).unwrap()
+        );
+    }
+
     #[tokio::test]
     async fn aggregated_vardiff_update_ignores_unopened_downstreams() {
         let (channel_manager_sender, channel_manager_receiver) = unbounded();
@@ -3334,6 +3413,7 @@ mod tests {
             channel_manager_sender,
             config,
             mode,
+            test_request_id_factory(),
         );
         register_test_downstream(&server, 1, Some(1), 100.0, false);
         register_test_downstream(&server, 2, None, 100.0, false);
@@ -3364,6 +3444,7 @@ mod tests {
             channel_manager_sender,
             config,
             mode,
+            test_request_id_factory(),
         );
         register_test_downstream(&server, 1, Some(1), Hashrate::MAX, false);
         register_test_downstream(&server, 2, Some(2), Hashrate::MAX, false);
@@ -3393,6 +3474,7 @@ mod tests {
             channel_manager_sender,
             config,
             mode,
+            test_request_id_factory(),
         );
         register_test_downstream(&server, 1, Some(1), 100.0, false);
         register_test_downstream(&server, 2, None, 100.0, false);
@@ -3451,6 +3533,7 @@ mod tests {
             server_to_channel_manager_sender,
             config,
             mode,
+            test_request_id_factory(),
         );
         let (first_downstream_sender, first_downstream_receiver) = unbounded();
         let (second_downstream_sender, second_downstream_receiver) = unbounded();
@@ -3594,7 +3677,14 @@ mod tests {
         let (_downstream_sender, cm_receiver) = unbounded();
         let addr = "127.0.0.1:3333".parse().unwrap();
         let tproxy_mode = TproxyMode::from(config.aggregate_channels);
-        let server = Sv1Server::new(addr, cm_receiver, cm_sender, config, tproxy_mode);
+        let server = Sv1Server::new(
+            addr,
+            cm_receiver,
+            cm_sender,
+            config,
+            tproxy_mode,
+            test_request_id_factory(),
+        );
         let receivers = [
             (
                 7,
@@ -3650,7 +3740,14 @@ mod tests {
         let (_downstream_sender, cm_receiver) = unbounded();
         let addr = "127.0.0.1:3333".parse().unwrap();
         let tproxy_mode = TproxyMode::from(config.aggregate_channels);
-        let server = Sv1Server::new(addr, cm_receiver, cm_sender, config, tproxy_mode);
+        let server = Sv1Server::new(
+            addr,
+            cm_receiver,
+            cm_sender,
+            config,
+            tproxy_mode,
+            test_request_id_factory(),
+        );
         register_test_downstream(&server, 7, Some(9), 100.0, true);
 
         let target = hash_rate_to_target(200.0, 5.0).unwrap();
@@ -3676,6 +3773,7 @@ mod tests {
             to_manager,
             config,
             TproxyMode::from(aggregated),
+            test_request_id_factory(),
         );
         server.set_user_identity("test_user".to_string());
         (server, to_server, from_server)
@@ -4053,6 +4151,7 @@ mod tests {
             server_to_channel_manager_sender,
             config,
             mode,
+            test_request_id_factory(),
         );
         let first_receiver = register_test_downstream(&server, 1, Some(7), 100.0, false);
         let second_receiver = register_test_downstream(&server, 2, Some(8), 100.0, false);
@@ -4484,9 +4583,102 @@ mod tests {
             to_manager,
             config,
             TproxyMode::from(aggregated),
+            test_request_id_factory(),
         );
         server.set_user_identity("test_user".to_string());
         (server, to_server, from_server)
+    }
+
+    // The shared channel of aggregated mode is requested under its reserved request ID. Without
+    // vardiff it is not bound by a `max_target`.
+    #[tokio::test]
+    async fn aggregated_channel_request_uses_the_reserved_request_id() {
+        let (server, _to_server, from_server) = server_with_channels(true);
+        server
+            .send_open_channel_request(
+                OWN_CHANNEL_REQUEST_ID,
+                server.user_identity().clone(),
+                100.0,
+                server.channel_max_target(),
+            )
+            .await
+            .unwrap();
+
+        let (MiningOwned::OpenExtendedMiningChannel(open), worker_name) =
+            from_server.try_recv().unwrap()
+        else {
+            panic!("expected channel open");
+        };
+        assert_eq!(open.request_id, OWN_CHANNEL_REQUEST_ID);
+        assert_eq!(open.user_identity.as_str(), "test_user");
+        assert_eq!(open.min_extranonce_size, 4);
+        assert!(worker_name.is_none());
+        assert_eq!(
+            Target::from_le_bytes(open.max_target.to_array()),
+            Target::from_le_bytes([0xff; 32])
+        );
+    }
+
+    // With vardiff, an open declaring no hashrate is still bound by the target a miner starts
+    // from, not by the target of the hashrate it declares.
+    #[tokio::test]
+    async fn channel_request_without_hashrate_is_bound_by_the_configured_minimum_with_vardiff() {
+        let (server, _to_server, from_server) = vardiff_server(true);
+        server
+            .send_open_channel_request(
+                OWN_CHANNEL_REQUEST_ID,
+                server.user_identity().clone(),
+                0.0,
+                server.channel_max_target(),
+            )
+            .await
+            .unwrap();
+
+        let (MiningOwned::OpenExtendedMiningChannel(open), _) = from_server.try_recv().unwrap()
+        else {
+            panic!("expected channel open");
+        };
+        assert_eq!(open.nominal_hash_rate, 0.0);
+        assert_eq!(
+            Target::from_le_bytes(open.max_target.to_array()),
+            hash_rate_to_target(100.0, 5.0).unwrap()
+        );
+    }
+
+    // Without vardiff a miner's channel is not bound by a `max_target`, while the target of the
+    // configured minimum stays available to bound tProxy's own channel.
+    #[tokio::test]
+    async fn minimum_hashrate_target_does_not_depend_on_vardiff() {
+        let (server, _to_server, _from_server) = server_with_channels(false);
+        assert_eq!(
+            server.channel_max_target(),
+            Target::from_le_bytes([0xff; 32])
+        );
+        assert_eq!(
+            server.minimum_hashrate_target(),
+            hash_rate_to_target(100.0, 5.0).unwrap()
+        );
+    }
+
+    // A miner's own channel still declares the configured minimum: only the shared channel is
+    // opened for no mining device.
+    #[tokio::test]
+    async fn per_miner_channel_request_declares_the_configured_minimum() {
+        let (server, _to_server, from_server) = vardiff_server(false);
+        let _events = register_test_downstream(&server, 1, None, 200.0, false);
+        server.open_extended_mining_channel(1, 1).await.unwrap();
+
+        let (MiningOwned::OpenExtendedMiningChannel(open), _) = from_server.try_recv().unwrap()
+        else {
+            panic!("expected channel open");
+        };
+        assert_eq!(open.request_id, 1);
+        assert_eq!(open.user_identity.as_str(), "test_user.miner1");
+        assert_eq!(open.nominal_hash_rate, 100.0);
+        assert_eq!(
+            Target::from_le_bytes(open.max_target.to_array()),
+            hash_rate_to_target(100.0, 5.0).unwrap()
+        );
     }
 
     /// Feeds a `SetNewPrevHash` and a job for `channel_id`, as the channel manager would.
@@ -5474,6 +5666,7 @@ mod tests {
             server_to_channel_manager_sender,
             config,
             mode,
+            test_request_id_factory(),
         ));
         server.set_user_identity("test_user".to_string());
         let _downstream_receiver = register_test_downstream(&server, 7, None, 100.0, false);

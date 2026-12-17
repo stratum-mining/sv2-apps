@@ -48,15 +48,9 @@ async fn jd_non_aggregated_tproxy_integration() {
     let (_minerd_process, _minerd_addr) = start_minerd(tproxy_addr, None, None, false).await;
     let (_minerd_process, _minerd_addr) = start_minerd(tproxy_addr, None, None, false).await;
 
-    // assert that two OpenExtendedMiningChannel messages are present in the queue
-    // because two minerd processes are started
-    {
-        tproxy_jdc_sniffer
-            .wait_for_message_type_and_clean_queue(
-                MessageDirection::ToUpstream,
-                MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL,
-            )
-            .await;
+    // assert that three OpenExtendedMiningChannel messages are present in the queue: tProxy's own
+    // channel request, sent right after setup, then one for each of the two minerd processes
+    for _ in 0..3 {
         tproxy_jdc_sniffer
             .wait_for_message_type_and_clean_queue(
                 MessageDirection::ToUpstream,
