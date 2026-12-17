@@ -768,13 +768,14 @@ impl ChannelManager {
                 // upstream ↔ 1 downstream), so we request `min_extranonce_size` verbatim. Any slack
                 // upstream may grant on top is absorbed later as allocator padding.
                 let upstream_min_extranonce_size = if self.mode.is_aggregated() {
-                    min_extranonce_size + AGGREGATED_TPROXY_LOCAL_PREFIX_BYTES as usize
+                    m.min_extranonce_size
+                        .saturating_add(AGGREGATED_TPROXY_LOCAL_PREFIX_BYTES as u16)
                 } else {
-                    min_extranonce_size
+                    m.min_extranonce_size
                 };
 
                 // Update the message with the adjusted extranonce size for upstream
-                open_channel_msg.min_extranonce_size = upstream_min_extranonce_size as u16;
+                open_channel_msg.min_extranonce_size = upstream_min_extranonce_size;
 
                 // In non-aggregated mode, store the request in the pending_channel to be later
                 // used in the `OpenExtendedMiningChannel.Success` handler.

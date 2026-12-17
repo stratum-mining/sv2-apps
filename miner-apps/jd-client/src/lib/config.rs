@@ -8,10 +8,15 @@ use stratum_apps::{
     config_helpers::{CoinbaseRewardScript, opt_path_from_toml, user_identity_from_toml},
     key_utils::Secp256k1PublicKey,
     network_helpers::ResponderCredentials,
-    stratum_core::bitcoin::{Amount, TxOut},
+    stratum_core::{
+        bitcoin::{Amount, TxOut},
+        channels_sv2::extranonce_manager::MAX_EXTRANONCE_LEN,
+    },
     tp_type::TemplateProviderType,
     utils::types::{SharesBatchSize, SharesPerMinute},
 };
+
+use crate::channel_manager::JDC_LOCAL_PREFIX_BYTES;
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct JobDeclaratorClientConfig {
@@ -77,8 +82,12 @@ pub struct JobDeclaratorClientConfig {
     /// Minimum rollable extranonce bytes JDC reserves for future extended downstreams on its
     /// single upstream channel (fixed at first open). Defaults to
     /// [`DEFAULT_RESERVED_DOWNSTREAM_ROLLABLE_EXTRANONCE_SIZE`] (8) when omitted; set higher if
-    /// downstreams may request more.
-    #[serde(default = "default_reserved_downstream_rollable_extranonce_size")]
+    /// downstreams may request more. A config file that sets more than 30 is rejected: with JDC's
+    /// own 2 bytes it would not fit the longest extranonce.
+    #[serde(
+        default = "default_reserved_downstream_rollable_extranonce_size",
+        deserialize_with = "deserialize_reserved_downstream_rollable_extranonce_size"
+    )]
     reserved_downstream_rollable_extranonce_size: u8,
 }
 
@@ -96,6 +105,22 @@ pub const DEFAULT_RESERVED_DOWNSTREAM_ROLLABLE_EXTRANONCE_SIZE: u8 = 8;
 
 fn default_reserved_downstream_rollable_extranonce_size() -> u8 {
     DEFAULT_RESERVED_DOWNSTREAM_ROLLABLE_EXTRANONCE_SIZE
+}
+
+fn deserialize_reserved_downstream_rollable_extranonce_size<'de, D>(
+    deserializer: D,
+) -> Result<u8, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let max = MAX_EXTRANONCE_LEN - JDC_LOCAL_PREFIX_BYTES;
+    let size = u8::deserialize(deserializer)?;
+    if size > max {
+        return Err(serde::de::Error::custom(format!(
+            "reserved_downstream_rollable_extranonce_size is {size}, expected at most {max}"
+        )));
+    }
+    Ok(size)
 }
 
 impl JobDeclaratorClientConfig {
@@ -377,6 +402,22 @@ mod tests {
             r.is_err(),
             "expected Err for unknown ConfigJDCMode string, got Ok({r:?})"
         );
+    }
+
+    #[test]
+    fn reserved_rollable_extranonce_size_must_fit_an_extranonce() {
+        let example =
+            include_str!("../../config-examples/testnet4/jdc-config-local-infra-example.toml");
+        let load = |size: u8| {
+            toml::from_str::<JobDeclaratorClientConfig>(&format!(
+                "reserved_downstream_rollable_extranonce_size = {size}\n{example}"
+            ))
+        };
+
+        let config = load(30).unwrap();
+        assert_eq!(config.reserved_downstream_rollable_extranonce_size(), 30);
+        let error = load(31).unwrap_err().to_string();
+        assert!(error.contains("expected at most 30"), "{error}");
     }
 
     #[test]

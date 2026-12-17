@@ -143,6 +143,44 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                 TproxyErrorKind::InitialTargetAboveMaxTarget,
             ));
         }
+
+        // The upstream picks both the prefix and the rollable size. They are checked here, before
+        // any of them is narrowed and before the channel leaves any state behind.
+        let prefix_len = m.extranonce_prefix.len();
+        let full_extranonce_size = prefix_len + m.extranonce_size as usize;
+        if full_extranonce_size > MAX_EXTRANONCE_LEN as usize {
+            error!(
+                channel_id = m.channel_id,
+                prefix_len,
+                extranonce_size = m.extranonce_size,
+                "Rejecting OpenExtendedMiningChannelSuccess with an extranonce longer than {MAX_EXTRANONCE_LEN} bytes"
+            );
+            return Err(TproxyError::fallback(
+                TproxyErrorKind::InvalidExtranonceSize {
+                    prefix_len,
+                    rollable_size: m.extranonce_size,
+                },
+            ));
+        }
+        // What tProxy asked for: the bytes a miner rolls and, in aggregated mode, the
+        // `local_index` that tells the miners sharing the channel apart.
+        let required_extranonce_size = if self.mode.is_aggregated() {
+            downstream_extranonce_len + AGGREGATED_TPROXY_LOCAL_PREFIX_BYTES as usize
+        } else {
+            downstream_extranonce_len
+        };
+        if (m.extranonce_size as usize) < required_extranonce_size {
+            error!(
+                channel_id = m.channel_id,
+                extranonce_size = m.extranonce_size,
+                required_extranonce_size,
+                "Rejecting OpenExtendedMiningChannelSuccess with fewer rollable bytes than requested"
+            );
+            return Err(TproxyError::fallback(
+                TproxyErrorKind::OpenMiningChannelError,
+            ));
+        }
+
         self.upstream_max_targets.insert(
             self.upstream_max_target_key(m.channel_id),
             UpstreamMaxTarget::new(max_target),
@@ -153,8 +191,6 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                 "Received: {:?}, user_identity: {}, nominal_hashrate: {}",
                 m, user_identity, nominal_hashrate
             );
-
-            let full_extranonce_size = m.extranonce_size as usize + m.extranonce_prefix.len();
 
             self.group_channels.with_mut_or_insert_with(
                 m.group_channel_id,
@@ -187,27 +223,13 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                 // Resulting layout:
                 //   [ upstream_prefix ][ local_prefix (padding) ][ local_index ][ rollable ]
                 //        upstream              caller                 allocator     miner
-                if (m.extranonce_size as usize)
-                    < AGGREGATED_TPROXY_LOCAL_PREFIX_BYTES as usize + downstream_extranonce_len
-                {
-                    error!(
-                        "Upstream-granted rollable size ({} bytes) is smaller than minimum required ({} bytes) in aggregated mode",
-                        m.extranonce_size,
-                        AGGREGATED_TPROXY_LOCAL_PREFIX_BYTES as usize + downstream_extranonce_len,
-                    );
-                    return Err(TproxyError::fallback(
-                        TproxyErrorKind::OpenMiningChannelError,
-                    ));
-                }
-                let full_extranonce_size =
-                    upstream_prefix_bytes.len() as u8 + m.extranonce_size as u8;
                 let local_index_bytes = bytes_needed(AGGREGATED_TPROXY_MAX_CHANNELS) as usize;
                 let local_prefix_padding_len =
                     (m.extranonce_size as usize) - local_index_bytes - downstream_extranonce_len;
                 let allocator = ExtranonceAllocator::from_upstream_prefix(
                     upstream_prefix_bytes,
                     vec![0u8; local_prefix_padding_len],
-                    full_extranonce_size,
+                    full_extranonce_size as u8,
                     AGGREGATED_TPROXY_MAX_CHANNELS,
                     TPROXY_RANDOM_BYTES,
                     stratum_apps::utils::extranonce_allocator_seed(),
@@ -282,16 +304,6 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                 // If upstream granted more, build a `max_channels = 1`
                 // allocator and absorb the slack as zero-padding so the miner
                 // still rolls exactly `downstream_extranonce_len` bytes.
-                if (m.extranonce_size as usize) < downstream_extranonce_len {
-                    error!(
-                        "Upstream-granted rollable size ({} bytes) is smaller than requested ({} bytes) in non-aggregated mode",
-                        m.extranonce_size, downstream_extranonce_len,
-                    );
-                    return Err(TproxyError::fallback(
-                        TproxyErrorKind::OpenMiningChannelError,
-                    ));
-                }
-
                 let (downstream_prefix, downstream_prefix_bytes_for_success) = if (m.extranonce_size
                     as usize)
                     == downstream_extranonce_len
@@ -319,8 +331,6 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                             TproxyErrorKind::OpenMiningChannelError,
                         ));
                     }
-                    let full_extranonce_size =
-                        upstream_prefix_bytes.len() as u8 + m.extranonce_size as u8;
                     let local_prefix_padding_len = (m.extranonce_size as usize)
                         - local_index_bytes
                         - downstream_extranonce_len;
@@ -336,7 +346,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                     let mut allocator = ExtranonceAllocator::from_upstream_prefix(
                         upstream_prefix_bytes,
                         vec![0u8; local_prefix_padding_len],
-                        full_extranonce_size,
+                        full_extranonce_size as u8,
                         NON_AGGREGATED_TPROXY_MAX_CHANNELS,
                         TPROXY_RANDOM_BYTES,
                         stratum_apps::utils::extranonce_allocator_seed(),
@@ -1688,6 +1698,50 @@ mod tests {
             assert!(!manager.extended_channels.contains_key(&7));
             assert!(!manager.group_channels.contains_key(&100));
             assert!(sv1_server_receiver.try_recv().is_err());
+        }
+    }
+
+    // A grant tProxy can't use makes it fall back with nothing kept for the channel: one longer
+    // with its 4-byte prefix than the longest extranonce, also where the sum would wrap to a size
+    // that fits, and one with fewer rollable bytes than requested.
+    #[tokio::test]
+    async fn unusable_open_success_extranonce_falls_back_and_keeps_no_state() {
+        for mode in [TproxyMode::NonAggregated, TproxyMode::Aggregated] {
+            for extranonce_size in [3, 29, 252, 255, 276, u16::MAX] {
+                let (mut manager, sv1_server_receiver) = channel_manager_with_mode(mode);
+                let request_id = if mode.is_aggregated() {
+                    OWN_CHANNEL_REQUEST_ID
+                } else {
+                    1
+                };
+                let max_target = Target::from_le_bytes([0xff; 32]);
+                manager
+                    .pending_downstream_channels
+                    .insert(request_id, pending_request("miner", 1.0, 4, max_target));
+
+                let error = manager
+                    .handle_open_extended_mining_channel_success(
+                        None,
+                        open_success(request_id, 7, 100, 0xaa, extranonce_size),
+                        None,
+                    )
+                    .await
+                    .unwrap_err();
+
+                assert!(matches!(error.action, Action::Fallback));
+                match error.kind {
+                    TproxyErrorKind::InvalidExtranonceSize {
+                        prefix_len: 4,
+                        rollable_size,
+                    } => assert_eq!(rollable_size, extranonce_size),
+                    TproxyErrorKind::OpenMiningChannelError => assert_eq!(extranonce_size, 3),
+                    kind => panic!("granted {extranonce_size}: {kind:?}"),
+                }
+                assert!(manager.extended_channels.is_empty());
+                assert!(manager.group_channels.is_empty());
+                assert!(manager.upstream_max_targets.is_empty());
+                assert!(sv1_server_receiver.try_recv().is_err());
+            }
         }
     }
 

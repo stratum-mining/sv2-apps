@@ -75,10 +75,10 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
     // - With no downstream waiting for it, the channel is closed and the upstream state goes back
     //   from `Pending` to `NoChannel`.
     // - A channel JDC can't use makes JDC fall back before anything is installed: an extranonce too
-    //   small for JDC's prefix and the rollable bytes it reserves, a target easier than the
-    //   `max_target` JDC asked for, a layout JDC can't build its extranonce allocator from, a full
-    //   extranonce too large for the coinbase scriptSig, or one `ExtendedChannel` refuses, such as
-    //   a target no share can meet.
+    //   small for JDC's prefix and the rollable bytes it reserves, or longer than
+    //   `MAX_EXTRANONCE_LEN` with its prefix, a target easier than the `max_target` JDC asked for,
+    //   a layout JDC can't build its extranonce allocator from, a full extranonce too large for the
+    //   coinbase scriptSig, or one `ExtendedChannel` refuses, such as a target no share can meet.
     // - Otherwise, we configure the extranonce factory, create a new `ExtendedChannel` and
     //   `JobFactory`, and update the upstream state from `Pending` to `Connected`.
     //
@@ -105,8 +105,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         };
 
         let reserved_downstream_rollable = self.reserved_downstream_rollable_extranonce_size;
-        let min_extranonce_size =
-            JDC_LOCAL_PREFIX_BYTES as u16 + reserved_downstream_rollable as u16;
+        let min_extranonce_size = self.upstream_min_extranonce_size();
         if msg.extranonce_size < min_extranonce_size {
             warn!(
                 "Pool granted extranonce_size={} but JDC requires at least {} \
@@ -118,6 +117,19 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                 reserved_downstream_rollable,
             );
             return Err(JDCError::fallback(JDCErrorKind::ExtranonceSizeTooSmall));
+        }
+
+        // Both sizes are the Pool's, so their sum is checked before it is narrowed to the `u8` the
+        // allocator takes.
+        let prefix_len = msg.extranonce_prefix.len();
+        let total_len = prefix_len + msg.extranonce_size as usize;
+        if total_len > MAX_EXTRANONCE_LEN as usize {
+            warn!(
+                prefix_len,
+                extranonce_size = msg.extranonce_size,
+                "Pool granted an extranonce longer than {MAX_EXTRANONCE_LEN} bytes, preparing fallback"
+            );
+            return Err(JDCError::fallback(JDCErrorKind::ExtranonceSizeTooLarge));
         }
 
         let no_downstream_waiting = self
@@ -157,8 +169,6 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
             ));
         }
 
-        let prefix_len = msg.extranonce_prefix.len();
-        let total_len = prefix_len as u16 + msg.extranonce_size;
         debug!(
             prefix_len,
             extranonce_size = msg.extranonce_size,
