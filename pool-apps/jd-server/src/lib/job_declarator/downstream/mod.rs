@@ -376,6 +376,27 @@ impl Downstream {
         }
     }
 
+    /// A [`Downstream`] with nothing waiting and channels nobody is at the other end of, for
+    /// tests that register a client with the job declarator without a connection.
+    #[cfg(test)]
+    pub fn disconnected(downstream_id: DownstreamId) -> Self {
+        Self {
+            negotiated_extensions: SharedLock::new(Vec::new()),
+            pending_declare_mining_jobs: SharedMap::new(),
+            pending_checked_at: SharedLock::new(None),
+            downstream_io: DownstreamIo {
+                to_job_declarator_sender: unbounded().0,
+                from_job_declarator_receiver: unbounded().1,
+                to_downstream_sender: unbounded().0,
+                from_downstream_receiver: unbounded().1,
+            },
+            downstream_id,
+            supported_extensions: Vec::new(),
+            required_extensions: Vec::new(),
+            downstream_cancellation_token: CancellationToken::new(),
+        }
+    }
+
     /// Starts the downstream message loop.
     ///
     /// Performs the initial `SetupConnection` handshake, spawns the pending-jobs janitor, then

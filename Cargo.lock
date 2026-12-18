@@ -2989,6 +2989,7 @@ dependencies = [
  "async-channel 1.9.0",
  "async-trait",
  "hotpath",
+ "rand 0.8.6",
  "serde",
  "stratum-apps",
  "tokio",
