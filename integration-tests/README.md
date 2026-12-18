@@ -14,9 +14,9 @@ other tests in the `tests` folder.
 
 To stand in for a role, use the `mocks` module: a `MockServer` for the role under test to connect
 to, or a `MockClient` that connects to it. A test drives a mock through its methods: it sends
-messages and raw frames, waits for the messages the mock receives, asserts on them, and closes
-connections. A `MockServer` accepts every connection opened to it and addresses each by its
-`ConnectionId`.
+messages and raw frames, waits for the messages the mock receives, asserts on them, closes
+connections and learns why a connection closed. A `MockServer` accepts every connection opened to
+it and addresses each by its `ConnectionId`.
 
 `SetupConnection` is the only exchange a mock performs by itself, when its constructor is given
 one. Every other answer is the test's to send: it waits for a message to arrive on a connection

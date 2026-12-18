@@ -1,12 +1,9 @@
-use super::Connection;
-use crate::{
-    message_aggregator::DEFAULT_TIMEOUT,
-    types::MsgType,
-    utils::{CONNECT_RETRY_INTERVAL, handshake_as_client},
-};
+use super::{CloseReason, Connection};
+use crate::{message_aggregator::DEFAULT_TIMEOUT, types::MsgType, utils::CONNECT_RETRY_INTERVAL};
 use std::{net::SocketAddr, time::Duration};
 use stratum_apps::{
     key_utils::Secp256k1PublicKey,
+    network_helpers::connect_with_noise,
     stratum_core::{
         codec_sv2::SerializedFrame,
         common_messages_sv2::{Protocol, SetupConnectionOwned},
@@ -103,16 +100,17 @@ impl MockClient {
             .unwrap_or_else(|_| panic!("{label}: timeout while connecting"));
         let tasks = CancellationToken::new();
         let guard = tasks.clone().drop_guard();
-        let (frames, sender) = handshake_as_client(stream, authority_public_key, tasks)
+        let (reader, writer) = connect_with_noise(stream, authority_public_key)
             .await
-            .unwrap_or_else(|error| panic!("{label}: the Noise handshake failed: {error}"));
-        let connection = Connection::new(label, sender);
+            .unwrap_or_else(|error| panic!("{label}: the Noise handshake failed: {error}"))
+            .into_split();
+        let (connection, outgoing) = Connection::new(label);
         if let Some(setup_connection) = setup_connection {
             connection.send(setup_connection.message()).await;
         }
         tokio::spawn({
             let connection = connection.clone();
-            async move { connection.capture(frames).await }
+            async move { connection.run(reader, writer, outgoing, tasks).await }
         });
         Self {
             connection,
@@ -172,8 +170,9 @@ impl MockClient {
         self.connection.close();
     }
 
-    /// Waits until the connection is closed, by the server or by [`MockClient::close`].
-    pub async fn wait_for_close(&self) {
-        self.connection.wait_for_close().await;
+    /// Waits until the connection is closed, and returns why it closed. From then on the queue
+    /// receives no further message.
+    pub async fn wait_for_close(&self) -> CloseReason {
+        self.connection.wait_for_close().await
     }
 }

@@ -52,6 +52,8 @@ pub struct NoiseTcpReadHalf {
     reader: OwnedReadHalf,
     decoder: NoiseDecoder,
     state: Option<TransportDecryptState>,
+    // Whether bytes of a frame that isn't complete yet have been read.
+    mid_frame: bool,
 }
 
 /// The writing half of a `NoiseTcpStream`.
@@ -164,6 +166,7 @@ impl NoiseTcpStream {
                 reader,
                 decoder,
                 state: Some(decrypt_state),
+                mid_frame: false,
             },
             writer: NoiseTcpWriteHalf {
                 writer,
@@ -190,7 +193,7 @@ impl NoiseTcpWriteHalf {
         self.writer
             .write_all(buf.as_ref())
             .await
-            .map_err(|_| Error::SocketClosed)?;
+            .map_err(Error::Io)?;
         Ok(())
     }
 
@@ -205,9 +208,11 @@ impl NoiseTcpWriteHalf {
 
         match self.writer.try_write(buf.as_ref()) {
             Ok(n) if n == buf.len() => Ok(true),
-            Ok(_) => Err(Error::SocketClosed),
+            Ok(_) => Err(Error::Io(std::io::Error::other(
+                "the socket took only part of the frame",
+            ))),
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(false),
-            Err(_) => Err(Error::SocketClosed),
+            Err(e) => Err(Error::Io(e)),
         }
     }
 
@@ -215,10 +220,7 @@ impl NoiseTcpWriteHalf {
     ///
     /// Returns an error if the shutdown fails.
     pub async fn shutdown(&mut self) -> Result<(), Error> {
-        self.writer
-            .shutdown()
-            .await
-            .map_err(|_| Error::SocketClosed)
+        self.writer.shutdown().await.map_err(Error::Io)
     }
 }
 
@@ -227,6 +229,11 @@ impl NoiseTcpReadHalf {
     ///
     /// This method blocks until a full frame is read and decoded,
     /// handling `Incomplete` rounds from the codec automatically.
+    ///
+    /// Fails with [`Error::SocketClosed`] once the peer has closed the socket after a whole
+    /// frame, and with [`Error::Io`] if the socket fails or is closed in the middle of a frame.
+    /// A socket reports a failure only once, to the half that meets it first: after a write that
+    /// failed with [`Error::Io`], a read may see nothing but [`Error::SocketClosed`].
     ///
     /// Cancellation-safe: the decoder counts bytes only once a read has returned them, so a
     /// cancelled read leaves nothing behind.
@@ -243,13 +250,14 @@ impl NoiseTcpReadHalf {
                 .reader
                 .read(self.decoder.read_buf())
                 .await
-                .map_err(|_| Error::SocketClosed)?;
+                .map_err(Error::Io)?;
 
             if n == 0 {
-                return Err(Error::SocketClosed);
+                return Err(self.closed());
             }
 
             self.decoder.advance(n)?;
+            self.mid_frame = true;
         }
     }
 
@@ -267,13 +275,27 @@ impl NoiseTcpReadHalf {
         // An incomplete frame always leaves the decoder's read window non-empty, so `Ok(0)`
         // means the peer closed the socket.
         match self.reader.try_read(self.decoder.read_buf()) {
-            Ok(0) => return Err(Error::SocketClosed),
-            Ok(n) => self.decoder.advance(n)?,
+            Ok(0) => return Err(self.closed()),
+            Ok(n) => {
+                self.decoder.advance(n)?;
+                self.mid_frame = true;
+            }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
-            Err(_) => return Err(Error::SocketClosed),
+            Err(e) => return Err(Error::Io(e)),
         }
 
         self.next_frame()
+    }
+
+    // The error for a read of 0 bytes: the peer closed the socket, either after a whole frame or
+    // in the middle of one. The decoder only ever reads the bytes its current frame is missing,
+    // so nothing of a later frame is buffered once a frame is complete.
+    fn closed(&self) -> Error {
+        if self.mid_frame {
+            Error::Io(std::io::ErrorKind::UnexpectedEof.into())
+        } else {
+            Error::SocketClosed
+        }
     }
 
     fn next_frame(&mut self) -> Result<Option<SerializedFrame>, Error> {
@@ -284,6 +306,7 @@ impl NoiseTcpReadHalf {
         match self.decoder.next_transport_frame(state)? {
             Decrypted::Frame(frame, state) => {
                 self.state = Some(state);
+                self.mid_frame = false;
                 Ok(Some(frame))
             }
             Decrypted::Incomplete(state) => {
@@ -300,10 +323,7 @@ async fn send_handshake_frame(
     encoder: &mut NoiseEncoder,
 ) -> Result<(), Error> {
     let buffer = encoder.encode_handshake(frame);
-    writer
-        .write_all(buffer.as_ref())
-        .await
-        .map_err(|_| Error::SocketClosed)?;
+    writer.write_all(buffer.as_ref()).await.map_err(Error::Io)?;
     Ok(())
 }
 
@@ -324,10 +344,7 @@ async fn receive_handshake_frame<R: ExpectsHandshakeMessage>(
                 Err(e) => return Err(Error::CodecError(e)),
             }
 
-            let n = reader
-                .read(decoder.read_buf())
-                .await
-                .map_err(|_| Error::SocketClosed)?;
+            let n = reader.read(decoder.read_buf()).await.map_err(Error::Io)?;
             if n == 0 {
                 return Err(Error::SocketClosed);
             }
@@ -337,4 +354,93 @@ async fn receive_handshake_frame<R: ExpectsHandshakeMessage>(
     tokio::time::timeout(timeout, receive)
         .await
         .map_err(|_| Error::HandshakeTimeout)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::network_helpers::ResponderCredentials;
+    use tokio::net::TcpListener;
+
+    // A throwaway static key and a certificate over it from the development authority, valid
+    // until the year 2106. The initiator below pins that authority.
+    const AUTHORITY_PUBLIC: &str = "9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72";
+    const STATIC_KEY: &str = "2Zdzjqd9c7EB4C9FBuqyDNzErruL4DNrJHoL5jhdE6QVArUTR8";
+    const CERTIFICATE: &str = "11HpWbvGUzBwSTTVZMX6Dc1bVAupxFfvzkFqWfcQzXwVWWeCFQ6rQTDtrNbv4ncSx11gBb1trRbuhuCuXNptqbQBHnyx4VJKULV9e4AWew";
+
+    // Two ends of one connection, past the Noise handshake: the initiator and the responder.
+    async fn connected() -> (NoiseTcpStream, NoiseTcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let accept = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let responder = ResponderCredentials::PreIssued {
+                static_private_key: STATIC_KEY.parse().unwrap(),
+                certificate: CERTIFICATE.parse().unwrap(),
+                authority_public_key: None,
+            }
+            .responder()
+            .await
+            .unwrap();
+            NoiseTcpStream::accept(stream, responder, Duration::from_secs(10))
+                .await
+                .unwrap()
+        };
+        let connect = async {
+            let stream = TcpStream::connect(address).await.unwrap();
+            let authority: Secp256k1PublicKey = AUTHORITY_PUBLIC.parse().unwrap();
+            NoiseTcpStream::connect(stream, Initiator::new(authority.0), Duration::from_secs(10))
+                .await
+                .unwrap()
+        };
+        tokio::join!(connect, accept)
+    }
+
+    // A frame with an empty payload.
+    fn frame() -> SerializedFrame {
+        SerializedFrame::from_bytes(vec![0; 6].into()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_peer_closing_after_a_whole_frame_closed_the_socket() {
+        let (mut peer, mut stream) = connected().await;
+        peer.writer.write_frame(frame()).await.unwrap();
+        drop(peer);
+
+        stream.reader.read_frame().await.unwrap();
+        assert!(matches!(
+            stream.reader.read_frame().await,
+            Err(Error::SocketClosed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_peer_closing_in_the_middle_of_a_frame_is_a_failed_read() {
+        let (mut peer, mut stream) = connected().await;
+        peer.writer.writer.write_all(&[0; 5]).await.unwrap();
+        drop(peer);
+
+        let error = stream.reader.read_frame().await.unwrap_err();
+        assert!(
+            matches!(&error, Error::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof),
+            "{error:?}"
+        );
+    }
+
+    // Only on Linux: whether closing a socket with unread data resets the connection differs
+    // from one system to another.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_reset_connection_is_a_failed_read() {
+        let (mut peer, mut stream) = connected().await;
+        // A socket closed with data it never read, and without shutting down its writing side
+        // first, resets the connection.
+        stream.writer.write_frame(frame()).await.unwrap();
+        peer.reader.reader.peek(&mut [0]).await.unwrap();
+        peer.writer.writer.forget();
+        drop(peer.reader);
+
+        let error = stream.reader.read_frame().await.unwrap_err();
+        assert!(matches!(error, Error::Io(_)), "{error:?}");
+    }
 }
