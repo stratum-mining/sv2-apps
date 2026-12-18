@@ -28,7 +28,9 @@ impl HandleCommonMessagesFromClientOwnedAsync for Downstream {
         &self,
         _client_id: Option<usize>,
     ) -> Result<Vec<u16>, Self::Error> {
-        self.negotiated_extensions.get().map_err(JDCError::shutdown)
+        self.negotiated_extensions
+            .get()
+            .map_err(JDCError::stop_mining)
     }
     // Handles the initial [`SetupConnection`] message from a downstream client.
     //
@@ -74,10 +76,10 @@ impl HandleCommonMessagesFromClientOwnedAsync for Downstream {
                 error_code: ERROR_CODE_SETUP_CONNECTION_UNSUPPORTED_PROTOCOL
                     .to_string()
                     .try_into()
-                    .map_err(JDCError::shutdown)?,
+                    .map_err(JDCError::stop_mining)?,
             };
             let frame = OutboundFrame::from_message(AnyMessageOwned::Common(response.into()))
-                .map_err(JDCError::shutdown)?;
+                .map_err(JDCError::stop_mining)?;
             if let Err(e) = self.downstream_io.downstream_sender.send(frame).await {
                 error!(
                     "Failed to send SetupConnectionError to downstream {}: {e}",
@@ -103,10 +105,10 @@ impl HandleCommonMessagesFromClientOwnedAsync for Downstream {
                 error_code: ERROR_CODE_SETUP_CONNECTION_PROTOCOL_VERSION_MISMATCH
                     .to_string()
                     .try_into()
-                    .map_err(JDCError::shutdown)?,
+                    .map_err(JDCError::stop_mining)?,
             };
             let frame = OutboundFrame::from_message(AnyMessageOwned::Common(response.into()))
-                .map_err(JDCError::shutdown)?;
+                .map_err(JDCError::stop_mining)?;
             if let Err(e) = self.downstream_io.downstream_sender.send(frame).await {
                 error!(
                     "Failed to send SetupConnectionError to downstream {}: {e}",
@@ -127,10 +129,10 @@ impl HandleCommonMessagesFromClientOwnedAsync for Downstream {
                 error_code: ERROR_CODE_SETUP_CONNECTION_UNSUPPORTED_FEATURE_FLAGS
                     .to_string()
                     .try_into()
-                    .map_err(JDCError::shutdown)?,
+                    .map_err(JDCError::stop_mining)?,
             };
             let frame = OutboundFrame::from_message(AnyMessageOwned::Common(response.into()))
-                .map_err(JDCError::shutdown)?;
+                .map_err(JDCError::stop_mining)?;
             if let Err(e) = self.downstream_io.downstream_sender.send(frame).await {
                 error!(
                     "Failed to send SetupConnectionError to downstream {}: {e}",
@@ -157,7 +159,7 @@ impl HandleCommonMessagesFromClientOwnedAsync for Downstream {
                     vendor,
                     hardware_version,
                 ))
-                .map_err(JDCError::shutdown)?;
+                .map_err(JDCError::stop_mining)?;
         }
 
         let response = SetupConnectionSuccess {
@@ -165,7 +167,7 @@ impl HandleCommonMessagesFromClientOwnedAsync for Downstream {
             flags: 0, // !REQUIRES_FIXED_VERSION, !REQUIRES_EXTENDED_CHANNELS
         };
         let frame = OutboundFrame::from_message(AnyMessageOwned::Common(response.into()))
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
 
         if let Err(e) = self.downstream_io.downstream_sender.send(frame).await {
             error!(

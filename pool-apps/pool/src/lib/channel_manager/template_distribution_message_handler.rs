@@ -41,7 +41,7 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
         if msg.future_template {
             self.last_future_template
                 .set(Some(msg.clone()))
-                .map_err(PoolError::shutdown)?;
+                .map_err(PoolError::stop_mining)?;
         }
 
         let mut messages: Vec<RouteMessageTo> = Vec::new();
@@ -65,7 +65,7 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
                     ),
                     None => coinbase_output.clone(),
                 })
-                .map_err(PoolError::shutdown)?;
+                .map_err(PoolError::stop_mining)?;
 
             let requires_standard_jobs = downstream.requires_standard_jobs.load(Ordering::SeqCst);
             let mut downstream_messages = Vec::new();
@@ -78,20 +78,20 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
                             msg.clone(),
                             downstream_coinbase_outputs.clone(),
                         )
-                        .map_err(PoolError::shutdown)?;
+                        .map_err(PoolError::stop_mining)?;
                     let group_job = if msg.future_template {
                         let Some(future_job_id) =
                             group_channel.get_future_job_id_from_template_id(msg.template_id)
                         else {
-                            return Err(PoolError::shutdown(PoolErrorKind::JobNotFound));
+                            return Err(PoolError::stop_mining(PoolErrorKind::JobNotFound));
                         };
                         let Some(future_job) = group_channel.get_future_job(future_job_id) else {
-                            return Err(PoolError::shutdown(PoolErrorKind::JobNotFound));
+                            return Err(PoolError::stop_mining(PoolErrorKind::JobNotFound));
                         };
                         future_job
                     } else {
                         let Some(active_job) = group_channel.get_active_job() else {
-                            return Err(PoolError::shutdown(PoolErrorKind::JobNotFound));
+                            return Err(PoolError::stop_mining(PoolErrorKind::JobNotFound));
                         };
                         active_job
                     };
@@ -109,7 +109,7 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
                     }
                     Ok::<_, Self::Error>(group_job.clone())
                 })
-                .map_err(PoolError::shutdown)??;
+                .map_err(PoolError::stop_mining)??;
 
             // Loop over every standard channel.
             // If REQUIRES_STANDARD_JOBS is not set, we need to call
@@ -122,7 +122,7 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
                         .on_group_channel_job(group_channel_job.clone())
                         .map_err(|e| {
                             tracing::error!("Error while adding group channel job to standard channel with id: {channel_id:?}");
-                            PoolError::shutdown(e)
+                            PoolError::stop_mining(e)
                         })?;
                 } else {
                     standard_channel
@@ -132,7 +132,7 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
                         )
                         .map_err(|e| {
                             tracing::error!("Error while adding template to standard channel");
-                            PoolError::shutdown(e)
+                            PoolError::stop_mining(e)
                         })?;
                     let standard_job = if msg.future_template {
                         let job_id = standard_channel
@@ -163,7 +163,7 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
                     .on_group_channel_job(group_channel_job.clone())
                     .map_err(|e| {
                         tracing::error!("Error while adding group channel job to extended channel with id: {channel_id:?}");
-                        PoolError::shutdown(e)
+                        PoolError::stop_mining(e)
                     })
             })?;
 
@@ -216,10 +216,10 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
         // channel is given a job on `msg.prev_hash`.
         self.extranonce_allocator
             .with(|allocator| allocator.set_prev_hash(msg.prev_hash.clone()))
-            .map_err(PoolError::shutdown)?;
+            .map_err(PoolError::stop_mining)?;
         self.last_new_prev_hash
             .set(Some(msg.clone()))
-            .map_err(PoolError::shutdown)?;
+            .map_err(PoolError::stop_mining)?;
 
         let mut messages: Vec<RouteMessageTo> = vec![];
         self.downstreams.try_for_each(|downstream_id, downstream| {
@@ -241,7 +241,7 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
                         .on_set_new_prev_hash(msg.clone())
                         .map_err(|e| {
                             tracing::error!("Error while adding new prev hash to group channel");
-                            PoolError::shutdown(e)
+                            PoolError::stop_mining(e)
                         })?;
                     // Did SetupConnection have the REQUIRES_STANDARD_JOBS flag set?
                     // If not, and the group channel is not empty, we need to send the
@@ -267,7 +267,7 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
                     }
                     Ok::<(), Self::Error>(())
                 })
-                .map_err(PoolError::shutdown)??;
+                .map_err(PoolError::stop_mining)??;
 
             // Loop over every extended channel and call on_set_new_prev_hash on each
             // extended channel to update the channel state.
@@ -276,7 +276,7 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
                     .on_set_new_prev_hash(msg.clone())
                     .map_err(|e| {
                         tracing::error!("Error while adding new prev hash to extended channel: {channel_id:?} {e:?}");
-                        PoolError::shutdown(e)
+                        PoolError::stop_mining(e)
                     })
             })?;
 
@@ -289,14 +289,14 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
                     .on_set_new_prev_hash(msg.clone())
                     .map_err(|e| {
                         tracing::error!("Error while adding new prev hash to standard channel: {channel_id:?} {e:?}");
-                        PoolError::shutdown(e)
+                        PoolError::stop_mining(e)
                     })?;
                 // Did SetupConnection have the REQUIRES_STANDARD_JOBS flag set?
                 // If yes, we need to send the SetNewPrevHash message to each standard
                 // channel.
                 if requires_standard_jobs {
                     let Some(active_job) = channel.get_active_job() else {
-                        return Err(PoolError::shutdown(PoolErrorKind::JobNotFound));
+                        return Err(PoolError::stop_mining(PoolErrorKind::JobNotFound));
                     };
                     let active_job_id = active_job.get_job_id();
                     downstream_messages.push(

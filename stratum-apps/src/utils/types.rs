@@ -99,4 +99,4 @@ impl From<(DownstreamId, ChannelId)> for VardiffKey {
 /// the implementor can take
 pub trait CanDisconnect {}
 pub trait CanFallback {}
-pub trait CanShutdown {}
+pub trait CanStopMining {}

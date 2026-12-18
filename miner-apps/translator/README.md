@@ -61,7 +61,7 @@ min_individual_miner_hashrate = 10_000_000_000_000.0  # 10 TH/s
 shares_per_minute = 6.0
 enable_vardiff = true  # Set to false when using with Job Declarator Client (JDC)
 
-# Upstream SV2 Connections (supports multiple with failover)
+# Upstream SV2 Connections (supports multiple with failover; with none, tProxy runs without mining)
 [[upstreams]]
 address = "127.0.0.1"
 port = 34254
@@ -105,7 +105,7 @@ All prefix variants preserve the miner's allocated `local_prefix | local_index`;
 does not reset the shared allocator, job history, or keepalive timer.
 
 #### **Protocol Configuration**
-- `max_supported_version`/`min_supported_version`: SV2 protocol version support
+- `max_supported_version`/`min_supported_version`: SV2 protocol version support. Optional: 2, the only version there is
 - `min_extranonce2_size`: Minimum extranonce2 size (affects mining efficiency)
 
 #### **Channel Configuration**
@@ -446,6 +446,26 @@ and the extensions negotiated on the current connection stay in use.
 Fallback is also triggered by an upstream payout that fails verification (see
 [Solo/Donation Payout Verification](#solodonation-payout-verification)) and by a `SetTarget` above
 the allowed `max_target` (see [Difficulty and Targets](#difficulty-and-targets)).
+
+### **Running Without Mining**
+
+tProxy runs until it is told to stop. Only an error at startup ends it before that: a configuration
+that cannot be loaded, or a monitoring address that cannot be bound.
+
+- With no upstream configured, tProxy runs without mining: its SV1 port stays closed and it connects
+  to nothing. The same goes for `verify_payout = true` with no upstream whose `user_identity` holds a
+  payout to verify.
+- Only `downstream_address` and `downstream_port` are required, in the TOML file or as `TPROXY__*`
+  environment variables. The other settings take their defaults when they are left out: no upstream,
+  protocol version 2, `downstream_extranonce2_size = 4`, `aggregate_channels = false`, and in
+  `[downstream_difficulty_config]` a `min_individual_miner_hashrate` of 10 TH/s,
+  `shares_per_minute = 6.0`, `enable_vardiff = true` and `job_keepalive_interval_secs = 60`.
+- An error tProxy cannot go on from, such as an SV1 port that cannot be opened, ends mining on the
+  current upstream connection the way a fallback does. Every SV1 miner is disconnected, the upstream
+  is treated as one that dropped, and tProxy goes through the configured upstreams again. It does
+  so no sooner than 10 seconds after the attempt that ended on the error started.
+- The monitoring API, when an address is configured for it, answers the whole time. While tProxy is
+  not connected to an upstream it reports no channels and no miners, and `/api/v1/state` says why.
 
 ### **Trust Model**
 

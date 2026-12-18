@@ -25,7 +25,7 @@ impl HandleExtensionsFromServerOwnedAsync for ChannelManager {
     ) -> Result<Vec<u16>, Self::Error> {
         self.negotiated_extensions
             .with(|data| data.clone())
-            .map_err(JDCError::shutdown)
+            .map_err(JDCError::stop_mining)
     }
 
     async fn handle_request_extensions_success(
@@ -141,7 +141,7 @@ impl HandleExtensionsFromServerOwnedAsync for ChannelManager {
             let sv2_frame = OutboundFrame::from_message(AnyMessageOwned::Extensions(
                 new_require_extensions.into(),
             ))
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
 
             self.channel_manager_io
                 .upstream_sender

@@ -64,7 +64,7 @@ impl IsServerAsync for Sv1Server {
                         unsupported: request.unknown_extensions().map(String::from).collect(),
                     }
                 })
-                .map_err(TproxyError::shutdown)
+                .map_err(TproxyError::stop_mining)
         })?;
         self.send_response(downstream_id, Response::success(id, result))
             .await
@@ -101,7 +101,7 @@ impl IsServerAsync for Sv1Server {
                     extranonce1: data.extranonce1.clone(),
                     extranonce2_size: data.extranonce2_len,
                 })
-                .map_err(TproxyError::shutdown)
+                .map_err(TproxyError::stop_mining)
         })?;
         self.send_response(downstream_id, Response::success(id, result))
             .await?;
@@ -132,7 +132,7 @@ impl IsServerAsync for Sv1Server {
                         data.sv1_username, data.sv1_worker_name, downstream_id
                     );
                 })
-                .map_err(TproxyError::shutdown)
+                .map_err(TproxyError::stop_mining)
         })?;
         self.send_response(downstream_id, Response::success(id, true))
             .await?;
@@ -179,7 +179,7 @@ impl IsServerAsync for Sv1Server {
             downstream
                 .downstream_data
                 .with(|data| data.supports_set_extranonce = true)
-                .map_err(TproxyError::shutdown)
+                .map_err(TproxyError::stop_mining)
         })?;
         self.send_response(downstream_id, Response::success(id, true))
             .await
@@ -201,7 +201,7 @@ impl IsServerAsync for Sv1Server {
                 downstream
                     .downstream_data
                     .with(|data| data.suggested_difficulty = Some(difficulty))
-                    .map_err(TproxyError::shutdown)
+                    .map_err(TproxyError::stop_mining)
             })?;
         }
         self.send_response(downstream_id, Response::success(id, true))
@@ -245,7 +245,7 @@ impl Sv1Server {
                         None
                     }
                 })
-                .map_err(TproxyError::shutdown)
+                .map_err(TproxyError::stop_mining)
         })
     }
 
@@ -262,7 +262,7 @@ impl Sv1Server {
             downstream
                 .downstream_data
                 .with(|data| data.channel_id)
-                .map_err(TproxyError::shutdown)
+                .map_err(TproxyError::stop_mining)
         })?
         else {
             return Ok(Err(SubmitError::Other));
@@ -346,7 +346,7 @@ impl Sv1Server {
                         job_version: Some(job.version.0),
                     }))
                 })
-                .map_err(TproxyError::shutdown)?
+                .map_err(TproxyError::stop_mining)?
         })
     }
 }

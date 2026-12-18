@@ -25,7 +25,7 @@ impl HandleExtensionsFromClientOwnedAsync for Downstream {
     ) -> Result<Vec<u16>, Self::Error> {
         self.negotiated_extensions
             .get()
-            .map_err(PoolError::shutdown)
+            .map_err(PoolError::stop_mining)
     }
 
     async fn handle_request_extensions(
@@ -81,13 +81,13 @@ impl HandleExtensionsFromClientOwnedAsync for Downstream {
             let error = RequestExtensionsErrorOwned {
                 request_id: msg.request_id,
                 unsupported_extensions: Seq064KOwned::new(unsupported)
-                    .map_err(PoolError::shutdown)?,
+                    .map_err(PoolError::stop_mining)?,
                 required_extensions: Seq064KOwned::new(missing_required.clone())
-                    .map_err(PoolError::shutdown)?,
+                    .map_err(PoolError::stop_mining)?,
             };
 
             let frame = OutboundFrame::from_message(AnyMessageOwned::Extensions(error.into()))
-                .map_err(PoolError::shutdown)?;
+                .map_err(PoolError::stop_mining)?;
             self.downstream_io
                 .downstream_sender
                 .send(frame)
@@ -117,16 +117,16 @@ impl HandleExtensionsFromClientOwnedAsync for Downstream {
             // Store the negotiated extensions in the shared downstream data
             self.negotiated_extensions
                 .set(supported.clone())
-                .map_err(PoolError::shutdown)?;
+                .map_err(PoolError::stop_mining)?;
 
             let success = RequestExtensionsSuccessOwned {
                 request_id: msg.request_id,
                 supported_extensions: Seq064KOwned::new(supported.clone())
-                    .map_err(PoolError::shutdown)?,
+                    .map_err(PoolError::stop_mining)?,
             };
 
             let frame = OutboundFrame::from_message(AnyMessageOwned::Extensions(success.into()))
-                .map_err(PoolError::shutdown)?;
+                .map_err(PoolError::stop_mining)?;
             self.downstream_io
                 .downstream_sender
                 .send(frame)

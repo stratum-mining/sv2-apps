@@ -7,6 +7,7 @@ use async_channel::{Receiver, RecvError, Sender};
 use std::net::IpAddr;
 use std::{collections::VecDeque, future::Future, sync::Arc, time::Instant};
 use stratum_apps::{
+    app_state::{ReasonCode, StopHandle},
     channel_utils::ReceiverCleanup,
     fallback_coordinator::FallbackCoordinator,
     stratum_core::{
@@ -335,7 +336,7 @@ pub struct Downstream {
     pub downstream_id: DownstreamId,
     pub downstream_data: SharedLock<DownstreamData>,
     pub downstream_io: DownstreamIo,
-    /// Per-connection cancellation token (child of the global token).
+    /// Per-connection cancellation token (child of the mining run's stop token).
     /// Cancelled when this downstream's task loop exits, causing
     /// the associated SV1 I/O task to shut down.
     downstream_cancellation_token: CancellationToken,
@@ -358,14 +359,14 @@ impl Downstream {
         &self,
         context: &str,
         e: &TproxyError<error::Downstream>,
-        cancellation_token: &CancellationToken,
+        stop_handle: &StopHandle,
         fallback_token: &CancellationToken,
     ) -> LoopControl {
-        if cancellation_token.is_cancelled() {
+        if stop_handle.is_cancelled() {
             debug!(
                 downstream_id = self.downstream_id,
                 error_kind = ?e.kind,
-                "{context} returned an error after shutdown was requested"
+                "{context} returned an error after it was told to stop"
             );
             return LoopControl::Continue;
         }
@@ -397,13 +398,13 @@ impl Downstream {
                 self.downstream_cancellation_token.cancel();
                 LoopControl::Break
             }
-            Action::Shutdown => {
+            Action::StopMining => {
                 warn!(
                     downstream_id = self.downstream_id,
                     error_kind = ?e.kind,
-                    "{context} requested shutdown; cancelling global token"
+                    "{context} requested to stop mining"
                 );
-                cancellation_token.cancel();
+                stop_handle.fail(ReasonCode::InternalError, &e.kind);
                 LoopControl::Break
             }
             other => {
@@ -466,7 +467,7 @@ impl Downstream {
     /// and proper error reporting.
     pub(super) fn start<F, Fut>(
         self,
-        cancellation_token: CancellationToken,
+        stop_handle: StopHandle,
         fallback_coordinator: FallbackCoordinator,
         task_manager: Arc<TaskManager>,
         on_disconnect: F,
@@ -485,8 +486,8 @@ impl Downstream {
                 // has to be bounded.
                 tokio::select! {
                     biased;
-                    _ = cancellation_token.cancelled() => {
-                        info!("Downstream {downstream_id}: received app shutdown signal");
+                    _ = stop_handle.cancelled() => {
+                        info!("Downstream {downstream_id}: received stop signal");
                         break;
                     }
                     _ = fallback_token.cancelled() => {
@@ -500,7 +501,7 @@ impl Downstream {
                             if let LoopControl::Break = self.handle_error_action(
                                 "Downstream::handle_message_from_downstream",
                                 &e,
-                                &cancellation_token,
+                                &stop_handle,
                                 &fallback_token,
                             ) {
                                 break;
@@ -515,7 +516,7 @@ impl Downstream {
                             if let LoopControl::Break = self.handle_error_action(
                                 "Downstream::handle_message_from_sv1_server",
                                 &e,
-                                &cancellation_token,
+                                &stop_handle,
                                 &fallback_token,
                             ) {
                                 break;
@@ -562,7 +563,7 @@ impl Downstream {
             Sv1ServerEvent::SetDifficulty(difficulty) => {
                 self.downstream_data
                     .with(|data| data.cached_set_difficulty = Some(difficulty))
-                    .map_err(TproxyError::shutdown)?;
+                    .map_err(TproxyError::stop_mining)?;
             }
             Sv1ServerEvent::Notify(notify) => {
                 let ready = self
@@ -575,7 +576,7 @@ impl Downstream {
                             false
                         }
                     })
-                    .map_err(TproxyError::shutdown)?;
+                    .map_err(TproxyError::stop_mining)?;
                 if ready {
                     self.send_job(notify).await?;
                 }
@@ -599,7 +600,7 @@ impl Downstream {
                         // A cached job predates this transition and has not reached the miner.
                         data.cached_notify = None;
                     })
-                    .map_err(TproxyError::shutdown)?;
+                    .map_err(TproxyError::stop_mining)?;
             }
         }
         Ok(())
@@ -634,7 +635,7 @@ impl Downstream {
             .sv1_server_sender
             .send((downstream_id, message))
             .await
-            .map_err(|_| TproxyError::shutdown(TproxyErrorKind::ChannelErrorSender))?;
+            .map_err(|_| TproxyError::stop_mining(TproxyErrorKind::ChannelErrorSender))?;
 
         Ok(())
     }
@@ -651,7 +652,7 @@ impl Downstream {
                 }
                 (true, data.cached_notify.take())
             })
-            .map_err(TproxyError::shutdown)?;
+            .map_err(TproxyError::stop_mining)?;
         if !enable {
             return Ok(());
         }
@@ -660,7 +661,7 @@ impl Downstream {
         }
         self.downstream_data
             .with(|data| data.session_state = Sv1SessionState::Ready)
-            .map_err(TproxyError::shutdown)?;
+            .map_err(TproxyError::stop_mining)?;
         Ok(())
     }
 
@@ -682,7 +683,7 @@ impl Downstream {
                 data.record_job_validation_context(&notify);
                 Some((difficulty, extranonce))
             })
-            .map_err(TproxyError::shutdown)?;
+            .map_err(TproxyError::stop_mining)?;
         let Some((difficulty, extranonce)) = messages else {
             warn!(
                 downstream_id = self.downstream_id,
@@ -1491,7 +1492,7 @@ mod tests {
             CancellationToken::new(),
         );
         downstream.clone().start(
-            CancellationToken::new(),
+            StopHandle::default(),
             FallbackCoordinator::new(),
             Arc::new(TaskManager::new()),
             || async {},

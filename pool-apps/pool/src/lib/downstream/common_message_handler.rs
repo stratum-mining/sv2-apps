@@ -27,7 +27,7 @@ impl HandleCommonMessagesFromClientOwnedAsync for Downstream {
     ) -> Result<Vec<u16>, Self::Error> {
         self.negotiated_extensions
             .get()
-            .map_err(PoolError::shutdown)
+            .map_err(PoolError::stop_mining)
     }
 
     async fn handle_setup_connection(
@@ -55,7 +55,7 @@ impl HandleCommonMessagesFromClientOwnedAsync for Downstream {
                     .expect("error code must be valid string"),
             };
             let frame = OutboundFrame::from_message(AnyMessageOwned::Common(response.into()))
-                .map_err(PoolError::shutdown)?;
+                .map_err(PoolError::stop_mining)?;
             self.downstream_io
                 .downstream_sender
                 .send(frame)
@@ -85,7 +85,7 @@ impl HandleCommonMessagesFromClientOwnedAsync for Downstream {
                     .expect("error code must be valid string"),
             };
             let frame = OutboundFrame::from_message(AnyMessageOwned::Common(response.into()))
-                .map_err(PoolError::shutdown)?;
+                .map_err(PoolError::stop_mining)?;
             self.downstream_io
                 .downstream_sender
                 .send(frame)
@@ -123,7 +123,7 @@ impl HandleCommonMessagesFromClientOwnedAsync for Downstream {
             flags: response_flags,
         };
         let frame = OutboundFrame::from_message(AnyMessageOwned::Common(response.into()))
-            .map_err(PoolError::shutdown)?;
+            .map_err(PoolError::stop_mining)?;
         self.downstream_io
             .downstream_sender
             .send(frame)

@@ -166,7 +166,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
             downstream
                 .negotiated_extensions
                 .get()
-                .map_err(JDCError::shutdown)
+                .map_err(JDCError::stop_mining)
         })
     }
 
@@ -230,7 +230,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
         let last_future_template = self
             .last_future_template
             .get()
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
         let Some(last_future_template) = last_future_template else {
             error!("Missing last_future_template, cannot open channel");
             return Err(JDCError::disconnect(
@@ -239,7 +239,10 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
             ));
         };
 
-        let last_new_prev_hash = self.last_new_prev_hash.get().map_err(JDCError::shutdown)?;
+        let last_new_prev_hash = self
+            .last_new_prev_hash
+            .get()
+            .map_err(JDCError::stop_mining)?;
         let Some(last_new_prev_hash) = last_new_prev_hash else {
             error!("Missing last_new_prev_hash, cannot open channel");
             return Err(JDCError::disconnect(
@@ -251,12 +254,12 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
         let coinbase_outputs = self.coinbase_outputs_for(&last_future_template)?;
         let nominal_hash_rate = msg.nominal_hash_rate;
         let requested_max_target = Target::from_le_bytes(msg.max_target.to_array());
-        let pool_tag_string = self.pool_tag_string.get().map_err(JDCError::shutdown)?;
+        let pool_tag_string = self.pool_tag_string.get().map_err(JDCError::stop_mining)?;
         let messages = self.with_registered_downstream(downstream_id, |downstream| {
             let group_channel_id = downstream
                 .group_channel
                 .with(|channel| channel.get_group_channel_id())
-                .map_err(JDCError::shutdown)?;
+                .map_err(JDCError::stop_mining)?;
 
             let standard_channel_id = downstream
                 .channel_id_factory
@@ -274,13 +277,13 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
             let extranonce_prefix = match self
                 .extranonce_allocator
                 .with(|allocator| allocator.allocate_standard())
-                .map_err(JDCError::shutdown)?
+                .map_err(JDCError::stop_mining)?
             {
                 Ok(prefix) => prefix,
                 Err(e) => {
                     error!(?e, "Failed to get extranonce prefix");
                     let error_code =
-                        extranonce_allocation_error_code(e).map_err(JDCError::shutdown)?;
+                        extranonce_allocation_error_code(e).map_err(JDCError::stop_mining)?;
                     return Ok(vec![(downstream_id, build_error(error_code)).into()]);
                 }
             };
@@ -322,7 +325,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                         .get_extranonce_prefix()
                         .to_vec()
                         .try_into()
-                        .map_err(JDCError::shutdown)?,
+                        .map_err(JDCError::stop_mining)?,
                     group_channel_id,
                 };
 
@@ -340,7 +343,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                     .on_new_template(last_future_template.clone(), coinbase_outputs.clone())
                     .map_err(|e| {
                         error!(?e, "Failed to apply template to standard channel");
-                        JDCError::shutdown(e)
+                        JDCError::stop_mining(e)
                     })?;
 
                 let future_standard_job_id = standard_channel
@@ -371,7 +374,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                     .on_set_new_prev_hash(last_new_prev_hash)
                     .map_err(|e| {
                         error!(?e, "Failed to apply prevhash to standard channel");
-                        JDCError::shutdown(e)
+                        JDCError::stop_mining(e)
                     })?;
                 messages.push(
                     (
@@ -399,10 +402,10 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                         .with(|channel| {
                             channel.add_channel_id(standard_channel_id, extranonce_prefix_size)
                         })
-                        .map_err(JDCError::shutdown)?
+                        .map_err(JDCError::stop_mining)?
                         .map_err(|e| {
                             error!("Failed to add channel id to group channel: {:?}", e);
-                            JDCError::shutdown(e)
+                            JDCError::stop_mining(e)
                         })?;
                 }
             }
@@ -465,14 +468,17 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
         let last_future_template = self
             .last_future_template
             .get()
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
         let Some(last_future_template) = last_future_template else {
             return Err(JDCError::disconnect(
                 JDCErrorKind::FutureTemplateNotPresent,
                 downstream_id,
             ));
         };
-        let last_new_prev_hash = self.last_new_prev_hash.get().map_err(JDCError::shutdown)?;
+        let last_new_prev_hash = self
+            .last_new_prev_hash
+            .get()
+            .map_err(JDCError::stop_mining)?;
         let Some(last_new_prev_hash) = last_new_prev_hash else {
             return Err(JDCError::disconnect(
                 JDCErrorKind::LastNewPrevhashNotFound,
@@ -513,13 +519,13 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                             allocator
                                 .allocate_extended(requested_min_rollable_extranonce_size.into())
                         })
-                        .map_err(JDCError::shutdown)?
+                        .map_err(JDCError::stop_mining)?
                     {
                         Ok(prefix) => Some(prefix),
                         Err(e) => {
                             error!(?e, "Extranonce prefix error");
                             let error_code =
-                                extranonce_allocation_error_code(e).map_err(JDCError::shutdown)?;
+                                extranonce_allocation_error_code(e).map_err(JDCError::stop_mining)?;
                             messages.push((downstream_id, build_error(error_code)).into());
                             None
                         }
@@ -535,9 +541,9 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                                 .map(|channel| channel.get_full_extranonce_size())
                                 .unwrap_or(SOLO_FULL_EXTRANONCE_SIZE as usize)
                         })
-                        .map_err(JDCError::shutdown)?;
+                        .map_err(JDCError::stop_mining)?;
                     let rollable_extranonce_size = full_extranonce_size - extranonce_prefix.len();
-                    let pool_tag_string = self.pool_tag_string.get().map_err(JDCError::shutdown)?;
+                    let pool_tag_string = self.pool_tag_string.get().map_err(JDCError::stop_mining)?;
 
                     let new_extended_channel = match ExtendedChannel::new_for_job_declaration_client(
                         next_extended_channel_id,
@@ -580,7 +586,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                 let group_channel_id = downstream
                     .group_channel
                     .with(|channel| channel.get_group_channel_id())
-                    .map_err(JDCError::shutdown)?;
+                    .map_err(JDCError::stop_mining)?;
                 let open_extended_mining_channel_success = OpenExtendedMiningChannelSuccessOwned {
                     request_id,
                     channel_id: extended_channel_id,
@@ -611,7 +617,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                     .on_new_template(last_future_template.clone(), coinbase_outputs)
                     .map_err(|e| {
                         error!(?e, "Failed to apply template to extended channel");
-                        JDCError::shutdown(e)
+                        JDCError::stop_mining(e)
                     })?;
 
                 let future_extended_job_id = extended_channel
@@ -645,7 +651,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                     .on_set_new_prev_hash(last_new_prev_hash)
                     .map_err(|e| {
                         error!(?e, "Failed to set prevhash on extended channel");
-                        JDCError::shutdown(e)
+                        JDCError::stop_mining(e)
                     })?;
                 messages.push(
                     (
@@ -671,10 +677,10 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                     .with(|channel| {
                         channel.add_channel_id(extended_channel_id, full_extranonce_size)
                     })
-                    .map_err(JDCError::shutdown)?
+                    .map_err(JDCError::stop_mining)?
                     .map_err(|e| {
                         error!("Failed to add channel id to group channel: {:?}", e);
-                        JDCError::shutdown(e)
+                        JDCError::stop_mining(e)
                     })?;
             }
 
@@ -846,7 +852,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                     );
                 }
             })
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
 
         for message in messages {
             // A send can only fail if the receiver side of the channel is closed.
@@ -891,7 +897,11 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
             })
         };
 
-        let Some(prev_hash) = self.last_new_prev_hash.get().map_err(JDCError::shutdown)? else {
+        let Some(prev_hash) = self
+            .last_new_prev_hash
+            .get()
+            .map_err(JDCError::stop_mining)?
+        else {
             warn!("No prev_hash available yet, ignoring share");
             return Err(JDCError::disconnect(
                 JDCErrorKind::LastNewPrevhashNotFound,
@@ -939,7 +949,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                                 version: msg.version,
                                 ntime: msg.ntime,
                                 nonce: msg.nonce,
-                                coinbase_tx: coinbase.try_into().map_err(JDCError::shutdown)?,
+                                coinbase_tx: coinbase.try_into().map_err(JDCError::stop_mining)?,
                             };
                             messages.push(TemplateDistributionOwned::SubmitSolution(solution).into());
                         }
@@ -1002,7 +1012,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                         let mut upstream_message = SubmitSharesExtendedOwned {
                             channel_id: upstream_channel.get_channel_id(),
                             job_id: 0, // set later if known
-                            extranonce: extranonce.to_vec().try_into().map_err(JDCError::shutdown)?,
+                            extranonce: extranonce.to_vec().try_into().map_err(JDCError::stop_mining)?,
                             nonce: msg.nonce,
                             ntime: msg.ntime,
                             // We assign sequence number later, when we validate the share
@@ -1043,7 +1053,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                                                 .get_extranonce_prefix()
                                                 .to_vec()
                                                 .try_into()
-                                                .map_err(JDCError::shutdown)?,
+                                                .map_err(JDCError::stop_mining)?,
                                             ntime: upstream_message.ntime,
                                             nonce: upstream_message.nonce,
                                             version: upstream_message.version,
@@ -1092,7 +1102,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
 
                         Ok(())
                     })
-                    .map_err(JDCError::shutdown)??;
+                    .map_err(JDCError::stop_mining)??;
 
                 Ok(messages)
             });
@@ -1179,7 +1189,11 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
             })
         };
 
-        let Some(prev_hash) = self.last_new_prev_hash.get().map_err(JDCError::shutdown)? else {
+        let Some(prev_hash) = self
+            .last_new_prev_hash
+            .get()
+            .map_err(JDCError::stop_mining)?
+        else {
             warn!("No prev_hash available yet, ignoring share");
             return Err(JDCError::disconnect(
                 JDCErrorKind::LastNewPrevhashNotFound,
@@ -1225,7 +1239,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                                 version: msg.version,
                                 ntime: msg.ntime,
                                 nonce: msg.nonce,
-                                coinbase_tx: coinbase.try_into().map_err(JDCError::shutdown)?,
+                                coinbase_tx: coinbase.try_into().map_err(JDCError::stop_mining)?,
                             };
                             messages.push(TemplateDistributionOwned::SubmitSolution(solution).into());
                         }
@@ -1335,7 +1349,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                                         let push_solution = PushSolutionOwned {
                                             extranonce: channel_extranonce
                                                 .try_into()
-                                                .map_err(JDCError::shutdown)?,
+                                                .map_err(JDCError::stop_mining)?,
                                             ntime: upstream_message.ntime,
                                             nonce: upstream_message.nonce,
                                             version: upstream_message.version,
@@ -1387,7 +1401,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
 
                         Ok(())
                     })
-                    .map_err(JDCError::shutdown)??;
+                    .map_err(JDCError::stop_mining)??;
 
                 Ok(messages)
             });

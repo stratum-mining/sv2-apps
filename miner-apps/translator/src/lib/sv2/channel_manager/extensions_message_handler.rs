@@ -25,7 +25,7 @@ impl HandleExtensionsFromServerOwnedAsync for ChannelManager {
     ) -> Result<Vec<u16>, Self::Error> {
         self.negotiated_extensions
             .get()
-            .map_err(TproxyError::shutdown)
+            .map_err(TproxyError::stop_mining)
     }
 
     async fn handle_request_extensions_success(
@@ -59,7 +59,7 @@ impl HandleExtensionsFromServerOwnedAsync for ChannelManager {
         // Store the negotiated extensions in the shared channel manager data
         self.negotiated_extensions
             .set(supported)
-            .map_err(TproxyError::shutdown)?;
+            .map_err(TproxyError::stop_mining)?;
 
         info!("Successfully negotiated extensions");
 
@@ -138,7 +138,7 @@ impl HandleExtensionsFromServerOwnedAsync for ChannelManager {
             let sv2_frame = OutboundFrame::from_message(AnyMessageOwned::Extensions(
                 new_require_extensions.into(),
             ))
-            .map_err(TproxyError::shutdown)?;
+            .map_err(TproxyError::stop_mining)?;
 
             self.channel_manager_io
                 .upstream_sender

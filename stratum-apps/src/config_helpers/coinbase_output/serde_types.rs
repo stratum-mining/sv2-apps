@@ -5,6 +5,7 @@ use miniscript::bitcoin::{
 };
 
 use super::Error;
+use serde::Deserialize as _;
 
 #[derive(serde::Deserialize)]
 pub(super) struct LegacyCoinbaseOutput {
@@ -132,4 +133,23 @@ impl TryFrom<SerdeCoinbaseOutput> for super::CoinbaseRewardScript {
             SerdeCoinbaseOutputInner::Descriptor(ref s) => Self::from_descriptor(s),
         }
     }
+}
+
+/// Deserialize a payout script that may be left out of a configuration. An empty string counts as
+/// left out too, for a host that keeps the key in its file while there is no script to put in it.
+///
+/// Use as `#[serde(default, deserialize_with = "opt_reward_script_from_toml")]`.
+pub fn opt_reward_script_from_toml<'de, D>(
+    deserializer: D,
+) -> Result<Option<super::CoinbaseRewardScript>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let output = SerdeCoinbaseOutput::deserialize(deserializer)?;
+    if matches!(&output.inner, SerdeCoinbaseOutputInner::Descriptor(s) if s.is_empty()) {
+        return Ok(None);
+    }
+    super::CoinbaseRewardScript::try_from(output)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
 }

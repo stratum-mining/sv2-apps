@@ -15,6 +15,7 @@ use stratum_apps::stratum_core::parsers_sv2::AnyMessageOwned;
 
 use async_channel::{Receiver, RecvError, Sender, unbounded};
 use stratum_apps::{
+    app_state::{ReasonCode, StopHandle},
     bitcoin_core_sv2::CancellationToken,
     channel_utils::ReceiverCleanup,
     key_utils::Secp256k1PublicKey,
@@ -90,12 +91,12 @@ impl Sv2Tp {
     fn handle_error_action(
         context: &str,
         e: &JDCError<error::TemplateProvider>,
-        cancellation_token: &CancellationToken,
+        stop_handle: &StopHandle,
     ) -> LoopControl {
-        if cancellation_token.is_cancelled() {
+        if stop_handle.is_cancelled() {
             debug!(
                 error_kind = ?e.kind,
-                "{context} returned an error after shutdown was requested"
+                "{context} returned an error after it was told to stop"
             );
             return LoopControl::Continue;
         }
@@ -108,12 +109,15 @@ impl Sv2Tp {
                 );
                 LoopControl::Continue
             }
-            Action::Shutdown => {
+            Action::StopMining => {
                 warn!(
                     error_kind = ?e.kind,
-                    "{context} requested shutdown"
+                    "{context} requested to close the Template Provider connection"
                 );
-                cancellation_token.cancel();
+                stop_handle.fail(
+                    ReasonCode::TemplateProviderUnreachable,
+                    format_args!("Lost the connection to the Template Provider: {}", e.kind),
+                );
                 LoopControl::Break
             }
             other => {
@@ -133,7 +137,7 @@ impl Sv2Tp {
     /// - Performs Noise handshake
     /// - Spawns IO tasks for inbound/outbound frames
     ///
-    /// Retries up to 3 times before returning [`JDCError::Shutdown`].
+    /// Retries up to 3 times before returning a stop-mining error.
     pub async fn new(
         tp_address: String,
         public_key: Secp256k1PublicKey,
@@ -149,7 +153,7 @@ impl Sv2Tp {
 
             match timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(tp_address.as_str()))
                 .await
-                .map_err(JDCError::shutdown)?
+                .map_err(JDCError::stop_mining)?
             {
                 Ok(stream) => {
                     info!(
@@ -161,8 +165,8 @@ impl Sv2Tp {
                         biased;
 
                          _ = cancellation_token.cancelled() => {
-                            info!("Shutdown received during handshake, dropping connection");
-                            return Err(JDCError::shutdown(JDCErrorKind::CouldNotInitiateSystem));
+                            info!("Stop signal received during handshake, dropping connection");
+                            return Err(JDCError::stop_mining(JDCErrorKind::CouldNotInitiateSystem));
                         }
                         result = connect_with_noise(stream, public_key) => {
                             match result {
@@ -218,7 +222,7 @@ impl Sv2Tp {
         }
 
         error!("Exhausted all connection attempts, shutting down TemplateReceiver");
-        Err(JDCError::shutdown(JDCErrorKind::CouldNotInitiateSystem))
+        Err(JDCError::stop_mining(JDCErrorKind::CouldNotInitiateSystem))
     }
 
     /// Start unified message loop for template receiver.
@@ -233,7 +237,7 @@ impl Sv2Tp {
     pub async fn start(
         mut self,
         socket_address: String,
-        cancellation_token: CancellationToken,
+        stop_handle: StopHandle,
         task_manager: Arc<TaskManager>,
     ) -> JDCResult<(), error::TemplateProvider> {
         info!("Initialized state for starting template receiver");
@@ -254,8 +258,8 @@ impl Sv2Tp {
                 tokio::select! {
                     biased;
 
-                    _ = cancellation_token.cancelled() => {
-                        info!("TemplateReceiver received shutdown signal");
+                    _ = stop_handle.cancelled() => {
+                        info!("TemplateReceiver received stop signal");
                         break;
                     }
                     received = self.sv2_tp_io.tp_receiver.recv() => {
@@ -264,7 +268,7 @@ impl Sv2Tp {
                             if let LoopControl::Break = Self::handle_error_action(
                                 "TemplateReceiver::handle_message_from_template_provider",
                                 &e,
-                                &cancellation_token,
+                                &stop_handle,
                             ) {
                                 break;
                             }
@@ -276,7 +280,7 @@ impl Sv2Tp {
                             if let LoopControl::Break = Self::handle_error_action(
                                 "TemplateReceiver::handle_message_from_channel_manager",
                                 &e,
-                                &cancellation_token,
+                                &stop_handle,
                             ) {
                                 break;
                             }
@@ -292,7 +296,7 @@ impl Sv2Tp {
 
     /// Handle what the `tp_receiver` channel delivered from the template provider.
     ///
-    /// A closed channel is a shutdown error. Frames are routed:
+    /// A closed channel is a stop-mining error. Frames are routed:
     /// - `Common` messages → handled locally
     /// - `TemplateDistribution` messages → forwarded to channel manager
     /// - Unsupported messages → logged and ignored
@@ -300,7 +304,7 @@ impl Sv2Tp {
         &mut self,
         received: Result<InboundFrame, RecvError>,
     ) -> JDCResult<(), error::TemplateProvider> {
-        let mut sv2_frame = received.map_err(JDCError::shutdown)?;
+        let mut sv2_frame = received.map_err(JDCError::stop_mining)?;
 
         debug!("Received SV2 frame from Template provider.");
         let header = sv2_frame.header();
@@ -319,7 +323,7 @@ impl Sv2Tp {
             }
             MessageType::TemplateDistribution => {
                 let message = TemplateDistribution::try_from((message_type, sv2_frame.payload()))
-                    .map_err(JDCError::shutdown)?
+                    .map_err(JDCError::stop_mining)?
                     .into_owned();
                 self.sv2_tp_io
                     .channel_manager_sender
@@ -327,7 +331,7 @@ impl Sv2Tp {
                     .await
                     .map_err(|e| {
                         error!(error=?e, "Failed to send template distribution message to channel manager.");
-                        JDCError::shutdown(JDCErrorKind::ChannelErrorSender)
+                        JDCError::stop_mining(JDCErrorKind::ChannelErrorSender)
                     })?;
             }
             _ => {
@@ -339,19 +343,19 @@ impl Sv2Tp {
 
     /// Handle what the `channel_manager_receiver` channel delivered for the template provider.
     ///
-    /// Forwards outbound frames upstream. A closed channel is a shutdown error.
+    /// Forwards outbound frames upstream. A closed channel is a stop-mining error.
     pub async fn handle_message_from_channel_manager(
         &self,
         received: Result<TemplateDistributionOwned, RecvError>,
     ) -> JDCResult<(), error::TemplateProvider> {
-        let msg = AnyMessageOwned::TemplateDistribution(received.map_err(JDCError::shutdown)?);
+        let msg = AnyMessageOwned::TemplateDistribution(received.map_err(JDCError::stop_mining)?);
         debug!("Forwarding message from channel manager to outbound_tx");
-        let sv2_frame = OutboundFrame::from_message(msg).map_err(JDCError::shutdown)?;
+        let sv2_frame = OutboundFrame::from_message(msg).map_err(JDCError::stop_mining)?;
         self.sv2_tp_io
             .tp_sender
             .send(sv2_frame)
             .await
-            .map_err(|_| JDCError::shutdown(JDCErrorKind::ChannelErrorSender))?;
+            .map_err(|_| JDCError::stop_mining(JDCErrorKind::ChannelErrorSender))?;
 
         Ok(())
     }
@@ -363,24 +367,24 @@ impl Sv2Tp {
     ) -> JDCResult<(), error::TemplateProvider> {
         let socket = resolve_host_port(&addr).await.map_err(|e| {
             error!(%addr, "Failed to resolve template provider address: {e}");
-            JDCError::shutdown(JDCErrorKind::InvalidSocketAddress(addr.clone()))
+            JDCError::stop_mining(JDCErrorKind::InvalidSocketAddress(addr.clone()))
         })?;
 
         info!(%socket, "Building setup connection message for upstream");
         let setup_msg = get_setup_connection_message_tp(socket);
         let frame = OutboundFrame::from_message(Message::Common(setup_msg.into()))
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
 
         info!("Sending setup connection message to upstream");
         self.sv2_tp_io.tp_sender.send(frame).await.map_err(|_| {
             error!("Failed to send setup connection message upstream");
-            JDCError::shutdown(JDCErrorKind::ChannelErrorSender)
+            JDCError::stop_mining(JDCErrorKind::ChannelErrorSender)
         })?;
 
         info!("Waiting for upstream handshake response");
         let mut incoming: InboundFrame = self.sv2_tp_io.tp_receiver.recv().await.map_err(|e| {
             error!(?e, "Upstream connection closed during handshake");
-            JDCError::shutdown(noise_sv2::Error::ExpectedIncomingHandshakeMessage)
+            JDCError::stop_mining(noise_sv2::Error::ExpectedIncomingHandshakeMessage)
         })?;
 
         let header = incoming.header();
@@ -394,7 +398,7 @@ impl Sv2Tp {
                 MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS | MESSAGE_TYPE_SETUP_CONNECTION_ERROR
             )
         {
-            return Err(JDCError::shutdown(JDCErrorKind::UnexpectedMessage(
+            return Err(JDCError::stop_mining(JDCErrorKind::UnexpectedMessage(
                 header.ext_type(),
                 header.msg_type(),
             )));
@@ -513,7 +517,7 @@ mod tests {
         sv2_tp
             .start(
                 "127.0.0.1:1234".to_string(),
-                CancellationToken::new(),
+                StopHandle::default(),
                 Arc::new(TaskManager::new()),
             )
             .await

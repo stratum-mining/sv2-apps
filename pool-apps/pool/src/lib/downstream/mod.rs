@@ -6,6 +6,7 @@ use stratum_apps::stratum_core::parsers_sv2::{AnyMessageOwned, MiningOwned};
 
 use async_channel::{Receiver, RecvError, Sender, unbounded};
 use stratum_apps::{
+    app_state::{ReasonCode, StopHandle},
     bitcoin_core_sv2::CancellationToken,
     channel_utils::ReceiverCleanup,
     config_helpers::CoinbaseRewardScript,
@@ -81,7 +82,7 @@ pub struct Downstream {
     pub supported_extensions: Vec<u16>,
     /// Extensions that the pool requires
     pub required_extensions: Vec<u16>,
-    /// Per-connection cancellation token (child of the global token).
+    /// Per-connection cancellation token (child of the mining run's stop token).
     /// Cancelled when this downstream's message loop exits, causing
     /// the associated I/O tasks to shut down.
     downstream_connection_token: CancellationToken,
@@ -101,19 +102,19 @@ impl Downstream {
                     current.has_same_coinbase_outputs_as(payout_mode, pool_reward_script)
                 })
             })
-            .map_err(PoolError::shutdown)
+            .map_err(PoolError::stop_mining)
     }
 
     fn handle_error_action(
         &self,
         context: &str,
         e: &PoolError<error::Downstream>,
-        cancellation_token: &CancellationToken,
+        stop_handle: &StopHandle,
     ) -> LoopControl {
-        if cancellation_token.is_cancelled() {
+        if stop_handle.is_cancelled() {
             debug!(
                 error_kind = ?e.kind,
-                "{context} returned an error after shutdown was requested"
+                "{context} returned an error after it was told to stop"
             );
             return LoopControl::Continue;
         }
@@ -135,13 +136,13 @@ impl Downstream {
                 self.downstream_connection_token.cancel();
                 LoopControl::Break
             }
-            Action::Shutdown => {
+            Action::StopMining => {
                 warn!(
                     downstream_id = self.downstream_id,
                     error_kind = ?e.kind,
-                    "{context} requested shutdown; cancelling global token"
+                    "{context} requested to stop mining"
                 );
-                cancellation_token.cancel();
+                stop_handle.fail(ReasonCode::InternalError, &e.kind);
                 LoopControl::Break
             }
         }
@@ -247,7 +248,7 @@ impl Downstream {
     /// - Forwards channel manager messages back to the downstream peer.
     pub async fn start(
         mut self,
-        cancellation_token: CancellationToken,
+        stop_handle: StopHandle,
         task_manager: Arc<TaskManager>,
         on_disconnect: impl FnOnce(DownstreamId) + Send + 'static,
     ) {
@@ -262,7 +263,7 @@ impl Downstream {
             _ = self.handle_error_action(
                 "Downstream::setup_connection_with_downstream",
                 &e,
-                &cancellation_token,
+                &stop_handle,
             );
             on_disconnect(self.downstream_id);
             self.downstream_io.close();
@@ -279,8 +280,8 @@ impl Downstream {
                 // returns.
                 tokio::select! {
                     biased;
-                    _ = cancellation_token.cancelled() => {
-                        debug!("Downstream {downstream_id}: received shutdown signal");
+                    _ = stop_handle.cancelled() => {
+                        debug!("Downstream {downstream_id}: received stop signal");
                         break;
                     }
                     received = self.downstream_io.downstream_receiver.recv() => {
@@ -289,7 +290,7 @@ impl Downstream {
                             if let LoopControl::Break = self.handle_error_action(
                                 "Downstream::handle_message_from_downstream",
                                 &e,
-                                &cancellation_token,
+                                &stop_handle,
                             ) {
                                 break;
                             }
@@ -301,7 +302,7 @@ impl Downstream {
                             if let LoopControl::Break = self.handle_error_action(
                                 "Downstream::handle_message_from_channel_manager",
                                 &e,
-                                &cancellation_token,
+                                &stop_handle,
                             ) {
                                 break;
                             }
@@ -366,7 +367,7 @@ impl Downstream {
         };
 
         let message = AnyMessageOwned::Mining(msg);
-        let std_frame = OutboundFrame::from_message(message).map_err(PoolError::shutdown)?;
+        let std_frame = OutboundFrame::from_message(message).map_err(PoolError::stop_mining)?;
 
         self.downstream_io
             .downstream_sender
@@ -396,7 +397,7 @@ impl Downstream {
                 let negotiated_extensions = self
                     .negotiated_extensions
                     .get()
-                    .map_err(PoolError::shutdown)?;
+                    .map_err(PoolError::stop_mining)?;
                 let (any_message, tlv_fields) = parse_message_frame_with_tlvs(
                     header,
                     sv2_frame.payload(),
@@ -422,7 +423,7 @@ impl Downstream {
                     .await
                     .map_err(|e| {
                         error!(?e, "Failed to send mining message to channel manager.");
-                        PoolError::shutdown(e)
+                        PoolError::stop_mining(e)
                     })?;
             }
             MessageType::Extensions => {
@@ -522,11 +523,7 @@ mod tests {
             .await
             .unwrap();
         downstream
-            .start(
-                CancellationToken::new(),
-                Arc::new(TaskManager::new()),
-                |_| {},
-            )
+            .start(StopHandle::default(), Arc::new(TaskManager::new()), |_| {})
             .await;
         downstream_outbox
             .recv()

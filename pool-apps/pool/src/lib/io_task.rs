@@ -34,7 +34,7 @@ pub fn spawn_io_tasks(
                 loop {
                     tokio::select! {
                         _ = cancellation_token.cancelled() => {
-                            trace!("Received shutdown");
+                            trace!("Received stop signal");
                             inbound_tx.close();
                             break;
                         }
@@ -77,7 +77,7 @@ pub fn spawn_io_tasks(
                 loop {
                     tokio::select! {
                         _ = cancellation_token.cancelled() => {
-                            trace!("Received shutdown");
+                            trace!("Received stop signal");
                             outbound_rx.close_and_drain();
                             break;
                         }

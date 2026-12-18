@@ -24,6 +24,7 @@ use std::{
     time::Instant,
 };
 use stratum_apps::{
+    app_state::{ReasonCode, StopHandle},
     bitcoin_core_sv2::CancellationToken,
     config_helpers::CoinbaseRewardScript,
     network_helpers::{ResponderCredentials, accept_noise_connection},
@@ -164,6 +165,7 @@ impl JobDeclarator {
         &self,
         context: &str,
         e: &JDSError<error::JobDeclarator>,
+        stop_handle: &StopHandle,
     ) -> LoopControl {
         match e.action {
             error::Action::Log => {
@@ -179,8 +181,12 @@ impl JobDeclarator {
                 self.cleanup_downstream(downstream_id);
                 LoopControl::Continue
             }
-            error::Action::Shutdown => {
-                warn!(error_kind = ?e.kind, "{context} requested shutdown");
+            error::Action::StopMining => {
+                warn!(error_kind = ?e.kind, "{context} requested to stop mining");
+                stop_handle.fail(
+                    ReasonCode::InternalError,
+                    format_args!("The Job Declaration Server stopped: {:?}", e.kind),
+                );
                 LoopControl::Break
             }
         }
@@ -199,9 +205,8 @@ impl JobDeclarator {
         required_extensions: Vec<u16>,
     ) -> JDSResult<(), error::JobDeclarator> {
         info!("Starting downstream server at {listening_address}");
-        let (static_public_key, certificate) = credentials.check().await.map_err(|e| {
-            JDSError::shutdown(crate::error::JDSErrorKind::InvalidConfig(e.to_string()))
-        })?;
+        let (static_public_key, certificate) =
+            credentials.check().await.map_err(JDSError::stop_mining)?;
         info!(
             static_public_key = %static_public_key,
             not_valid_after = certificate.not_valid_after(),
@@ -213,7 +218,7 @@ impl JobDeclarator {
                 error!(error = ?e, "Failed to bind downstream server at {listening_address}");
                 e
             })
-            .map_err(JDSError::shutdown)?;
+            .map_err(JDSError::stop_mining)?;
 
         let task_manager_clone = task_manager.clone();
         let cancellation_token_clone = cancellation_token.clone();
@@ -248,7 +253,7 @@ impl JobDeclarator {
                                             }
                                         }
                                         _ = cancellation_token_inner.cancelled() => {
-                                            info!("Shutdown received during handshake, dropping connection");
+                                            info!("Stop signal received during handshake, dropping connection");
                                             return;
                                         }
                                     };
@@ -309,10 +314,10 @@ impl JobDeclarator {
     /// The loop multiplexes over:
     /// - Incoming JDP messages from all downstreams.
     /// - Disconnect notifications from individual downstreams.
-    /// - The global cancellation token.
+    /// - The cancellation token, which it cancels itself on an error it cannot go on from.
     pub async fn start(
         mut self,
-        cancellation_token: CancellationToken,
+        stop_handle: StopHandle,
         task_manager: Arc<TaskManager>,
     ) -> JDSResult<(), error::JobDeclarator> {
         task_manager.spawn(async move {
@@ -320,7 +325,7 @@ impl JobDeclarator {
                 // The message arm only receives. The handler runs in the arm's body, where shutdown
                 // cannot stop it, and shutdown is looked at again once it returns.
                 tokio::select! {
-                    _ = cancellation_token.cancelled() => {
+                    _ = stop_handle.cancelled() => {
                         info!("Job Declarator: cancellation token triggered");
                         break;
                     }
@@ -330,6 +335,7 @@ impl JobDeclarator {
                             if let LoopControl::Break = self.handle_error_action(
                                 "JobDeclarator::handle_message_from_downstream",
                                 &e,
+                                &stop_handle,
                             ) {
                                 break;
                             }
@@ -388,7 +394,7 @@ impl JobDeclarator {
         );
     }
 
-    /// Dispatches what the fan-in channel delivered: a single JDP message, or a shutdown error
+    /// Dispatches what the fan-in channel delivered: a single JDP message, or a stop-mining error
     /// once the channel is closed.
     async fn handle_message_from_downstream(
         &mut self,
@@ -398,7 +404,7 @@ impl JobDeclarator {
             Ok(msg) => msg,
             Err(e) => {
                 error!("Error receiving message: {:?}", e);
-                return Err(error::JDSError::shutdown(e));
+                return Err(error::JDSError::stop_mining(e));
             }
         };
         self.message_received_at = received_at;
@@ -755,10 +761,10 @@ mod tests {
             .downstream_client_senders
             .insert(0, client_sender);
 
-        let cancellation_token = CancellationToken::new();
+        let stop_handle = StopHandle::default();
         let task_manager = Arc::new(TaskManager::new());
         jd.clone()
-            .start(cancellation_token.clone(), task_manager.clone())
+            .start(stop_handle.clone(), task_manager.clone())
             .await
             .unwrap();
 
@@ -788,7 +794,7 @@ mod tests {
         })
         .await
         .expect("the loop never took the message off its queue");
-        cancellation_token.cancel();
+        stop_handle.cancel();
         jd.shutdown();
         tokio::time::sleep(Duration::from_millis(100)).await;
 
@@ -806,5 +812,27 @@ mod tests {
             .await
             .expect("the loop did not exit after shutdown");
         assert!(client_inbox.is_empty());
+    }
+
+    // Without the loop nobody answers the clients, so it does not end on an error without ending
+    // what the server is part of.
+    #[tokio::test]
+    async fn the_loop_cancels_its_token_on_an_error_it_cannot_go_on_from() {
+        let jd = new_test_job_declarator(Arc::new(CountingEngine::default())).await;
+        let stop_handle = StopHandle::default();
+        jd.clone()
+            .start(stop_handle.clone(), Arc::new(TaskManager::new()))
+            .await
+            .unwrap();
+
+        // The channel the messages of the clients come from.
+        jd.job_declarator_io.job_declarator_sender.close();
+        tokio::time::timeout(Duration::from_secs(5), stop_handle.cancelled())
+            .await
+            .expect("the loop ended without cancelling its token");
+        assert_eq!(
+            stop_handle.state().current().reason,
+            Some(ReasonCode::InternalError)
+        );
     }
 }

@@ -39,12 +39,10 @@ use stratum_apps::{
         parsers_sv2::ParserError,
     },
     utils::types::{
-        CanDisconnect, CanFallback, CanShutdown, DownstreamId, ExtensionType, MessageType,
+        CanDisconnect, CanFallback, CanStopMining, DownstreamId, ExtensionType, MessageType,
     },
 };
 use tokio::time::error::Elapsed;
-
-use crate::config::ConfigJDCMode;
 
 pub type JDCResult<T, Owner> = Result<T, JDCError<Owner>>;
 
@@ -64,9 +62,6 @@ pub struct Upstream;
 pub struct Downstream;
 
 #[derive(Debug)]
-pub struct JobDeclaratorClient;
-
-#[derive(Debug)]
 pub struct JDCError<Owner> {
     pub kind: JDCErrorKind,
     pub action: Action,
@@ -78,13 +73,10 @@ pub enum Action {
     Log,
     Disconnect(DownstreamId),
     Fallback,
-    Shutdown,
-}
-
-impl Action {
-    pub fn is_shutdown(self) -> bool {
-        matches!(self, Self::Shutdown)
-    }
+    /// Stop every component of the current mining run. The runtime then starts the next run, so
+    /// this ends mining as it stands and not JDC. From the Template Provider it ends the
+    /// connection to it, and the mining run with it.
+    StopMining,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,14 +91,12 @@ impl CanDisconnect for ChannelManager {}
 impl CanFallback for Upstream {}
 impl CanFallback for JobDeclarator {}
 impl CanFallback for ChannelManager {}
-impl CanFallback for JobDeclaratorClient {}
 
-impl CanShutdown for ChannelManager {}
-impl CanShutdown for TemplateProvider {}
-impl CanShutdown for Downstream {}
-impl CanShutdown for Upstream {}
-impl CanShutdown for JobDeclarator {}
-impl CanShutdown for JobDeclaratorClient {}
+impl CanStopMining for ChannelManager {}
+impl CanStopMining for TemplateProvider {}
+impl CanStopMining for Downstream {}
+impl CanStopMining for Upstream {}
+impl CanStopMining for JobDeclarator {}
 
 impl<O> JDCError<O> {
     pub fn log<E: Into<JDCErrorKind>>(kind: E) -> Self {
@@ -146,12 +136,12 @@ where
 
 impl<O> JDCError<O>
 where
-    O: CanShutdown,
+    O: CanStopMining,
 {
-    pub fn shutdown<E: Into<JDCErrorKind>>(kind: E) -> Self {
+    pub fn stop_mining<E: Into<JDCErrorKind>>(kind: E) -> Self {
         Self {
             kind: kind.into(),
-            action: Action::Shutdown,
+            action: Action::StopMining,
             _owner: PhantomData,
         }
     }
@@ -258,8 +248,6 @@ pub enum JDCErrorKind {
     UpstreamNotFound,
     /// Cannot determine Bitcoin data directory
     InvalidBitcoinDataDir,
-    /// No upstream specified for pooled mining
-    NoUpstreamConfig(ConfigJDCMode),
     /// Cannot initialize monitoring tasks
     MonitoringServerError(String),
 }
@@ -395,10 +383,6 @@ impl fmt::Display for JDCErrorKind {
             InvalidBitcoinDataDir => write!(
                 f,
                 "Could not determine Bitcoin data directory. Please set data_dir in config."
-            ),
-            NoUpstreamConfig(mode) => write!(
-                f,
-                "No upstreams configured for {mode:?} mode - at least one upstream is required"
             ),
             MonitoringServerError(e) => write!(f, "Failed to initialize monitoring tasks: `{e:?}`"),
         }

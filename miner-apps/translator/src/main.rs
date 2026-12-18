@@ -49,7 +49,8 @@ async fn inner_main() {
         }
     });
 
-    if translator.start().await.is_err() {
+    if let Err(e) = translator.start().await {
+        tracing::error!("Translator proxy could not start: {e}");
         std::process::exit(1);
     };
 }

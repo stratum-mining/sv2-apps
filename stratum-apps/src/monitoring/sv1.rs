@@ -3,7 +3,8 @@
 //! These types are specific to SV1 protocol client connections.
 //! Used by Translator Proxy (tProxy) that accepts SV1 miner connections.
 
-use std::net::IpAddr;
+use crate::sync::SharedLock;
+use std::{net::IpAddr, sync::Arc};
 
 #[cfg(feature = "asic-rs-telemetry")]
 pub use super::miner_telemetry::{MinerTelemetry, MinerTelemetryStatus};
@@ -70,6 +71,15 @@ pub trait Sv1ClientsMonitoring: Send + Sync {
             total_clients: clients.len(),
             total_hashrate: clients.iter().filter_map(|c| c.hashrate).sum(),
         }
+    }
+}
+
+// An application that outlives its components hands the monitoring server this in place of one of
+// them, and puts the current one in it. While there is none it reports no clients.
+impl<S: Sv1ClientsMonitoring> Sv1ClientsMonitoring for SharedLock<Option<Arc<S>>> {
+    fn get_sv1_clients(&self) -> Vec<Sv1ClientInfo> {
+        let source = self.get().ok().flatten();
+        source.map(|s| s.get_sv1_clients()).unwrap_or_default()
     }
 }
 

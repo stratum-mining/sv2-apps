@@ -70,7 +70,7 @@ brew install capnproto
 The configuration file contains the following information:
 
 1. The downstream socket information, which includes the listening IP address (`downstream_address`) and port (`downstream_port`).
-2. The maximum and minimum protocol versions (`max_supported_version` and `min_supported_version`) with size as (`min_extranonce2_size`)
+2. The maximum and minimum protocol versions (`max_supported_version` and `min_supported_version`). Optional: 2, the only version there is.
 3. The keys JDC presents to downstreams in the Noise handshake, see [Server keys](#server-keys).
 4. The `template_provider_type` section, which determines how the pool obtains block templates. There are two options:
    - `[template_provider_type.Sv2Tp]` - Connects to an SV2 Template Provider, with the following parameters:
@@ -79,8 +79,8 @@ The configuration file contains the following information:
    - `[template_provider_type.BitcoinCoreIpc]` - Connects directly to Bitcoin Core via IPC. The node's major version (30, 31 or 32) is worked out at every connection, and a newer version is refused. A `version` parameter left over from an earlier configuration is ignored. On Bitcoin Core 32, the version is read with the `getnetworkinfo` RPC over IPC, made with an empty user name: a node started with `-rpcwhitelist` has to allow it (`-rpcwhitelist=:getnetworkinfo`), or the connection is refused. It takes the following parameters:
      - `network` - Bitcoin network (mainnet, testnet4, signet, regtest) for determining socket path
      - `data_dir` - (Optional) Custom Bitcoin data directory. Uses OS default if not set. The directory holding `node.sock` must be owned by the Bitcoin Core user and not writable by others; run this app as that user (see [Socket Trust](../../bitcoin-core-sv2/README.md#socket-trust))
-     - `fee_threshold` - Minimum fee threshold to trigger new templates
-     - `min_interval` - Minimum interval between template updates in seconds
+     - `fee_threshold` - (Optional) Minimum fee threshold to trigger new templates, in satoshis. Defaults to 100
+     - `min_interval` - (Optional) Minimum interval between template updates in seconds. Defaults to 5
 
 `public_key` is the authority key your TP prints at startup, for example:
 
@@ -146,6 +146,34 @@ as usual. Shares found on the refused template don't reach the Pool.
 
 JDC still leaves a JDS that keeps refusing: ten declarations in a row refused with
 `stale-chain-tip` or `missing-txs`, with none accepted in between, make it fall back.
+
+### Running Without Mining
+
+JDC runs until it is told to stop. Besides that, only an error in its configuration ends it: one
+that cannot be loaded, server keys that fail their check at startup, a Bitcoin Core data directory
+that cannot be worked out, or a monitoring address that cannot be bound.
+
+- `upstreams` and `coinbase_reward_script` may be left out. JDC is not configured while it has no
+  `coinbase_reward_script`, or while it has no upstream and `mode` is not `SOLOMINING`. It then runs
+  without mining: its downstream port stays closed and it connects to nothing, neither an upstream
+  nor the Template Provider. An empty `coinbase_reward_script` counts as left out.
+- Only what JDC cannot know by itself is required, in the TOML file or as `JDC__*` environment
+  variables: `listening_address`, its keys, and the Template Provider. The other settings take their
+  defaults when they are left out: protocol version 2, no `jdc_signature`,
+  `shares_per_minute = 6.0`, `share_batch_size = 10`, and in
+  `[template_provider_type.BitcoinCoreIpc]` `fee_threshold = 100` and `min_interval = 5`.
+- While the Template Provider cannot be reached, at startup or after it was lost, JDC runs without
+  mining: its downstream port is closed, so that miners can go elsewhere, and it is connected to no
+  upstream. It tries the Template Provider again no sooner than 10 seconds after the last attempt
+  started. Once the Template Provider is back JDC mines again, on the upstream it had: losing the
+  Template Provider does not count against it.
+- Any other error JDC cannot go on from, such as a downstream port that cannot be opened or a custom
+  job that cannot be built, ends mining the way a fallback does. Every downstream is disconnected,
+  the upstream JDC was connected to is treated as one that dropped, and JDC starts mining again, on
+  an upstream or solo. It does so no sooner than 10 seconds after the attempt that ended on the
+  error started.
+- The monitoring API, when an address is configured for it, answers the whole time. While JDC is
+  not mining it reports no channels and no clients, and `/api/v1/state` says why.
 
 ### Miner Telemetry
 

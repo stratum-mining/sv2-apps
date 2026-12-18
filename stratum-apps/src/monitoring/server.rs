@@ -3,8 +3,9 @@
 //! These types are for monitoring the **server** (upstream connection).
 //! An app typically has one server connection with one or more channels.
 
+use crate::sync::SharedLock;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 use utoipa::ToSchema;
 
 /// Information about an extended channel opened with the server
@@ -102,6 +103,20 @@ pub trait ServerMonitoring: Send + Sync {
             extended_channels: server.extended_channels.len(),
             standard_channels: server.standard_channels.len(),
             total_hashrate: server.total_hashrate(),
+        }
+    }
+}
+
+// An application that outlives its components hands the monitoring server this in place of one of
+// them, and puts the current one in it. While there is none it reports no channels.
+impl<S: ServerMonitoring> ServerMonitoring for SharedLock<Option<Arc<S>>> {
+    fn get_server(&self) -> ServerInfo {
+        match self.get().ok().flatten() {
+            Some(source) => source.get_server(),
+            None => ServerInfo {
+                extended_channels: Vec::new(),
+                standard_channels: Vec::new(),
+            },
         }
     }
 }
@@ -240,5 +255,21 @@ mod tests {
         assert_eq!(summary.extended_channels, 2);
         assert_eq!(summary.standard_channels, 1);
         assert_eq!(summary.total_hashrate, 350.0);
+    }
+
+    #[test]
+    fn a_source_that_can_be_replaced_reports_from_the_current_one() {
+        let source: SharedLock<Option<Arc<MockServer>>> = SharedLock::new(None);
+        assert_eq!(source.get_server_summary().total_channels, 0);
+
+        let _ = source.set(Some(Arc::new(MockServer(ServerInfo {
+            extended_channels: vec![create_server_extended_channel_info(1, Some(10.0))],
+            standard_channels: vec![],
+        }))));
+        assert_eq!(source.get_server_summary().total_channels, 1);
+        assert_eq!(source.get_server_summary().total_hashrate, 10.0);
+
+        let _ = source.set(None);
+        assert_eq!(source.get_server_summary().total_channels, 0);
     }
 }

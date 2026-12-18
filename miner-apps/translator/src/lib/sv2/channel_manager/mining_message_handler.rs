@@ -46,7 +46,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
     ) -> Result<Vec<u16>, Self::Error> {
         self.negotiated_extensions
             .get()
-            .map_err(TproxyError::shutdown)
+            .map_err(TproxyError::stop_mining)
     }
 
     async fn handle_open_standard_mining_channel_success(
@@ -259,7 +259,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                 // share rewriting reads `upstream_prefix_len()` from it.
                 self.aggregated_extranonce_allocator
                     .set(Some(allocator))
-                    .map_err(TproxyError::shutdown)?;
+                    .map_err(TproxyError::stop_mining)?;
                 self.aggregated_channel_state
                     .set(AggregatedState::Connected);
 
@@ -303,7 +303,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                     let prefix = ExtranoncePrefix::from_wire(upstream_prefix_bytes.clone())
                         .map_err(|e| {
                             error!("Upstream extranonce prefix rejected by from_wire: {:?}", e);
-                            TproxyError::shutdown(TproxyErrorKind::OpenMiningChannelError)
+                            TproxyError::stop_mining(TproxyErrorKind::OpenMiningChannelError)
                         })?;
                     (prefix, upstream_prefix_bytes)
                 } else {
@@ -392,7 +392,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                         channel_id: m.channel_id,
                         extranonce_prefix: downstream_prefix_bytes_for_success
                             .try_into()
-                            .map_err(TproxyError::shutdown)?,
+                            .map_err(TproxyError::stop_mining)?,
                         extranonce_size: downstream_extranonce_len as u16,
                         target: m.target.clone(),
                         group_channel_id: m.group_channel_id,
@@ -412,7 +412,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                 .await
                 .map_err(|e| {
                     error!("Failed to send OpenExtendedMiningChannelSuccess: {:?}", e);
-                    TproxyError::shutdown(TproxyErrorKind::ChannelErrorSender)
+                    TproxyError::stop_mining(TproxyErrorKind::ChannelErrorSender)
                 })?;
             self.sv1_advertised_extranonce_prefixes.insert(
                 success.channel_id,
@@ -501,7 +501,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                 }
                 _ => false,
             })
-            .map_err(TproxyError::shutdown)?;
+            .map_err(TproxyError::stop_mining)?;
         if closes_idle_channel {
             warn!(
                 channel_id = m.channel_id,
@@ -553,7 +553,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                         channel_id,
                         "Failed to forward upstream CloseChannel to SV1 server: {error:?}"
                     );
-                    TproxyError::shutdown(TproxyErrorKind::ChannelErrorSender)
+                    TproxyError::stop_mining(TproxyErrorKind::ChannelErrorSender)
                 })?;
         }
         self.reopen_idle_channel_without_miners().await?;
@@ -584,7 +584,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                         channel.get_rollable_extranonce_size(),
                     )
                 })
-                .ok_or_else(|| TproxyError::shutdown(TproxyErrorKind::ChannelNotFound))?;
+                .ok_or_else(|| TproxyError::stop_mining(TproxyErrorKind::ChannelNotFound))?;
             if m.channel_id != upstream_channel_id {
                 warn!(
                     channel_id = m.channel_id,
@@ -612,7 +612,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                     allocator
                         .as_mut()
                         .ok_or_else(|| {
-                            TproxyError::shutdown(
+                            TproxyError::stop_mining(
                                 TproxyErrorKind::MissingAggregatedExtranonceAllocator,
                             )
                         })?
@@ -623,7 +623,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                             )
                         })
                 })
-                .map_err(TproxyError::shutdown)??;
+                .map_err(TproxyError::stop_mining)??;
 
             // This sentinel channel stores the upstream wire value directly, so updating its
             // upstream-owned region replaces the whole prefix.
@@ -631,7 +631,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                 .with_mut(&AGGREGATED_CHANNEL_ID, |channel| {
                     channel.set_upstream_extranonce_prefix(&new_upstream_prefix)
                 })
-                .ok_or_else(|| TproxyError::shutdown(TproxyErrorKind::ChannelNotFound))?
+                .ok_or_else(|| TproxyError::stop_mining(TproxyErrorKind::ChannelNotFound))?
                 .map_err(|error| {
                     TproxyError::fallback(TproxyErrorKind::UpstreamExtranoncePrefixUpdateFailed {
                         channel_id: upstream_channel_id,
@@ -655,7 +655,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                         channel
                             .set_upstream_extranonce_prefix(&new_upstream_prefix)
                             .map_err(|error| {
-                                TproxyError::shutdown(
+                                TproxyError::stop_mining(
                                     TproxyErrorKind::UpstreamExtranoncePrefixUpdateFailed {
                                         channel_id,
                                         error,
@@ -1020,7 +1020,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                                     allocator.set_prev_hash(m.prev_hash.clone());
                                 }
                             })
-                            .map_err(TproxyError::shutdown)?;
+                            .map_err(TproxyError::stop_mining)?;
 
                         // update all extended channel states
                         self.extended_channels
@@ -1178,7 +1178,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                 .await
                 .map_err(|e| {
                     error!("Failed to send SetNewPrevHash: {:?}", e);
-                    TproxyError::shutdown(TproxyErrorKind::ChannelErrorSender)
+                    TproxyError::stop_mining(TproxyErrorKind::ChannelErrorSender)
                 })?;
         }
 
@@ -1245,7 +1245,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                         .as_ref()
                         .map(|request| Target::from_le_bytes(request.max_target.to_array()))
                 })
-                .map_err(TproxyError::shutdown)?;
+                .map_err(TproxyError::stop_mining)?;
             match max_target {
                 Some(max_target) if target > max_target => warn!(
                     channel_id = m.channel_id,
@@ -1371,7 +1371,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                 .await
                 .map_err(|e| {
                     error!("Failed to send SetTarget: {:?}", e);
-                    TproxyError::shutdown(TproxyErrorKind::ChannelErrorSender)
+                    TproxyError::stop_mining(TproxyErrorKind::ChannelErrorSender)
                 })?;
         }
 

@@ -73,7 +73,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
             downstream
                 .negotiated_extensions
                 .get()
-                .map_err(PoolError::shutdown)
+                .map_err(PoolError::stop_mining)
         })
     }
 
@@ -94,14 +94,14 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                         group_channel.remove_channel_id(msg.channel_id);
                     }
                 })
-                .map_err(PoolError::shutdown)?;
+                .map_err(PoolError::stop_mining)?;
             downstream.standard_channels.remove(&msg.channel_id);
             downstream.extended_channels.remove(&msg.channel_id);
             if downstream.standard_channels.is_empty() && downstream.extended_channels.is_empty() {
                 downstream
                     .payout_mode
                     .set(None)
-                    .map_err(PoolError::shutdown)?;
+                    .map_err(PoolError::stop_mining)?;
             }
             Ok(())
         })?;
@@ -142,7 +142,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                 let Some(last_future_template) = self
                     .last_future_template
                     .get()
-                    .map_err(PoolError::shutdown)?
+                    .map_err(PoolError::stop_mining)?
                 else {
                     return Err(PoolError::disconnect(
                         PoolErrorKind::FutureTemplateNotPresent,
@@ -151,7 +151,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                 };
 
                 let Some(last_set_new_prev_hash_tdp) =
-                    self.last_new_prev_hash.get().map_err(PoolError::shutdown)?
+                    self.last_new_prev_hash.get().map_err(PoolError::stop_mining)?
                 else {
                     return Err(PoolError::disconnect(
                         PoolErrorKind::LastNewPrevhashNotFound,
@@ -235,13 +235,13 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                 let extranonce_prefix = match self
                     .extranonce_allocator
                     .with(|allocator| allocator.allocate_standard())
-                    .map_err(PoolError::shutdown)?
+                    .map_err(PoolError::stop_mining)?
                 {
                     Ok(prefix) => prefix,
                     Err(e) => {
                         error!(?e, "Failed to get extranonce prefix");
                         let error_code =
-                            extranonce_allocation_error_code(e).map_err(PoolError::shutdown)?;
+                            extranonce_allocation_error_code(e).map_err(PoolError::stop_mining)?;
                         let open_standard_mining_channel_error = OpenMiningChannelErrorOwned {
                             request_id,
                             error_code: error_code
@@ -303,7 +303,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                 let group_channel_id = downstream
                     .group_channel
                     .with(|channel| channel.get_group_channel_id())
-                    .map_err(PoolError::shutdown)?;
+                    .map_err(PoolError::stop_mining)?;
                 let extranonce_prefix_size = standard_channel.get_extranonce_prefix().len();
 
                 let open_standard_mining_channel_success = OpenStandardMiningChannelSuccessOwned {
@@ -335,7 +335,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
 
                 standard_channel
                     .on_new_template(last_future_template, coinbase_outputs)
-                    .map_err(PoolError::shutdown)?;
+                    .map_err(PoolError::stop_mining)?;
                 let future_standard_job_id = standard_channel
                     .get_future_job_id_from_template_id(template_id)
                     .expect("future job id must exist");
@@ -385,7 +385,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                         )
                             .into()]);
                     }
-                    Err(e) => return Err(PoolError::shutdown(e)),
+                    Err(e) => return Err(PoolError::stop_mining(e)),
                 }
 
                 messages.push(
@@ -402,18 +402,18 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                 downstream
                     .payout_mode
                     .set(Some(payout_mode))
-                    .map_err(PoolError::shutdown)?;
+                    .map_err(PoolError::stop_mining)?;
                 if !downstream.requires_standard_jobs.load(Ordering::SeqCst) {
                     downstream
                         .group_channel
                         .with(|channel| channel.add_channel_id(channel_id, extranonce_prefix_size))
-                        .map_err(PoolError::shutdown)?
+                        .map_err(PoolError::stop_mining)?
                         .map_err(|e| {
                             error!("Failed to add channel id to group channel: {:?}", e);
-                            PoolError::shutdown(e)
+                            PoolError::stop_mining(e)
                         })?;
                 }
-                let vardiff = VardiffState::new().map_err(PoolError::shutdown)?;
+                let vardiff = VardiffState::new().map_err(PoolError::stop_mining)?;
                 self.vardiff
                     .insert((downstream_id, channel_id).into(), vardiff);
 
@@ -537,13 +537,13 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                     .with(|allocator| {
                         allocator.allocate_extended(requested_min_rollable_extranonce_size.into())
                     })
-                    .map_err(PoolError::shutdown)?
+                    .map_err(PoolError::stop_mining)?
                 {
                     Ok(prefix) => prefix,
                     Err(e) => {
                         error!(?e, "Failed to get extranonce prefix");
                         let error_code =
-                            extranonce_allocation_error_code(e).map_err(PoolError::shutdown)?;
+                            extranonce_allocation_error_code(e).map_err(PoolError::stop_mining)?;
                         let open_extended_mining_channel_error = OpenMiningChannelErrorOwned {
                             request_id,
                             error_code: error_code
@@ -619,7 +619,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                 let group_channel_id = downstream
                     .group_channel
                     .with(|channel| channel.get_group_channel_id())
-                    .map_err(PoolError::shutdown)?;
+                    .map_err(PoolError::stop_mining)?;
 
                 let open_extended_mining_channel_success = OpenExtendedMiningChannelSuccessOwned {
                     request_id,
@@ -629,7 +629,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                         .get_extranonce_prefix()
                         .to_vec()
                         .try_into()
-                        .map_err(PoolError::shutdown)?,
+                        .map_err(PoolError::stop_mining)?,
                     extranonce_size: extended_channel.get_rollable_extranonce_size(),
                     group_channel_id,
                 }
@@ -646,7 +646,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                 );
 
                 let Some(last_set_new_prev_hash_tdp) =
-                    self.last_new_prev_hash.get().map_err(PoolError::shutdown)?
+                    self.last_new_prev_hash.get().map_err(PoolError::stop_mining)?
                 else {
                     return Err(PoolError::disconnect(
                         PoolErrorKind::LastNewPrevhashNotFound,
@@ -657,7 +657,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                 let Some(last_future_template) = self
                     .last_future_template
                     .get()
-                    .map_err(PoolError::shutdown)?
+                    .map_err(PoolError::stop_mining)?
                 else {
                     return Err(PoolError::disconnect(
                         PoolErrorKind::FutureTemplateNotPresent,
@@ -671,7 +671,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                 if downstream.requires_custom_work.load(Ordering::SeqCst) {
                     extended_channel
                         .on_set_new_prev_hash(last_set_new_prev_hash_tdp)
-                        .map_err(PoolError::shutdown)?;
+                        .map_err(PoolError::stop_mining)?;
                     // if the client does not require custom work, we need to send the
                     // future extended job
                     // and the SetNewPrevHash message
@@ -683,7 +683,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
 
                     extended_channel
                         .on_new_template(last_future_template.clone(), coinbase_outputs)
-                        .map_err(PoolError::shutdown)?;
+                        .map_err(PoolError::stop_mining)?;
 
                     let future_extended_job_id = extended_channel
                         .get_future_job_id_from_template_id(last_future_template.template_id)
@@ -740,7 +740,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                             )
                                 .into()]);
                         }
-                        Err(e) => return Err(PoolError::shutdown(e)),
+                        Err(e) => return Err(PoolError::stop_mining(e)),
                     }
 
                     messages.push(
@@ -755,10 +755,10 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                     downstream
                         .group_channel
                         .with(|channel| channel.add_channel_id(channel_id, full_extranonce_size))
-                        .map_err(PoolError::shutdown)?
+                        .map_err(PoolError::stop_mining)?
                         .map_err(|e| {
                             error!("Failed to add channel id to group channel: {:?}", e);
-                            PoolError::shutdown(e)
+                            PoolError::stop_mining(e)
                         })?;
                 }
 
@@ -768,8 +768,8 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                 downstream
                     .payout_mode
                     .set(Some(payout_mode))
-                    .map_err(PoolError::shutdown)?;
-                let vardiff = VardiffState::new().map_err(PoolError::shutdown)?;
+                    .map_err(PoolError::stop_mining)?;
+                let vardiff = VardiffState::new().map_err(PoolError::stop_mining)?;
                 self.vardiff
                     .insert((downstream_id, channel_id).into(), vardiff);
 
@@ -874,7 +874,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                                                 nonce: msg.nonce,
                                                 coinbase_tx: coinbase
                                                     .try_into()
-                                                    .map_err(PoolError::shutdown)?,
+                                                    .map_err(PoolError::stop_mining)?,
                                             };
                                             messages.push(
                                                 TemplateDistributionOwned::SubmitSolution(solution)
@@ -1052,7 +1052,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                                                 nonce: msg.nonce,
                                                 coinbase_tx: coinbase
                                                     .try_into()
-                                                    .map_err(PoolError::shutdown)?,
+                                                    .map_err(PoolError::stop_mining)?,
                                             };
                                             messages.push(
                                                 TemplateDistributionOwned::SubmitSolution(solution)
@@ -1336,7 +1336,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                 _tlv_fields,
             )
             .await
-            .map_err(|e| PoolError::shutdown(PoolErrorKind::Jds(e.into())))?;
+            .map_err(|e| PoolError::stop_mining(PoolErrorKind::Jds(e.into())))?;
 
         if let SetCustomMiningJobResponse::Error(jds_err) = jds_response {
             let message: RouteMessageTo =
@@ -1355,7 +1355,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
         // only while the active token of that declaration lives.
         self.extranonce_allocator
             .with(|allocator| allocator.set_prev_hash(msg_static.prev_hash.clone()))
-            .map_err(PoolError::shutdown)?;
+            .map_err(PoolError::stop_mining)?;
 
         // Step 2: JDS validated successfully — commit the job to the extended channel.
         let message: RouteMessageTo =

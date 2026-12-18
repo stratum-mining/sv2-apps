@@ -7,6 +7,7 @@ use miniscript::{
 };
 
 pub use errors::Error;
+pub use serde_types::opt_reward_script_from_toml;
 
 /// Coinbase output transaction.
 ///

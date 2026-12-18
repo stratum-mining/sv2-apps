@@ -20,6 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 use stratum_apps::{
+    app_state::{ReasonCode, StopHandle},
     channel_utils::ReceiverCleanup,
     fallback_coordinator::FallbackCoordinator,
     payout::PayoutMode,
@@ -350,7 +351,7 @@ impl ChannelManager {
                     channel_id,
                     "Active downstream channel is missing its SV1 advertised-prefix state"
                 );
-                return Err(TproxyError::shutdown(TproxyErrorKind::ChannelNotFound));
+                return Err(TproxyError::stop_mining(TproxyErrorKind::ChannelNotFound));
             };
             if prefix_changed {
                 self.channel_manager_io
@@ -360,7 +361,7 @@ impl ChannelManager {
                         extranonce_prefix: job_prefix
                             .clone()
                             .try_into()
-                            .map_err(TproxyError::shutdown)?,
+                            .map_err(TproxyError::stop_mining)?,
                     }))
                     .await
                     .map_err(|error| {
@@ -368,7 +369,7 @@ impl ChannelManager {
                             channel_id,
                             "Failed to queue job extranonce prefix for SV1 server: {error:?}"
                         );
-                        TproxyError::shutdown(TproxyErrorKind::ChannelErrorSender)
+                        TproxyError::stop_mining(TproxyErrorKind::ChannelErrorSender)
                     })?;
                 self.sv1_advertised_extranonce_prefixes
                     .insert(channel_id, job_prefix);
@@ -381,7 +382,7 @@ impl ChannelManager {
             .await
             .map_err(|error| {
                 error!("Failed to queue NewExtendedMiningJob for SV1 server: {error:?}");
-                TproxyError::shutdown(TproxyErrorKind::ChannelErrorSender)
+                TproxyError::stop_mining(TproxyErrorKind::ChannelErrorSender)
             })
     }
 
@@ -407,7 +408,7 @@ impl ChannelManager {
             .await
             .map_err(|e| {
                 error!("Failed to send open channel error to SV1Server: {e:?}");
-                TproxyError::shutdown(TproxyErrorKind::ChannelErrorSender)
+                TproxyError::stop_mining(TproxyErrorKind::ChannelErrorSender)
             })
     }
 
@@ -427,13 +428,13 @@ impl ChannelManager {
         &self,
         context: &str,
         e: &TproxyError<error::ChannelManager>,
-        cancellation_token: &CancellationToken,
+        stop_handle: &StopHandle,
         fallback_token: &CancellationToken,
     ) -> LoopControl {
-        if cancellation_token.is_cancelled() {
+        if stop_handle.is_cancelled() {
             debug!(
                 error_kind = ?e.kind,
-                "{context} returned an error after shutdown was requested"
+                "{context} returned an error after it was told to stop"
             );
             return LoopControl::Continue;
         }
@@ -463,12 +464,12 @@ impl ChannelManager {
                 fallback_token.cancel();
                 LoopControl::Break
             }
-            Action::Shutdown => {
+            Action::StopMining => {
                 warn!(
                     error_kind = ?e.kind,
-                    "{context} requested shutdown"
+                    "{context} requested to stop mining"
                 );
-                cancellation_token.cancel();
+                stop_handle.fail(ReasonCode::InternalError, &e.kind);
                 LoopControl::Break
             }
             Action::Disconnect(downstream_id) => {
@@ -556,17 +557,18 @@ impl ChannelManager {
     /// - Messages from upstream SV2 server
     /// - Messages from downstream SV1 server
     ///
-    /// The task continues running until a shutdown signal is received or an
+    /// The task continues running until a stop signal is received or an
     /// unrecoverable error occurs. It ensures proper cleanup of resources
     /// and error reporting.
     ///
     /// # Arguments
-    /// * `cancellation_token` - Global application cancellation token
+    /// * `cancellation_token` - Stops the component: cancelled when the translator shuts down, and
+    ///   by any component that hits an error it cannot go on from
     /// * `fallback_coordinator` - Fallback coordinator
     /// * `task_manager` - Manager for tracking spawned tasks
     pub async fn run_channel_manager_tasks(
         self: Arc<Self>,
-        cancellation_token: CancellationToken,
+        stop_handle: StopHandle,
         fallback_coordinator: FallbackCoordinator,
         task_manager: Arc<TaskManager>,
     ) {
@@ -580,8 +582,8 @@ impl ChannelManager {
                 // has to be bounded.
                 tokio::select! {
                     biased;
-                    _ = cancellation_token.cancelled() => {
-                        info!("ChannelManager: received shutdown signal");
+                    _ = stop_handle.cancelled() => {
+                        info!("ChannelManager: received stop signal");
                         break;
                     }
                     _ = fallback_token.cancelled() => {
@@ -593,7 +595,7 @@ impl ChannelManager {
                             if let LoopControl::Break = self.handle_error_action(
                                 "ChannelManager::handle_message_from_upstream",
                                 &e,
-                                &cancellation_token,
+                                &stop_handle,
                                 &fallback_token,
                             ) {
                                 break;
@@ -605,7 +607,7 @@ impl ChannelManager {
                             if let LoopControl::Break = self.handle_error_action(
                                 "ChannelManager::handle_message_from_sv1_server",
                                 &e,
-                                &cancellation_token,
+                                &stop_handle,
                                 &fallback_token,
                             ) {
                                 break;
@@ -685,7 +687,7 @@ impl ChannelManager {
 
     /// Handles what the `sv1_server_receiver` channel delivered from the downstream SV1 server.
     ///
-    /// A closed channel is a shutdown error. Requests from the SV1 server are primarily:
+    /// A closed channel is a stop-mining error. Requests from the SV1 server are primarily:
     /// - OpenExtendedMiningChannel: Sets up new SV2 channels for downstream connections
     /// - SubmitSharesExtended: Processes share submissions from miners
     ///
@@ -703,7 +705,7 @@ impl ChannelManager {
         self: Arc<Self>,
         received: Result<(MiningOwned, Option<String>), RecvError>,
     ) -> TproxyResult<(), error::ChannelManager> {
-        let (message, sv1_worker_name) = received.map_err(TproxyError::shutdown)?;
+        let (message, sv1_worker_name) = received.map_err(TproxyError::stop_mining)?;
         match message {
             MiningOwned::OpenExtendedMiningChannel(m) => {
                 let mut open_channel_msg = m.clone();
@@ -754,7 +756,7 @@ impl ChannelManager {
                             open_channel_msg.user_identity = user_identity
                                 .as_str()
                                 .try_into()
-                                .map_err(TproxyError::shutdown)?;
+                                .map_err(TproxyError::stop_mining)?;
                         }
                     }
                 }
@@ -789,7 +791,7 @@ impl ChannelManager {
                             aggregated_upstream_user_identity(&user_identity)
                                 .as_str()
                                 .try_into()
-                                .map_err(TproxyError::shutdown)?;
+                                .map_err(TproxyError::stop_mining)?;
                         return self.open_idle_channel(open_channel_msg).await;
                     }
                     self.pending_downstream_channels.insert(
@@ -813,7 +815,7 @@ impl ChannelManager {
                             }
                             opening
                         })
-                        .map_err(TproxyError::shutdown)?;
+                        .map_err(TproxyError::stop_mining)?;
                     if held {
                         return Ok(());
                     }
@@ -837,7 +839,7 @@ impl ChannelManager {
                         .with(|allocator| {
                             allocator.as_ref().map(|a| a.upstream_prefix_len() as usize)
                         })
-                        .map_err(TproxyError::shutdown)?;
+                        .map_err(TproxyError::stop_mining)?;
                     if let (Some(downstream_extranonce_prefix), Some(upstream_prefix_len)) =
                         (downstream_extranonce_prefix, upstream_prefix_len)
                     {
@@ -847,7 +849,9 @@ impl ChannelManager {
                             &downstream_extranonce_prefix[upstream_prefix_len..];
                         let mut new_extranonce = local_prefix_and_index.to_vec();
                         new_extranonce.extend_from_slice(m.extranonce.as_ref());
-                        m.extranonce = new_extranonce.try_into().map_err(TproxyError::shutdown)?;
+                        m.extranonce = new_extranonce
+                            .try_into()
+                            .map_err(TproxyError::stop_mining)?;
                     }
 
                     let upstream_extended_channel_id = self
@@ -930,8 +934,9 @@ impl ChannelManager {
                             {
                                 let mut new_extranonce = local_prefix_and_index;
                                 new_extranonce.extend_from_slice(m.extranonce.as_ref());
-                                m.extranonce =
-                                    new_extranonce.try_into().map_err(TproxyError::shutdown)?;
+                                m.extranonce = new_extranonce
+                                    .try_into()
+                                    .map_err(TproxyError::stop_mining)?;
                             }
                         }
                         Some(Err(ShareValidationError::DoesNotMeetTarget(error_code))) => {
@@ -967,7 +972,7 @@ impl ChannelManager {
                 let contains_type_in_negotiated_extension = self
                     .negotiated_extensions
                     .with(|data| data.contains(&EXTENSION_TYPE_WORKER_HASHRATE_TRACKING))
-                    .map_err(TproxyError::shutdown)?;
+                    .map_err(TproxyError::stop_mining)?;
 
                 let mut sent = false;
                 if contains_type_in_negotiated_extension {
@@ -977,11 +982,13 @@ impl ChannelManager {
                     {
                         let tlv_user_identity =
                             tlv_user_identity_from_sv1_worker_name(sv1_worker_name)
-                                .map_err(TproxyError::shutdown)?;
-                        let tlv = tlv_user_identity.to_tlv().map_err(TproxyError::shutdown)?;
+                                .map_err(TproxyError::stop_mining)?;
+                        let tlv = tlv_user_identity
+                            .to_tlv()
+                            .map_err(TproxyError::stop_mining)?;
                         let tlv_list = TlvList::from_slice(&[tlv]).map_err(|e| {
                             error!("Failed to create TLV list: {:?}", e);
-                            TproxyError::shutdown(e)
+                            TproxyError::stop_mining(e)
                         })?;
                         let frame_bytes = tlv_list
                             .build_frame_bytes_with_tlvs(MiningOwned::SubmitSharesExtended(
@@ -989,13 +996,13 @@ impl ChannelManager {
                             ))
                             .map_err(|e| {
                                 error!("Failed to build frame bytes with TLVs: {:?}", e);
-                                TproxyError::shutdown(e)
+                                TproxyError::stop_mining(e)
                             })?;
                         // The TLV bytes are already framed, so they go out as a raw frame.
                         let sv2_frame =
                             InboundFrame::from_bytes(frame_bytes.into()).map_err(|missing| {
                                 error!("Failed to frame the TLV bytes: {missing}");
-                                TproxyError::shutdown(TproxyErrorKind::UnexpectedMessage(0, 0))
+                                TproxyError::stop_mining(TproxyErrorKind::UnexpectedMessage(0, 0))
                             })?;
                         self.channel_manager_io
                             .upstream_sender
@@ -1015,7 +1022,7 @@ impl ChannelManager {
                 if !sent {
                     let message = MiningOwned::SubmitSharesExtended(m);
                     let sv2_frame = OutboundFrame::from_message(AnyMessageOwned::Mining(message))
-                        .map_err(TproxyError::shutdown)?;
+                        .map_err(TproxyError::stop_mining)?;
                     self.channel_manager_io
                         .upstream_sender
                         .send(sv2_frame)
@@ -1076,7 +1083,7 @@ impl ChannelManager {
                 // Forward UpdateChannel message to upstream
                 let message = MiningOwned::UpdateChannel(m);
                 let sv2_frame = OutboundFrame::from_message(AnyMessageOwned::Mining(message))
-                    .map_err(TproxyError::shutdown)?;
+                    .map_err(TproxyError::stop_mining)?;
 
                 self.channel_manager_io
                     .upstream_sender
@@ -1140,7 +1147,7 @@ impl ChannelManager {
                 if !self.mode.is_aggregated() {
                     let message = MiningOwned::CloseChannel(m);
                     let sv2_frame = OutboundFrame::from_message(AnyMessageOwned::Mining(message))
-                        .map_err(TproxyError::shutdown)?;
+                        .map_err(TproxyError::stop_mining)?;
 
                     self.channel_manager_io
                         .upstream_sender
@@ -1173,7 +1180,7 @@ impl ChannelManager {
 
         let message = MiningOwned::OpenExtendedMiningChannel(request);
         let sv2_frame = OutboundFrame::from_message(AnyMessageOwned::Mining(message))
-            .map_err(TproxyError::shutdown)?;
+            .map_err(TproxyError::stop_mining)?;
         self.channel_manager_io
             .upstream_sender
             .send(sv2_frame)
@@ -1200,7 +1207,7 @@ impl ChannelManager {
                 idle.state = IdleChannelState::Opening(request.request_id);
                 idle.request = Some(request.clone());
             })
-            .map_err(TproxyError::shutdown)?;
+            .map_err(TproxyError::stop_mining)?;
         info!(
             request_id = request.request_id,
             "Requesting tProxy's own channel, held while no miner has one"
@@ -1224,7 +1231,7 @@ impl ChannelManager {
                 request.request_id = self.request_id_factory.fetch_add(1, Ordering::Relaxed);
                 Some(request)
             })
-            .map_err(TproxyError::shutdown)?;
+            .map_err(TproxyError::stop_mining)?;
         match request {
             Some(request) => self.open_idle_channel(request).await,
             None => Ok(()),
@@ -1244,7 +1251,7 @@ impl ChannelManager {
                 }
                 _ => None,
             })
-            .map_err(TproxyError::shutdown)?;
+            .map_err(TproxyError::stop_mining)?;
         let Some(channel_id) = channel_id else {
             return Ok(());
         };
@@ -1257,10 +1264,10 @@ impl ChannelManager {
             reason_code: "downstream connected"
                 .to_string()
                 .try_into()
-                .map_err(TproxyError::shutdown)?,
+                .map_err(TproxyError::stop_mining)?,
         });
         let sv2_frame = OutboundFrame::from_message(AnyMessageOwned::Mining(message))
-            .map_err(TproxyError::shutdown)?;
+            .map_err(TproxyError::stop_mining)?;
         self.channel_manager_io
             .upstream_sender
             .send(sv2_frame)
@@ -1290,7 +1297,7 @@ impl ChannelManager {
                 };
                 std::mem::take(&mut idle.waiting_miner_requests)
             })
-            .map_err(TproxyError::shutdown)?;
+            .map_err(TproxyError::stop_mining)?;
         if self.has_miner_channels() {
             self.close_idle_channel_for_a_miner().await?;
         }
@@ -1315,7 +1322,7 @@ impl ChannelManager {
                 IdleChannelState::Opening(opening) if opening == request_id => idle.request.clone(),
                 _ => None,
             })
-            .map_err(TproxyError::shutdown)
+            .map_err(TproxyError::stop_mining)
     }
 
     /// Whether an upstream message addressed to `channel_id` is for tProxy's own channel in
@@ -1343,7 +1350,7 @@ impl ChannelManager {
                 );
                 open || (idle.closed_channel_id == Some(channel_id) && !miner_channel)
             })
-            .map_err(TproxyError::shutdown)
+            .map_err(TproxyError::stop_mining)
     }
 
     /// Handles a downstream extended channel request in aggregated mode.
@@ -1388,7 +1395,7 @@ impl ChannelManager {
             // set after the shared channel and allocator are installed, and downstream cleanup
             // cannot remove the reserved aggregate channel.
             error!("Aggregated channel state is connected without the shared aggregate channel");
-            return Err(TproxyError::shutdown(TproxyErrorKind::ChannelNotFound));
+            return Err(TproxyError::stop_mining(TproxyErrorKind::ChannelNotFound));
         };
 
         // We already have the unique upstream channel open. Allocate a new
@@ -1408,10 +1415,10 @@ impl ChannelManager {
                     (a.allocate_extended(min_extranonce_size), rollable)
                 })
             })
-            .map_err(TproxyError::shutdown)?;
+            .map_err(TproxyError::stop_mining)?;
         let Some((allocation, rollable_extranonce_size)) = allocation else {
             error!("Aggregated channel is connected without an extranonce allocator");
-            return Err(TproxyError::shutdown(
+            return Err(TproxyError::stop_mining(
                 TproxyErrorKind::OpenMiningChannelError,
             ));
         };
@@ -1463,13 +1470,15 @@ impl ChannelManager {
                         "Aggregated channel holds a target no share can meet: {:?}",
                         e
                     );
-                    TproxyError::shutdown(TproxyErrorKind::OpenMiningChannelError)
+                    TproxyError::stop_mining(TproxyErrorKind::OpenMiningChannelError)
                 })?;
                 let prefix_error = |error| {
-                    TproxyError::shutdown(TproxyErrorKind::UpstreamExtranoncePrefixUpdateFailed {
-                        channel_id: next_channel_id,
-                        error,
-                    })
+                    TproxyError::stop_mining(
+                        TproxyErrorKind::UpstreamExtranoncePrefixUpdateFailed {
+                            channel_id: next_channel_id,
+                            error,
+                        },
+                    )
                 };
                 let replay_error = |error| {
                     error!(
@@ -1477,7 +1486,7 @@ impl ChannelManager {
                         ?error,
                         "Failed to initialize inherited downstream job"
                     );
-                    TproxyError::shutdown(TproxyErrorKind::FailedToProcessNewExtendedMiningJob)
+                    TproxyError::stop_mining(TproxyErrorKind::FailedToProcessNewExtendedMiningJob)
                 };
                 let initial_upstream_prefix = active_job
                     .as_ref()
@@ -1527,7 +1536,7 @@ impl ChannelManager {
                         extranonce_prefix: success_extranonce_prefix
                             .clone()
                             .try_into()
-                            .map_err(TproxyError::shutdown)?,
+                            .map_err(TproxyError::stop_mining)?,
                         group_channel_id: 0, /* use a dummy value, this
                                               * shouldn't
                                               * matter for the Sv1 server */
@@ -1540,7 +1549,7 @@ impl ChannelManager {
                     .await
                     .map_err(|e| {
                         error!("Failed to send open channel message to SV1Server: {:?}", e);
-                        TproxyError::shutdown(TproxyErrorKind::ChannelErrorSender)
+                        TproxyError::stop_mining(TproxyErrorKind::ChannelErrorSender)
                     })?;
                 self.sv1_advertised_extranonce_prefixes
                     .insert(next_channel_id, success_extranonce_prefix);
@@ -2682,7 +2691,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn active_channel_without_advertised_prefix_requests_shutdown() {
+    async fn active_channel_without_advertised_prefix_requests_to_stop_mining() {
         let (upstream_sender, _upstream_receiver) = unbounded();
         let (_upstream_sender, upstream_receiver) = unbounded();
         let (sv1_server_sender, _sv1_server_receiver_for_test) = unbounded();
@@ -2717,7 +2726,7 @@ mod tests {
 
         let error = manager.forward_job_to_sv1_server(job).await.unwrap_err();
 
-        assert!(matches!(error.action, Action::Shutdown));
+        assert!(matches!(error.action, Action::StopMining));
         assert!(matches!(error.kind, TproxyErrorKind::ChannelNotFound));
     }
 
@@ -3276,7 +3285,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn connected_aggregate_without_shared_channel_requests_shutdown() {
+    async fn connected_aggregate_without_shared_channel_requests_to_stop_mining() {
         let (manager, _sv1_server_receiver) = create_connected_aggregated_channel_manager();
         manager.extended_channels.remove(&AGGREGATED_CHANNEL_ID);
 
@@ -3290,7 +3299,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(matches!(error.action, Action::Shutdown));
+        assert!(matches!(error.action, Action::StopMining));
         assert!(matches!(error.kind, TproxyErrorKind::ChannelNotFound));
     }
 
@@ -3732,7 +3741,7 @@ mod tests {
         manager
             .clone()
             .run_channel_manager_tasks(
-                CancellationToken::new(),
+                StopHandle::default(),
                 FallbackCoordinator::new(),
                 Arc::new(TaskManager::new()),
             )
