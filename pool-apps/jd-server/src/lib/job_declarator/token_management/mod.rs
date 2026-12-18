@@ -301,6 +301,12 @@ impl TokenManager {
         spent
     }
 
+    /// How many tokens there are, allocated and active, over all clients.
+    #[cfg(test)]
+    pub fn token_count(&self) -> usize {
+        self.allocated_tokens.len() + self.active_tokens.len()
+    }
+
     /// Removes allocated tokens belonging to a given downstream.
     /// Also removes active tokens that were activated by the same downstream.
     pub fn remove_downstream(&self, downstream_id: DownstreamId) {
