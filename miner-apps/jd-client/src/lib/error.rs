@@ -226,6 +226,8 @@ pub enum JDCErrorKind {
     ExtranonceSizeTooSmall,
     /// An upstream opened a channel with a target easier than the requested `max_target`.
     InitialTargetAboveMaxTarget,
+    /// An upstream sent a `SetTarget` easier than the `max_target` it is bound by.
+    SetTargetAboveMaxTarget,
     ///Channel Errors
     ChannelSv2(ChannelSv2Error),
     /// Invalid unsupported extensions sequence (exceeds maximum length)
@@ -342,6 +344,10 @@ impl fmt::Display for JDCErrorKind {
             InitialTargetAboveMaxTarget => write!(
                 f,
                 "upstream opened a channel with a target easier than the requested max_target"
+            ),
+            SetTargetAboveMaxTarget => write!(
+                f,
+                "upstream sent a SetTarget easier than the max_target it is bound by"
             ),
             ChannelSv2(channel_error) => {
                 write!(f, "Channel error: {channel_error:?}")

@@ -3,7 +3,7 @@ use crate::{
     sv2::channel_manager::{
         AGGREGATED_TPROXY_LOCAL_PREFIX_BYTES, AGGREGATED_TPROXY_MAX_CHANNELS, ChannelManager,
         IdleChannelState, NON_AGGREGATED_TPROXY_MAX_CHANNELS, PendingChannelRequest,
-        TPROXY_RANDOM_BYTES, max_target::UpstreamMaxTarget,
+        TPROXY_RANDOM_BYTES,
     },
     utils::{
         AGGREGATED_CHANNEL_ID, AggregatedState, OWN_CHANNEL_REQUEST_ID,
@@ -32,6 +32,7 @@ use stratum_apps::{
         },
         parsers_sv2::{MiningOwned, Tlv},
     },
+    upstream_channel::UpstreamMaxTarget,
     utils::types::ChannelId,
 };
 use tracing::{debug, error, info, warn};

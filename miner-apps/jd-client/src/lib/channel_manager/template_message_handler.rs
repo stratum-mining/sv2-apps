@@ -725,7 +725,7 @@ mod tests {
             mining_sv2::{
                 CloseChannelOwned, ERROR_CODE_SET_CUSTOM_MINING_JOB_STALE_CHAIN_TIP,
                 SetCustomMiningJobErrorOwned, SetCustomMiningJobOwned,
-                SetCustomMiningJobSuccessOwned,
+                SetCustomMiningJobSuccessOwned, UpdateChannelOwned,
             },
             parsers_sv2::{Mining, TemplateDistributionOwned},
         },
@@ -3420,15 +3420,12 @@ mod tests {
         channels
     }
 
-    // A channel a downstream closes takes what JDC keeps for it with it: the channel, its place in
-    // the downstream's group, its vardiff state and the routing entries of its jobs. The
-    // downstream's other channel keeps all of its own.
-    #[tokio::test]
-    async fn a_closed_channel_takes_what_jdc_keeps_for_it_with_it() {
+    // Registers downstream 1 with the extended channels `channel_ids`, each with a nominal hashrate
+    // of 1 H/s, its vardiff state and the routing entries of two jobs.
+    fn downstream_with_channels(manager: &ChannelManager, channel_ids: &[u32]) -> Downstream {
         use stratum_apps::stratum_core::channels_sv2::{
             VardiffState, server::extended::ExtendedChannel as DownstreamChannel,
         };
-        let (mut manager, _sent_to_pool, _sent_to_jds) = channel_manager().await;
         let mut group_channel = GroupChannel::new_for_job_declaration_client(
             1,
             SOLO_FULL_EXTRANONCE_SIZE as usize,
@@ -3437,13 +3434,13 @@ mod tests {
             "test-jdc".to_string(),
         )
         .unwrap();
-        for channel_id in [5, 6] {
+        for &channel_id in channel_ids {
             group_channel
                 .add_channel_id(channel_id, SOLO_FULL_EXTRANONCE_SIZE as usize)
                 .unwrap();
         }
         let downstream = Downstream::for_test(1, group_channel);
-        for channel_id in [5, 6] {
+        for &channel_id in channel_ids {
             let extranonce_prefix = manager
                 .extranonce_allocator
                 .with(|allocator| allocator.allocate_extended(0))
@@ -3477,6 +3474,16 @@ mod tests {
             }
         }
         manager.downstream.insert(1, downstream.clone());
+        downstream
+    }
+
+    // A channel a downstream closes takes what JDC keeps for it with it: the channel, its place in
+    // the downstream's group, its vardiff state and the routing entries of its jobs. The
+    // downstream's other channel keeps all of its own.
+    #[tokio::test]
+    async fn a_closed_channel_takes_what_jdc_keeps_for_it_with_it() {
+        let (mut manager, _sent_to_pool, _sent_to_jds) = channel_manager().await;
+        let downstream = downstream_with_channels(&manager, &[5, 6]);
 
         close_channel(&mut manager, 1, 5).await;
 
@@ -3489,6 +3496,208 @@ mod tests {
         assert!(!manager.vardiff.contains_key(&(1, 5).into()));
         assert!(manager.vardiff.contains_key(&(1, 6).into()));
         assert_eq!(routed_channels(&manager), vec![6, 6]);
+    }
+
+    // A proxy whose last miner left sets its channel's hashrate to 0. The shares that miner sent
+    // in the current vardiff window don't make vardiff give the channel a hashrate again.
+    #[tokio::test]
+    async fn vardiff_ignores_the_shares_from_before_a_channel_lost_its_hashrate() {
+        use stratum_apps::stratum_core::{
+            channels_sv2::Vardiff, handlers_sv2::HandleMiningMessagesFromClientOwnedAsync,
+        };
+        let (mut manager, _sent_to_pool, _sent_to_jds) = channel_manager().await;
+        let downstream = downstream_with_channels(&manager, &[5]);
+        let vardiff_key = (1, 5).into();
+        manager.vardiff.with_mut(&vardiff_key, |vardiff| {
+            for _ in 0..6 {
+                vardiff.increment_shares_since_last_update();
+            }
+        });
+
+        manager
+            .handle_update_channel(
+                Some(1),
+                UpdateChannelOwned {
+                    channel_id: 5,
+                    nominal_hash_rate: 0.0,
+                    max_target: [0xff; 32].into(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        // Long enough for vardiff to act.
+        manager.vardiff.with_mut(&vardiff_key, |vardiff| {
+            vardiff.set_timestamp_of_last_update(vardiff.last_update_timestamp() - 60);
+        });
+        manager.run_vardiff().await.unwrap();
+
+        let hashrate = downstream
+            .extended_channels
+            .with(&5, |channel| channel.get_nominal_hashrate());
+        assert_eq!(hashrate, Some(0.0));
+    }
+
+    // A channel without hashrate stays at 0 while it sends no share, and its vardiff window starts
+    // over. Shares give it a hashrate again, and an idle channel with hashrate is still lowered.
+    // Each window is long enough for vardiff to act.
+    #[tokio::test]
+    async fn vardiff_leaves_a_channel_without_hashrate_alone_until_it_sends_a_share() {
+        use stratum_apps::stratum_core::channels_sv2::Vardiff;
+        let (manager, _sent_to_pool, _sent_to_jds) = channel_manager().await;
+        let downstream = downstream_with_channels(&manager, &[5]);
+        add_standard_channel(&manager, &downstream, 6);
+        downstream
+            .extended_channels
+            .with_mut(&5, |channel| channel.update_channel(0.0, None).unwrap());
+        downstream
+            .standard_channels
+            .with_mut(&6, |channel| channel.update_channel(0.0, None).unwrap());
+        let window_start = |manager: &ChannelManager, shares: u32| {
+            [5, 6].map(|channel_id| {
+                manager
+                    .vardiff
+                    .with_mut(&(1, channel_id).into(), |vardiff| {
+                        let window_start = vardiff.last_update_timestamp() - 60;
+                        vardiff.set_timestamp_of_last_update(window_start);
+                        for _ in 0..shares {
+                            vardiff.increment_shares_since_last_update();
+                        }
+                        window_start
+                    })
+                    .unwrap()
+            })
+        };
+
+        let window_starts = window_start(&manager, 0);
+        manager.run_vardiff().await.unwrap();
+        for hashrate in hashrates(&downstream) {
+            assert_eq!(hashrate, 0.0);
+        }
+        for (channel_id, window_start) in [5, 6].into_iter().zip(window_starts) {
+            let restarted = manager.vardiff.with(&(1, channel_id).into(), |vardiff| {
+                vardiff.last_update_timestamp() > window_start
+            });
+            assert_eq!(restarted, Some(true));
+        }
+
+        window_start(&manager, 600);
+        manager.run_vardiff().await.unwrap();
+        for hashrate in hashrates(&downstream) {
+            assert!(hashrate > 0.0, "shares must give the channel a hashrate");
+        }
+
+        let raised = hashrates(&downstream);
+        window_start(&manager, 0);
+        manager.run_vardiff().await.unwrap();
+        for (hashrate, raised) in hashrates(&downstream).into_iter().zip(raised) {
+            assert!(
+                hashrate < raised,
+                "an idle channel with hashrate is lowered"
+            );
+        }
+    }
+
+    // Adds the standard channel `channel_id` to `downstream`, downstream 1, with a nominal hashrate
+    // of 1 H/s and its vardiff state.
+    fn add_standard_channel(manager: &ChannelManager, downstream: &Downstream, channel_id: u32) {
+        use stratum_apps::stratum_core::channels_sv2::{
+            VardiffState, server::standard::StandardChannel,
+        };
+        let extranonce_prefix = manager
+            .extranonce_allocator
+            .with(|allocator| allocator.allocate_standard())
+            .unwrap()
+            .unwrap();
+        let channel = StandardChannel::new_for_job_declaration_client(
+            channel_id,
+            "test-user".to_string(),
+            extranonce_prefix,
+            Target::from_le_bytes([0xff; 32]),
+            1.0,
+            1,
+            1.0,
+            None,
+            "test-jdc".to_string(),
+            None,
+        )
+        .unwrap();
+        downstream.standard_channels.insert(channel_id, channel);
+        manager
+            .vardiff
+            .insert((1, channel_id).into(), VardiffState::new().unwrap());
+    }
+
+    // The nominal hashrate of the extended channel 5 and the standard channel 6.
+    fn hashrates(downstream: &Downstream) -> [f32; 2] {
+        [
+            downstream
+                .extended_channels
+                .with(&5, |channel| channel.get_nominal_hashrate()),
+            downstream
+                .standard_channels
+                .with(&6, |channel| channel.get_nominal_hashrate()),
+        ]
+        .map(Option::unwrap)
+    }
+
+    // Vardiff changing its channels' hashrates changes the totals, so the Pool gets them.
+    #[tokio::test]
+    async fn vardiff_tells_the_pool_the_totals_it_changed() {
+        use stratum_apps::{
+            stratum_core::channels_sv2::Vardiff, upstream_channel::UpstreamMaxTarget,
+        };
+        let (manager, pool, _sent_to_jds) = channel_manager().await;
+        manager
+            .upstream_max_target
+            .set(Some(UpstreamMaxTarget::new(Target::from_le_bytes(
+                [0xff; 32],
+            ))))
+            .unwrap();
+        let downstream = downstream_with_channels(&manager, &[5]);
+        add_standard_channel(&manager, &downstream, 6);
+        // Far more shares than 1 H/s finds, in a window long enough for vardiff to act.
+        for channel_id in [5, 6] {
+            manager
+                .vardiff
+                .with_mut(&(1, channel_id).into(), |vardiff| {
+                    for _ in 0..600 {
+                        vardiff.increment_shares_since_last_update();
+                    }
+                    vardiff.set_timestamp_of_last_update(vardiff.last_update_timestamp() - 60);
+                });
+        }
+
+        manager.run_vardiff().await.unwrap();
+
+        let [extended_hashrate, standard_hashrate] = hashrates(&downstream);
+        let hardest_hashrate_target = downstream
+            .extended_channels
+            .with(&5, |channel| *channel.get_hashrate_target())
+            .unwrap()
+            .min(
+                downstream
+                    .standard_channels
+                    .with(&6, |channel| *channel.get_hashrate_target())
+                    .unwrap(),
+            );
+        let updates: Vec<_> = sent_to_pool(&pool)
+            .into_iter()
+            .filter_map(|message| match message {
+                MiningOwned::UpdateChannel(update) => {
+                    Some((update.nominal_hash_rate, update.max_target.to_array()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(extended_hashrate > 1.0 && standard_hashrate > 1.0);
+        assert_eq!(
+            updates,
+            [(
+                extended_hashrate + standard_hashrate,
+                hardest_hashrate_target.to_le_bytes()
+            )]
+        );
     }
 
     // A new chain tip keeps the routing entries of the template it activates and releases those

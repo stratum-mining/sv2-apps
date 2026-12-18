@@ -7,6 +7,7 @@ use stratum_apps::stratum_core::mining_sv2::{
     UpdateChannelErrorOwned,
 };
 
+use std::time::Instant;
 use stratum_apps::{
     stratum_core::{
         bitcoin::Target,
@@ -21,6 +22,7 @@ use stratum_apps::{
         mining_sv2::*,
         parsers_sv2::{AnyMessageOwned, MiningOwned, Tlv},
     },
+    upstream_channel::{MAX_TARGET_GRACE_PERIOD, UpstreamMaxTarget},
     utils::types::OutboundFrame,
 };
 use tracing::{debug, error, info, warn};
@@ -79,8 +81,9 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
     //   `max_target` JDC asked for, a layout JDC can't build its extranonce allocator from, a full
     //   extranonce too large for the coinbase scriptSig, or one `ExtendedChannel` refuses, such as
     //   a target no share can meet.
-    // - Otherwise, we configure the extranonce factory, create a new `ExtendedChannel` and
-    //   `JobFactory`, and update the upstream state from `Pending` to `Connected`.
+    // - Otherwise, we configure the extranonce factory, start tracking the `max_target` the
+    //   channel's `SetTarget` is bound by, create a new `ExtendedChannel` and `JobFactory`, and
+    //   update the upstream state from `Pending` to `Connected`.
     //
     // Once the upstream state transitions to `Connected`, all pending downstream requests are
     // processed, and downstream channels are opened accordingly.
@@ -228,6 +231,10 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         self.extranonce_allocator
             .set(extranonce_allocator)
             .map_err(JDCError::shutdown)?;
+        // Set before the upstream channel: without it, no `UpdateChannel` goes out.
+        self.upstream_max_target
+            .set(Some(UpstreamMaxTarget::new(requested_max_target)))
+            .map_err(JDCError::shutdown)?;
         self.upstream_channel
             .set(Some(extended_channel))
             .map_err(JDCError::shutdown)?;
@@ -342,7 +349,9 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         Err(JDCError::fallback(JDCErrorKind::OpenMiningChannelError))
     }
 
-    // Handles `UpdateChannelError` messages from upstream.
+    // Handles `UpdateChannelError` messages from upstream: takes back the `max_target` change the
+    // upstream refused, as far as it can be told which one (see
+    // `UpstreamMaxTarget::on_update_channel_error`).
     async fn handle_update_channel_error(
         &mut self,
         _server_id: Option<usize>,
@@ -350,7 +359,13 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
         warn!("Received: {}", msg);
-        Ok(())
+        self.upstream_max_target
+            .with(|bound| {
+                if let Some(bound) = bound.as_mut() {
+                    bound.on_update_channel_error(Instant::now(), MAX_TARGET_GRACE_PERIOD);
+                }
+            })
+            .map_err(JDCError::shutdown)
     }
 
     // Handles `CloseChannel` messages from upstream.
@@ -770,7 +785,10 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
 
     // Handles a `SetTarget` message from upstream.
     //
-    // Updates the corresponding upstream channel's target state.
+    // A target easier than the `max_target` the upstream is bound by (see `UpstreamMaxTarget`)
+    // makes JDC fall back before anything changes. Otherwise it updates the upstream channel's
+    // target, gives every downstream channel its target for it (see `set_upstream_target`),
+    // and sends a `SetTarget` to each one whose target changed.
     async fn handle_set_target(
         &mut self,
         _server_id: Option<usize>,
@@ -778,23 +796,79 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
         info!("Received: {}", msg);
+        let target = Target::from_le_bytes(msg.target.to_array());
+        let checked = self
+            .upstream_max_target
+            .with(|bound| {
+                bound.as_mut().map(|bound| {
+                    bound.on_set_target(target, Instant::now(), MAX_TARGET_GRACE_PERIOD)
+                })
+            })
+            .map_err(JDCError::shutdown)?;
+        match checked {
+            // The bound is set together with the upstream channel.
+            None => return Ok(()),
+            Some(Err(violation)) => {
+                warn!(
+                    target = %violation.target,
+                    bound = %violation.bound,
+                    "Upstream SetTarget exceeds the max_target it is bound by, preparing fallback"
+                );
+                return Err(JDCError::fallback(JDCErrorKind::SetTargetAboveMaxTarget));
+            }
+            Some(Ok(())) => {}
+        }
         self.upstream_channel
             .with(|upstream_channel| -> Result<(), Self::Error> {
                 if let Some(upstream) = upstream_channel.as_mut() {
-                    upstream
-                        .set_target(Target::from_le_bytes(
-                            msg.target.clone().as_ref().try_into().unwrap(),
-                        ))
-                        .map_err(|e| {
-                            // an upstream that hands out a target no share can meet is
-                            // misbehaving, so fall back
-                            warn!("Upstream SetTarget rejected: {e:?}");
-                            JDCError::fallback(e)
-                        })?;
+                    upstream.set_target(target).map_err(|e| {
+                        // an upstream that hands out a target no share can meet is
+                        // misbehaving, so fall back
+                        warn!("Upstream SetTarget rejected: {e:?}");
+                        JDCError::fallback(e)
+                    })?;
                 }
                 Ok(())
             })
             .map_err(JDCError::shutdown)??;
+
+        let mut messages: Vec<RouteMessageTo> = Vec::new();
+        let mut push_set_target = |downstream_id, channel_id, target: &Target| {
+            messages.push(
+                (
+                    downstream_id,
+                    MiningOwned::SetTarget(SetTargetOwned {
+                        channel_id,
+                        target: target.to_le_bytes().into(),
+                    }),
+                )
+                    .into(),
+            );
+        };
+        self.downstream.for_each(|downstream_id, downstream| {
+            downstream
+                .standard_channels
+                .for_each_mut(|channel_id, channel| {
+                    if channel.set_upstream_target(Some(target)) {
+                        push_set_target(downstream_id, channel_id, channel.get_target());
+                    }
+                });
+            downstream
+                .extended_channels
+                .for_each_mut(|channel_id, channel| {
+                    if channel.set_upstream_target(Some(target)) {
+                        push_set_target(downstream_id, channel_id, channel.get_target());
+                    }
+                });
+        });
+        for message in messages {
+            // A send can only fail if the receiver side of the channel is closed.
+            // Since this is an unbounded channel, it cannot fail due to capacity
+            // limits (which would only apply to bounded channels).
+            if let Err(e) = message.forward(&self.channel_manager_io).await {
+                tracing::error!("Failed to forward message {e:?}");
+            }
+        }
         Ok(())
     }
 
