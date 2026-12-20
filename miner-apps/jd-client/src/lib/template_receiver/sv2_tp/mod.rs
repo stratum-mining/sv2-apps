@@ -34,7 +34,7 @@ use stratum_apps::{
     },
 };
 use tokio::{net::TcpStream, time::timeout};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, trace, warn};
 
 use crate::{
     error::{self, Action, JDCError, JDCErrorKind, JDCResult, LoopControl},
@@ -102,14 +102,14 @@ impl Sv2Tp {
 
         match e.action {
             Action::Log => {
-                warn!(
+                debug!(
                     error_kind = ?e.kind,
                     "{context} returned a log-only error"
                 );
                 LoopControl::Continue
             }
             Action::Shutdown => {
-                warn!(
+                error!(
                     error_kind = ?e.kind,
                     "{context} requested shutdown"
                 );
@@ -145,29 +145,33 @@ impl Sv2Tp {
         const MAX_RETRIES: usize = 3;
 
         for attempt in 1..=MAX_RETRIES {
-            info!(attempt, MAX_RETRIES, "Connecting to template provider");
+            debug!(
+                attempt,
+                max_retries = MAX_RETRIES,
+                "Connecting to Template Provider"
+            );
 
             match timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(tp_address.as_str()))
                 .await
                 .map_err(JDCError::shutdown)?
             {
                 Ok(stream) => {
-                    info!(
+                    debug!(
                         attempt,
-                        "TCP connection established, starting Noise handshake"
+                        "TCP connection established with Template Provider, starting Noise handshake"
                     );
 
                     tokio::select! {
                         biased;
 
                          _ = cancellation_token.cancelled() => {
-                            info!("Shutdown received during handshake, dropping connection");
+                            debug!("Shutdown signal received during Template Provider handshake, aborting connection");
                             return Err(JDCError::shutdown(JDCErrorKind::CouldNotInitiateSystem));
                         }
                         result = connect_with_noise(stream, public_key) => {
                             match result {
                                 Ok(noise_stream) => {
-                                    info!(attempt, "Noise handshake completed successfully");
+                                    debug!(attempt, "Noise handshake with Template Provider completed successfully");
 
                                     let (noise_stream_reader, noise_stream_writer) =
                                         noise_stream.into_split();
@@ -175,7 +179,7 @@ impl Sv2Tp {
                                     let (inbound_tx, inbound_rx) = unbounded::<InboundFrame>();
                                     let (outbound_tx, outbound_rx) = unbounded::<OutboundFrame>();
 
-                                    info!(attempt, "Spawning IO tasks for template receiver");
+                                    debug!(attempt, "Spawning IO tasks for Template Provider connection");
                                     spawn_io_tasks(
                                         task_manager.clone(),
                                         noise_stream_reader,
@@ -193,21 +197,21 @@ impl Sv2Tp {
                                         tp_sender: outbound_tx,
                                     };
 
-                                    info!(attempt, "TemplateReceiver initialized successfully");
+                                    debug!(attempt, "Connected to Template Provider successfully");
                                     return Ok(Sv2Tp {
                                         sv2_tp_io,
                                         tp_address,
                                     });
                                 }
                                 Err(e) => {
-                                    error!(attempt, error = %e, "Noise handshake failed");
+                                    debug!(attempt, error = %e, "Noise handshake with TP failed");
                                 }
                             }
                         }
                     }
                 }
                 Err(e) => {
-                    warn!(attempt, MAX_RETRIES, error = ?e, "Failed to connect to template provider");
+                    debug!(attempt, max_retries = MAX_RETRIES, error = ?e, "Failed to connect to Template Provider");
                 }
             }
 
@@ -217,7 +221,7 @@ impl Sv2Tp {
             }
         }
 
-        error!("Exhausted all connection attempts, shutting down TemplateReceiver");
+        error!("Exhausted all connection attempts to Template Provider; shutting down");
         Err(JDCError::shutdown(JDCErrorKind::CouldNotInitiateSystem))
     }
 
@@ -236,14 +240,11 @@ impl Sv2Tp {
         cancellation_token: CancellationToken,
         task_manager: Arc<TaskManager>,
     ) -> JDCResult<(), error::TemplateProvider> {
-        info!("Initialized state for starting template receiver");
         if let Err(e) = self.setup_connection(socket_address).await {
-            error!("TemplateReceiver setup connection failed: {e:?}");
             self.sv2_tp_io.close();
             return Err(e);
         }
 
-        info!("Setup Connection done. connection with template receiver is now done");
         task_manager.spawn(async move {
             loop {
                 let mut self_clone_1 = self.clone();
@@ -255,12 +256,11 @@ impl Sv2Tp {
                     biased;
 
                     _ = cancellation_token.cancelled() => {
-                        info!("TemplateReceiver received shutdown signal");
+                        debug!("Template Provider receiver received shutdown signal");
                         break;
                     }
                     received = self.sv2_tp_io.tp_receiver.recv() => {
                         if let Err(e) = self_clone_1.handle_message_from_template_provider(received).await {
-                            error!("TemplateReceiver template provider handler failed: {e:?}");
                             if let LoopControl::Break = Self::handle_error_action(
                                 "TemplateReceiver::handle_message_from_template_provider",
                                 &e,
@@ -272,7 +272,6 @@ impl Sv2Tp {
                     }
                     received = self.sv2_tp_io.channel_manager_receiver.recv() => {
                         if let Err(e) = self_clone_2.handle_message_from_channel_manager(received).await {
-                            error!("TemplateReceiver channel manager handler failed: {e:?}");
                             if let LoopControl::Break = Self::handle_error_action(
                                 "TemplateReceiver::handle_message_from_channel_manager",
                                 &e,
@@ -285,7 +284,7 @@ impl Sv2Tp {
                 }
             }
             self.sv2_tp_io.close();
-            warn!("TemplateReceiver: unified message loop exited.");
+            debug!("Template Provider connection stopped");
         });
         Ok(())
     }
@@ -302,18 +301,12 @@ impl Sv2Tp {
     ) -> JDCResult<(), error::TemplateProvider> {
         let mut sv2_frame = received.map_err(JDCError::shutdown)?;
 
-        debug!("Received SV2 frame from Template provider.");
         let header = sv2_frame.header();
         let message_type = header.msg_type();
         let extension_type = header.ext_type();
 
         match protocol_message_type(extension_type, message_type) {
             MessageType::Common => {
-                info!(
-                    ext_type = ?extension_type,
-                    msg_type = ?message_type,
-                    "Handling common message from Template provider."
-                );
                 self.handle_common_message_frame_from_server(None, header, sv2_frame.payload())
                     .await?;
             }
@@ -326,12 +319,15 @@ impl Sv2Tp {
                     .send(message)
                     .await
                     .map_err(|e| {
-                        error!(error=?e, "Failed to send template distribution message to channel manager.");
+                        debug!(error = ?e, "Failed to forward message (channel closed)");
                         JDCError::shutdown(JDCErrorKind::ChannelErrorSender)
                     })?;
             }
             _ => {
-                warn!("Received unsupported message type from template provider: {message_type}");
+                debug!(
+                    message_type,
+                    extension_type, "Received unsupported message type from Template Provider"
+                );
             }
         }
         Ok(())
@@ -345,7 +341,7 @@ impl Sv2Tp {
         received: Result<TemplateDistributionOwned, RecvError>,
     ) -> JDCResult<(), error::TemplateProvider> {
         let msg = AnyMessageOwned::TemplateDistribution(received.map_err(JDCError::shutdown)?);
-        debug!("Forwarding message from channel manager to outbound_tx");
+        trace!("Channel manager -> TP: forwarding message");
         let sv2_frame = OutboundFrame::from_message(msg).map_err(JDCError::shutdown)?;
         self.sv2_tp_io
             .tp_sender
@@ -362,31 +358,26 @@ impl Sv2Tp {
         addr: String,
     ) -> JDCResult<(), error::TemplateProvider> {
         let socket = resolve_host_port(&addr).await.map_err(|e| {
-            error!(%addr, "Failed to resolve template provider address: {e}");
+            error!(%addr, error = %e, "Failed to resolve Template Provider address");
             JDCError::shutdown(JDCErrorKind::InvalidSocketAddress(addr.clone()))
         })?;
 
-        info!(%socket, "Building setup connection message for upstream");
         let setup_msg = get_setup_connection_message_tp(socket);
+        debug!("Sending to TP: {setup_msg}");
         let frame = OutboundFrame::from_message(Message::Common(setup_msg.into()))
             .map_err(JDCError::shutdown)?;
 
-        info!("Sending setup connection message to upstream");
-        self.sv2_tp_io.tp_sender.send(frame).await.map_err(|_| {
-            error!("Failed to send setup connection message upstream");
+        self.sv2_tp_io.tp_sender.send(frame).await.map_err(|e| {
+            debug!(error = ?e, "Failed to forward message (channel closed)");
             JDCError::shutdown(JDCErrorKind::ChannelErrorSender)
         })?;
 
-        info!("Waiting for upstream handshake response");
         let mut incoming: InboundFrame = self.sv2_tp_io.tp_receiver.recv().await.map_err(|e| {
-            error!(?e, "Upstream connection closed during handshake");
+            warn!(error = ?e, "Template Provider connection closed during handshake; shutting down");
             JDCError::shutdown(noise_sv2::Error::ExpectedIncomingHandshakeMessage)
         })?;
 
         let header = incoming.header();
-        debug!(ext_type = ?header.ext_type(),
-            msg_type = ?header.msg_type(),
-            "Received upstream handshake response");
 
         if header.ext_type() != 0
             || !matches!(
@@ -402,7 +393,6 @@ impl Sv2Tp {
 
         self.handle_common_message_frame_from_server(None, header, incoming.payload())
             .await?;
-        info!("Handshake with upstream completed successfully");
         Ok(())
     }
 }

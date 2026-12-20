@@ -112,13 +112,13 @@ impl BitcoinCoreSv2TDP {
                     _ = self_clone.global_cancellation_token.cancelled() => {
                         debug!("Interrupting waitNext request");
                         self_clone.interrupt_wait_request(&template_ipc_client).await;
-                        warn!("Exiting mempool change monitoring loop");
+                        debug!("Exiting mempool change monitoring loop");
                         break;
                     }
                     _ = self_clone.template_ipc_client_cancellation_token.cancelled() => {
                         debug!("Interrupting waitNext request");
                         self_clone.interrupt_wait_request(&template_ipc_client).await;
-                        warn!("Exiting mempool change monitoring loop");
+                        debug!("Exiting mempool change monitoring loop");
                         break;
                     }
                     wait_next_request_response = wait_next_request.send().promise => {
@@ -213,7 +213,7 @@ impl BitcoinCoreSv2TDP {
                                     // waitNext fee_threshold (see the top of the loop), so by the
                                     // time a fee-update template is returned here, the min_interval
                                     // window has already expired.
-                                    info!("💹 Mempool fees increased! Sending NewTemplate message.");
+                                    debug!("💹 Mempool fees increased! Sending NewTemplate message.");
                                     debug!("MEMPOOL FEE CHANGE DETECTED - sending non-future template");
 
                                     match self_clone.publish_template(new_template_data, false, false, true).await {
@@ -263,12 +263,12 @@ impl BitcoinCoreSv2TDP {
             loop {
                 tokio::select! {
                     _ = self_clone.global_cancellation_token.cancelled() => {
-                        warn!("Exiting incoming messages loop");
+                        debug!("Exiting incoming messages loop");
                         debug!("monitor_incoming_messages() exiting due to cancellation");
                         break;
                     }
                     Ok(incoming_message) = self_clone.incoming_messages.recv() => {
-                        info!("Received: {}", incoming_message);
+                        debug!("Received: {}", incoming_message);
                         debug!("monitor_incoming_messages() processing message");
 
                         match incoming_message {

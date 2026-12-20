@@ -183,20 +183,20 @@ impl JobDeclarator {
     ) -> LoopControl {
         match e.action {
             error::Action::Log => {
-                warn!(error_kind = ?e.kind, "{context} returned a log-only error");
+                warn!(error_kind = ?e.kind, "{context} returned a log-only error; ignoring");
                 LoopControl::Continue
             }
             error::Action::Disconnect(downstream_id) => {
-                warn!(
+                debug!(
                     downstream_id,
                     error_kind = ?e.kind,
-                    "{context} requested downstream disconnect"
+                    "{context} requested JDC disconnect"
                 );
                 self.cleanup_downstream(downstream_id);
                 LoopControl::Continue
             }
             error::Action::Shutdown => {
-                warn!(error_kind = ?e.kind, "{context} requested shutdown");
+                error!(error_kind = ?e.kind, "{context} requested shutdown");
                 LoopControl::Break
             }
         }
@@ -214,22 +214,21 @@ impl JobDeclarator {
         supported_extensions: Vec<u16>,
         required_extensions: Vec<u16>,
     ) -> JDSResult<(), error::JobDeclarator> {
-        info!("Starting downstream server at {listening_address}");
         let (static_public_key, certificate) = credentials.check().await.map_err(|e| {
             JDSError::shutdown(crate::error::JDSErrorKind::InvalidConfig(e.to_string()))
         })?;
         info!(
-            static_public_key = %static_public_key,
-            not_valid_after = certificate.not_valid_after(),
-            "Noise server certificate loaded (not_valid_after is unix time)"
+            "Noise server certificate loaded (public key {static_public_key}, valid until unix {})",
+            certificate.not_valid_after()
         );
         let server = TcpListener::bind(listening_address)
             .await
             .map_err(|e| {
-                error!(error = ?e, "Failed to bind downstream server at {listening_address}");
+                error!(%listening_address, error = %e, "Failed to bind Job Declarator Server listener");
                 e
             })
             .map_err(JDSError::shutdown)?;
+        info!("Listening for Job Declarator Client connections on {listening_address}");
 
         let task_manager_clone = task_manager.clone();
         let cancellation_token_clone = cancellation_token.clone();
@@ -237,13 +236,13 @@ impl JobDeclarator {
             loop {
                 tokio::select! {
                     _ = cancellation_token_clone.cancelled() => {
-                        info!("Job Declarator: cancellation token triggered");
+                        debug!("Job Declarator accept loop: cancellation token triggered");
                         break;
                     }
                     res = server.accept() => {
                         match res {
                             Ok((stream, socket_address)) => {
-                                info!(%socket_address, "New downstream connection");
+                                debug!(%socket_address, "Accepted new JDC connection");
 
                                 let this = self.clone();
                                 let cancellation_token_inner = cancellation_token_clone.clone();
@@ -258,13 +257,13 @@ impl JobDeclarator {
                                             match result {
                                                 Ok(r) => r,
                                                 Err(e) => {
-                                                    error!(error = ?e, "Noise handshake failed");
+                                                    debug!(%socket_address, error = ?e, "JDC Noise handshake failed; dropping connection");
                                                     return;
                                                 }
                                             }
                                         }
                                         _ = cancellation_token_inner.cancelled() => {
-                                            info!("Shutdown received during handshake, dropping connection");
+                                            debug!(%socket_address, "Shutdown received during handshake, dropping connection");
                                             return;
                                         }
                                     };
@@ -280,6 +279,7 @@ impl JobDeclarator {
 
                                     let downstream = Downstream::new(
                                         downstream_id,
+                                        socket_address,
                                         noise_stream,
                                         to_job_declarator_sender,
                                         to_downstream_receiver,
@@ -298,13 +298,13 @@ impl JobDeclarator {
 
                                     let jd = this.clone();
                                     downstream
-                                        .start(task_manager_inner, move |downstream_id| jd.cleanup_downstream(downstream_id))
+                                        .start(cancellation_token_inner.clone(), task_manager_inner, move |downstream_id| jd.cleanup_downstream(downstream_id))
                                         .await;
 
                                 });
                             }
                             Err(e) => {
-                                error!(error = ?e, "Failed to accept new downstream connection");
+                                warn!(error = ?e, "Failed to accept new Job Declarator Client connection; retrying after backoff");
                                 // accept() fails without consuming the pending connection when descriptors or
                                 // socket buffers run out, so the listener stays readable and an immediate retry
                                 // fails again. Pace the retries so the loop neither spins nor floods the log.
@@ -314,7 +314,7 @@ impl JobDeclarator {
                     }
                 }
             }
-            info!("Downstream server: Unified loop break");
+            debug!("JDS listener stopped");
         });
 
         Ok(())
@@ -337,18 +337,21 @@ impl JobDeclarator {
                 // cannot stop it, and shutdown is looked at again once it returns.
                 tokio::select! {
                     _ = cancellation_token.cancelled() => {
-                        info!("Job Declarator: cancellation token triggered");
+                        debug!("Job Declarator: cancellation token triggered");
                         break;
                     }
                     received = self.job_declarator_io.job_declarator_receiver.recv() => {
-                        if let Err(e) = self.handle_message_from_downstream(received).await {
-                            error!(?e, "Error handling Job Declaration message");
-                            if let LoopControl::Break = self.handle_error_action(
-                                "JobDeclarator::handle_message_from_downstream",
-                                &e,
-                            ) {
-                                break;
-                            }
+                        let control = self
+                            .handle_message_from_downstream(received)
+                            .await
+                            .unwrap_or_else(|e| {
+                                self.handle_error_action(
+                                    "JobDeclarator::handle_message_from_downstream",
+                                    &e,
+                                )
+                            });
+                        if let LoopControl::Break = control {
+                            break;
                         }
                     }
                 }
@@ -364,7 +367,7 @@ impl JobDeclarator {
     /// JDS tasks can drain quickly. The token manager is intentionally left untouched here,
     /// because clearing it can contend with concurrent downstream cleanup during shutdown.
     pub fn shutdown(&self) {
-        info!("JobDeclarator: shutting down");
+        debug!("JDS shutting down");
 
         self.job_declarator_io.job_declarator_sender.close();
         self.job_declarator_io.job_declarator_receiver.close();
@@ -374,12 +377,12 @@ impl JobDeclarator {
         // Let the validation backend tear down any dedicated resources/threads.
         self.job_validator.shutdown();
 
-        info!("JobDeclarator: shutdown complete");
+        info!("Job Declarator Server shutdown complete");
     }
 
     /// Removes a downstream from all internal maps and cleans up its tokens.
     fn cleanup_downstream(&self, downstream_id: DownstreamId) {
-        info!(downstream_id, "Cleaning up disconnected downstream");
+        debug!(downstream_id, "Cleaning up disconnected JDC");
 
         let removed_downstream =
             if let Some((_, mut downstream)) = self.downstream_clients.remove(&downstream_id) {
@@ -400,7 +403,7 @@ impl JobDeclarator {
 
         debug!(
             downstream_id,
-            removed_downstream, removed_sender, "Downstream cleanup complete"
+            removed_downstream, removed_sender, "JDC cleanup complete"
         );
     }
 
@@ -409,13 +412,10 @@ impl JobDeclarator {
     async fn handle_message_from_downstream(
         &mut self,
         received: Result<DownstreamJobDeclarationMessage, RecvError>,
-    ) -> JDSResult<(), error::JobDeclarator> {
-        let (downstream_id, jd_message, tlv_fields, received_at) = match received {
-            Ok(msg) => msg,
-            Err(e) => {
-                error!("Error receiving message: {:?}", e);
-                return Err(error::JDSError::shutdown(e));
-            }
+    ) -> JDSResult<LoopControl, error::JobDeclarator> {
+        let Ok((downstream_id, jd_message, tlv_fields, received_at)) = received else {
+            debug!("JDP message channel closed; stopping JDS loop");
+            return Ok(LoopControl::Break);
         };
         self.message_received_at = received_at;
 
@@ -426,7 +426,7 @@ impl JobDeclarator {
         )
         .await?;
 
-        Ok(())
+        Ok(LoopControl::Continue)
     }
 
     /// Validates a `SetCustomMiningJob` message via the JDS token manager and job validator.

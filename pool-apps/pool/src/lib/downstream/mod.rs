@@ -1,6 +1,9 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, AtomicU32},
+use std::{
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32},
+    },
 };
 use stratum_apps::stratum_core::parsers_sv2::{AnyMessageOwned, MiningOwned};
 
@@ -27,7 +30,7 @@ use stratum_apps::{
         types::{ChannelId, DownstreamId, InboundFrame, OutboundFrame},
     },
 };
-use tracing::{debug, error, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::{
     error::{self, Action, LoopControl, PoolError, PoolErrorKind, PoolResult},
@@ -75,6 +78,8 @@ pub struct Downstream {
     pub payout_mode: SharedLock<Option<PayoutMode>>,
     downstream_io: DownstreamIo,
     pub downstream_id: usize,
+    /// Address the SV2 client connected from, used to name it in logs.
+    pub peer_addr: SocketAddr,
     pub requires_standard_jobs: Arc<AtomicBool>,
     pub requires_custom_work: Arc<AtomicBool>,
     /// Extensions that the pool supports
@@ -112,6 +117,7 @@ impl Downstream {
     ) -> LoopControl {
         if cancellation_token.is_cancelled() {
             debug!(
+                downstream_id = self.downstream_id,
                 error_kind = ?e.kind,
                 "{context} returned an error after shutdown was requested"
             );
@@ -122,24 +128,24 @@ impl Downstream {
                 warn!(
                     downstream_id = self.downstream_id,
                     error_kind = ?e.kind,
-                    "{context} returned a log-only error"
+                    "{context} returned a log-only error; ignoring"
                 );
                 LoopControl::Continue
             }
             Action::Disconnect(_) => {
-                warn!(
+                debug!(
                     downstream_id = self.downstream_id,
                     error_kind = ?e.kind,
-                    "{context} requested disconnect; cancelling downstream token"
+                    "{context} requested disconnect"
                 );
                 self.downstream_connection_token.cancel();
                 LoopControl::Break
             }
             Action::Shutdown => {
-                warn!(
+                error!(
                     downstream_id = self.downstream_id,
                     error_kind = ?e.kind,
-                    "{context} requested shutdown; cancelling global token"
+                    "{context} requested shutdown"
                 );
                 cancellation_token.cancel();
                 LoopControl::Break
@@ -151,6 +157,7 @@ impl Downstream {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         downstream_id: DownstreamId,
+        peer_addr: SocketAddr,
         channel_id_factory: AtomicU32,
         group_channel: GroupChannel,
         channel_manager_sender: Sender<(DownstreamId, MiningOwned, Option<Vec<Tlv>>)>,
@@ -193,6 +200,7 @@ impl Downstream {
             negotiated_extensions: SharedLock::new(Vec::new()),
             payout_mode: SharedLock::new(None),
             downstream_id,
+            peer_addr,
             requires_standard_jobs: Arc::new(AtomicBool::new(false)),
             requires_custom_work: Arc::new(AtomicBool::new(false)),
             supported_extensions,
@@ -231,6 +239,7 @@ impl Downstream {
                 downstream_receiver,
             },
             downstream_id,
+            peer_addr: "127.0.0.1:0".parse().unwrap(),
             requires_standard_jobs: Arc::new(AtomicBool::new(false)),
             requires_custom_work: Arc::new(AtomicBool::new(false)),
             supported_extensions: vec![],
@@ -253,7 +262,11 @@ impl Downstream {
     ) {
         // Setup initial connection
         if let Err(e) = self.setup_connection_with_downstream().await {
-            error!(?e, "Failed to set up downstream connection");
+            debug!(
+                downstream_id = self.downstream_id,
+                error = ?e,
+                "Failed to set up downstream connection (disconnecting downstream; server unaffected)"
+            );
 
             // sleep to make sure SetupConnectionError is sent
             // before we break the TCP connection
@@ -268,6 +281,10 @@ impl Downstream {
             self.downstream_io.close();
             return;
         }
+        info!(
+            downstream_id = self.downstream_id,
+            "SV2 handshake completed with SV2 client {}", self.peer_addr
+        );
 
         task_manager.spawn(async move {
             loop {
@@ -280,31 +297,37 @@ impl Downstream {
                 tokio::select! {
                     biased;
                     _ = cancellation_token.cancelled() => {
-                        debug!("Downstream {downstream_id}: received shutdown signal");
+                        debug!(downstream_id, "Received shutdown signal");
                         break;
                     }
                     received = self.downstream_io.downstream_receiver.recv() => {
-                        if let Err(e) = self_clone_1.handle_message_from_downstream(received).await {
-                            error!(?e, "Error handling downstream message for {downstream_id}");
-                            if let LoopControl::Break = self.handle_error_action(
-                                "Downstream::handle_message_from_downstream",
-                                &e,
-                                &cancellation_token,
-                            ) {
-                                break;
-                            }
+                        let control = self_clone_1
+                            .handle_message_from_downstream(received)
+                            .await
+                            .unwrap_or_else(|e| {
+                                self.handle_error_action(
+                                    "Downstream::handle_message_from_downstream",
+                                    &e,
+                                    &cancellation_token,
+                                )
+                            });
+                        if let LoopControl::Break = control {
+                            break;
                         }
                     }
                     received = self.downstream_io.channel_manager_receiver.recv() => {
-                        if let Err(e) = self_clone_2.handle_message_from_channel_manager(received).await {
-                            error!(?e, "Error handling channel manager message for {downstream_id}");
-                            if let LoopControl::Break = self.handle_error_action(
-                                "Downstream::handle_message_from_channel_manager",
-                                &e,
-                                &cancellation_token,
-                            ) {
-                                break;
-                            }
+                        let control = self_clone_2
+                            .handle_message_from_channel_manager(received)
+                            .await
+                            .unwrap_or_else(|e| {
+                                self.handle_error_action(
+                                    "Downstream::handle_message_from_channel_manager",
+                                    &e,
+                                    &cancellation_token,
+                                )
+                            });
+                        if let LoopControl::Break = control {
+                            break;
                         }
                     }
                 }
@@ -312,7 +335,16 @@ impl Downstream {
             self.downstream_connection_token.cancel();
             self.downstream_io.close();
             on_disconnect(self.downstream_id);
-            warn!("Downstream: unified message loop exited.");
+            if !cancellation_token.is_cancelled() {
+                info!(
+                    downstream_id = self.downstream_id,
+                    "SV2 client {} disconnected", self.peer_addr
+                );
+            }
+            debug!(
+                downstream_id = self.downstream_id,
+                "SV2 client connection stopped"
+            );
         });
     }
 
@@ -350,49 +382,52 @@ impl Downstream {
     async fn handle_message_from_channel_manager(
         self,
         received: Result<(MiningOwned, Option<Vec<Tlv>>), RecvError>,
-    ) -> PoolResult<(), error::Downstream> {
-        let (msg, _tlv_fields) = match received {
-            Ok(msg) => msg,
-            Err(e) => {
-                warn!(
-                    ?e,
-                    "Channel manager receiver closed - disconnecting downstream"
-                );
-                return Err(PoolError::disconnect(
-                    PoolErrorKind::ChannelRecv(e),
-                    self.downstream_id,
-                ));
-            }
+    ) -> PoolResult<LoopControl, error::Downstream> {
+        let Ok((msg, _tlv_fields)) = received else {
+            debug!(
+                downstream_id = self.downstream_id,
+                "Channel manager closed event channel for SV2 client"
+            );
+            return Ok(LoopControl::Break);
         };
 
         let message = AnyMessageOwned::Mining(msg);
         let std_frame = OutboundFrame::from_message(message).map_err(PoolError::shutdown)?;
 
-        self.downstream_io
+        if self
+            .downstream_io
             .downstream_sender
             .send(std_frame)
             .await
-            .map_err(|e| {
-                error!(?e, "Downstream send failed");
-                PoolError::disconnect(PoolErrorKind::ChannelErrorSender, self.downstream_id)
-            })?;
+            .is_err()
+        {
+            debug!(
+                downstream_id = self.downstream_id,
+                "SV2 client connection closed while forwarding message"
+            );
+            return Ok(LoopControl::Break);
+        }
 
-        Ok(())
+        Ok(LoopControl::Continue)
     }
 
-    // Handles what the `downstream_receiver` channel delivered from the downstream peer. A closed
-    // channel disconnects the downstream.
+    // Handles what the `downstream_receiver` channel delivered from the SV2 client. A closed
+    // channel breaks the loop cleanly.
     async fn handle_message_from_downstream(
         &mut self,
         received: Result<InboundFrame, RecvError>,
-    ) -> PoolResult<(), error::Downstream> {
-        let mut sv2_frame =
-            received.map_err(|error| PoolError::disconnect(error, self.downstream_id))?;
+    ) -> PoolResult<LoopControl, error::Downstream> {
+        let Ok(mut sv2_frame) = received else {
+            debug!(
+                downstream_id = self.downstream_id,
+                "SV2 client connection closed"
+            );
+            return Ok(LoopControl::Break);
+        };
         let header = sv2_frame.header();
 
         match protocol_message_type(header.ext_type(), header.msg_type()) {
             MessageType::Mining => {
-                debug!("Received mining SV2 frame from downstream.");
                 let negotiated_extensions = self
                     .negotiated_extensions
                     .get()
@@ -406,7 +441,10 @@ impl Downstream {
                 let mining_message = match any_message.into_owned() {
                     AnyMessageOwned::Mining(msg) => msg,
                     _ => {
-                        error!("Expected Mining message but got different type");
+                        debug!(
+                            downstream_id = self.downstream_id,
+                            "Expected Mining message from SV2 client but got different type; disconnecting"
+                        );
                         return Err(PoolError::disconnect(
                             PoolErrorKind::UnexpectedMessage(
                                 header.ext_type_without_channel_msg(),
@@ -421,7 +459,11 @@ impl Downstream {
                     .send((self.downstream_id, mining_message, tlv_fields))
                     .await
                     .map_err(|e| {
-                        error!(?e, "Failed to send mining message to channel manager.");
+                        debug!(
+                            downstream_id = self.downstream_id,
+                            error = ?e,
+                            "Failed to send mining message to channel manager"
+                        );
                         PoolError::shutdown(e)
                     })?;
             }
@@ -432,22 +474,24 @@ impl Downstream {
             MessageType::Common
             | MessageType::JobDeclaration
             | MessageType::TemplateDistribution => {
-                warn!(
-                    ext_type = ?header.ext_type(),
-                    msg_type = ?header.msg_type(),
-                    "Received unexpected message from downstream."
+                debug!(
+                    downstream_id = self.downstream_id,
+                    ext_type = header.ext_type(),
+                    msg_type = header.msg_type(),
+                    "Received unexpected message from SV2 client; ignoring"
                 );
             }
             MessageType::Unknown => {
-                warn!(
-                    ext_type = ?header.ext_type(),
-                    msg_type = ?header.msg_type(),
-                    "Received unknown message from downstream."
+                debug!(
+                    downstream_id = self.downstream_id,
+                    ext_type = header.ext_type(),
+                    msg_type = header.msg_type(),
+                    "Received unknown message from SV2 client; ignoring"
                 );
             }
         }
 
-        Ok(())
+        Ok(LoopControl::Continue)
     }
 }
 

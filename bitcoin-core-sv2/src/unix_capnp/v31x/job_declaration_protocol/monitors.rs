@@ -79,7 +79,7 @@ impl BitcoinCoreSv2JDP {
                     _ = self_clone.cancellation_token.cancelled() => {
                         debug!("Interrupting waitNext request");
                         self_clone.interrupt_wait_request().await;
-                        warn!("Exiting mempool mirror loop");
+                        debug!("Exiting mempool mirror loop");
                         debug!("monitor_mempool_mirror() exiting due to cancellation");
                         break;
                     }

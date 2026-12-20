@@ -9,7 +9,7 @@ use tokio_util::{
     codec::{FramedRead, LinesCodec},
     sync::CancellationToken,
 };
-use tracing::{error, trace, warn};
+use tracing::{debug, trace, warn};
 
 /// Represents a connection between two roles communicating using SV1 protocol.
 ///
@@ -78,7 +78,7 @@ impl ConnectionSV1 {
         tokio::spawn(async move {
             tokio::select! {
                 _ = cancellation_token.cancelled() => {
-                    trace!("ConnectionSV1: received cancellation signal.");
+                    trace!("SV1 connection received cancellation signal");
                     connection_state.close();
                 }
                 _ = Self::run_reader(buffer_read_half, sender_incoming.clone()) => {
@@ -108,16 +108,16 @@ impl ConnectionSV1 {
                 Ok(line) => match json_rpc::Message::decode(&line) {
                     Ok(msg) => {
                         if sender.send(msg).await.is_err() {
-                            warn!("Receiver dropped, stopping reader");
+                            trace!("Receiver dropped, stopping reader");
                             break;
                         }
                     }
                     Err(e) => {
-                        error!("Failed to decode message: {e}");
+                        debug!(error = %e, "Failed to decode SV1 message");
                     }
                 },
                 Err(e) => {
-                    error!("Error reading from stream: {e:?}");
+                    debug!(error = %e, "Error reading from SV1 stream; closing connection");
                     break;
                 }
             }
@@ -133,16 +133,16 @@ impl ConnectionSV1 {
                 Ok(line) => {
                     let data = format!("{line}\n");
                     if writer.write_all(data.as_bytes()).await.is_err() {
-                        error!("Failed to write to stream");
+                        debug!("Failed to write to stream (closing connection)");
                         break;
                     }
                     if writer.flush().await.is_err() {
-                        error!("Failed to flush writer.");
+                        debug!("Failed to flush writer (closing connection)");
                         break;
                     }
                 }
                 Err(e) => {
-                    error!("Failed to serialize message: {e:?}");
+                    warn!(error = %e, "Failed to serialize SV1 message; closing connection");
                     break;
                 }
             }

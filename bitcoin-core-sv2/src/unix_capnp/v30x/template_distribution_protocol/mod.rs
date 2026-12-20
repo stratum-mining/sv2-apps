@@ -269,7 +269,7 @@ impl BitcoinCoreSv2TDP {
         loop {
             tokio::select! {
                 _ = self.global_cancellation_token.cancelled() => {
-                    warn!("Exiting run");
+                    debug!("Exiting run");
                     debug!("run() early exit - global cancellation token activated before first CoinbaseOutputConstraints");
                     return;
                 }
@@ -277,7 +277,7 @@ impl BitcoinCoreSv2TDP {
                     debug!("run() received message during initial loop: {:?}", message);
                     match message {
                         TemplateDistributionOwned::CoinbaseOutputConstraints(coinbase_output_constraints) => {
-                            info!("Received: {:?}", coinbase_output_constraints);
+                            debug!("Received: {:?}", coinbase_output_constraints);
                             debug!("First CoinbaseOutputConstraints received - max_additional_size: {}, max_additional_sigops: {}",
                                 coinbase_output_constraints.coinbase_output_max_additional_size,
                                 coinbase_output_constraints.coinbase_output_max_additional_sigops);

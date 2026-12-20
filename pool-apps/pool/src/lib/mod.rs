@@ -6,7 +6,7 @@ use std::sync::{
 };
 use stratum_apps::bitcoin_core_sv2::CancellationToken;
 use tokio::sync::Notify;
-use tracing::info;
+use tracing::{info, trace};
 
 use crate::config::PoolConfig;
 
@@ -54,6 +54,7 @@ impl PoolSv2 {
     /// If any error occurs during bootstrapping, `start` receives the partially initialized
     /// runtime, gracefully shuts it down, and then returns the error.
     pub async fn start(&self) -> Result<(), PoolErrorKind> {
+        info!("Starting Pool");
         let runtime = match PoolRuntime::<Init>::new(self.clone()) {
             Ok(runtime) => runtime,
             Err(err) => {
@@ -101,7 +102,7 @@ impl PoolSv2 {
 
 impl Drop for PoolSv2 {
     fn drop(&mut self) {
-        info!("PoolSv2 dropped");
+        trace!("Pool dropped");
         self.cancellation_token.cancel();
     }
 }

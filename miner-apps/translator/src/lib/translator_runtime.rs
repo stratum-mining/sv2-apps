@@ -19,7 +19,7 @@ use stratum_apps::{
     upstream_selector::{Attempt, UpstreamSelector, attempts},
     utils::types::{GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS, InboundFrame, OutboundFrame},
 };
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::{
     TranslatorSv2,
@@ -124,32 +124,26 @@ impl<State> TranslatorRuntime<State> {
     pub(super) async fn shutdown(self) {
         self.translator.cancellation_token.cancel();
 
-        warn!(
-            "Graceful shutdown: waiting {} seconds for tasks to finish",
-            GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS
+        debug!(
+            timeout_secs = GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS,
+            "Waiting for tasks to stop"
         );
-        match tokio::time::timeout(
+        if tokio::time::timeout(
             Duration::from_secs(GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS),
             self.task_manager.join_all(),
         )
         .await
+        .is_err()
         {
-            Ok(_) => {
-                info!("All tasks joined cleanly");
-            }
-            Err(_) => {
-                warn!(
-                    "Tasks did not finish within {} seconds, aborting",
-                    GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS
-                );
-                self.task_manager.abort_all().await;
-                info!("Joining aborted tasks...");
-                self.task_manager.join_all().await;
-                warn!("Forced shutdown complete");
-            }
+            warn!(
+                timeout_secs = GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS,
+                "Tasks did not stop within timeout; aborting"
+            );
+            self.task_manager.abort_all().await;
+            self.task_manager.join_all().await;
         }
         self.translator.mark_stopped();
-        info!("TranslatorSv2 shutdown complete.");
+        info!("Translator Proxy stopped");
     }
 
     fn payout_mode(&self, user_identity: &str) -> Result<Option<PayoutMode>, TproxyErrorKind> {
@@ -158,15 +152,16 @@ impl<State> TranslatorRuntime<State> {
             .config
             .expected_payout_distribution(user_identity)
             .map_err(|e| {
-                TproxyErrorKind::InvalidUserIdentity(format!(
-                    "invalid payout user_identity `{user_identity}`: {e}"
-                ))
+                let message = format!("invalid payout user_identity `{user_identity}`: {e}");
+                error!(
+                    user_identity = %user_identity,
+                    error = %e,
+                    "Cannot check payout of jobs from SV2 server"
+                );
+                TproxyErrorKind::InvalidUserIdentity(message)
             })?;
         if let Some(distribution) = &expected_payout_distribution {
-            info!(
-                "Payout verification enabled for configured user_identity: {}",
-                distribution
-            );
+            info!("Checking that jobs from the SV2 server pay {distribution}");
         }
         Ok(expected_payout_distribution)
     }
@@ -180,7 +175,14 @@ impl TranslatorRuntime<Init> {
             .config
             .downstream_address
             .parse::<std::net::IpAddr>()
-            .map_err(|e| TproxyErrorKind::General(format!("Invalid downstream address: {e}")))?;
+            .map_err(|e| {
+                error!(
+                    downstream_address = %translator.config.downstream_address,
+                    error = %e,
+                    "Invalid downstream_address (expected an IP address)"
+                );
+                TproxyErrorKind::General(format!("Invalid downstream address: {e}"))
+            })?;
 
         let listen_addr = SocketAddr::new(downstream_addr_ip, translator.config.downstream_port);
 
@@ -347,7 +349,7 @@ impl TranslatorRuntime<Sv1ServerReady> {
         request: ReconnectRequest,
     ) -> Result<Option<TranslatorRuntime<UpstreamReady>>, BootstrapError> {
         let upstream = request.into_upstream();
-        info!("Reconnecting to {upstream}");
+        info!("Reconnecting to SV2 server {upstream}");
         let requester_rank = self.upstreams.leave();
         let outcome = self
             .unless_shutdown(attempts(
@@ -364,7 +366,10 @@ impl TranslatorRuntime<Sv1ServerReady> {
                 Ok(Some(self.into_upstream_ready()))
             }
             Some(Attempt::Failed) => {
-                warn!("Could not reconnect to {upstream}; trying the configured upstreams");
+                warn!(
+                    server = %upstream,
+                    "Could not connect to requested reconnect endpoint; falling back to configured SV2 servers"
+                );
                 self.try_upstream().await
             }
             Some(Attempt::Abort(kind)) => Err(BootstrapError::from((kind, self))),
@@ -398,7 +403,7 @@ impl TranslatorRuntime<Sv1ServerReady> {
     /// `None`, or an error that calls for one ends this without a connection.
     async fn initialize_upstream(&self) -> Result<Option<()>, TproxyErrorKind> {
         if self.upstreams.is_empty() {
-            error!("No upstream is configured");
+            error!("No SV2 server is configured");
             return Err(TproxyErrorKind::CouldNotInitiateSystem);
         }
         let connect = async {
@@ -412,7 +417,7 @@ impl TranslatorRuntime<Sv1ServerReady> {
                 {
                     Attempt::Connected(()) => return Ok(()),
                     Attempt::Failed => {
-                        warn!("No upstream is reachable; SV1 miners cannot connect until one is");
+                        warn!("No SV2 server is reachable; SV1 miners cannot connect until one is");
                         self.upstreams.next_ready().await;
                     }
                     Attempt::Abort(kind) => return Err(kind),
@@ -427,7 +432,7 @@ impl TranslatorRuntime<Sv1ServerReady> {
         tokio::select! {
             biased;
             _ = self.translator.cancellation_token.cancelled() => {
-                info!("Shutdown requested while connecting to an upstream");
+                debug!("Shutdown requested while connecting to an SV2 server");
                 None
             }
             outcome = connect => Some(outcome),
@@ -447,10 +452,17 @@ impl TranslatorRuntime<Sv1ServerReady> {
             .await
         {
             if e.action.is_shutdown() {
-                error!("Fatal shutdown signal during upstream setup: {:?}", e.kind);
+                error!(
+                    error = ?e.kind,
+                    "Fatal shutdown signal during SV2 server setup"
+                );
                 return Attempt::Abort(e.kind);
             }
-            warn!("Could not connect to {upstream}: {}", e.kind);
+            warn!(
+                server = %upstream,
+                error = %e.kind,
+                "Could not connect to SV2 server"
+            );
             return Attempt::Failed;
         }
 
@@ -526,13 +538,13 @@ impl TranslatorRuntime<UpstreamReady> {
         //   It is bounded by the target of the configured minimum even without vardiff, as a JDC
         //   copies the first request it receives into its own upstream channel.
         let (hashrate, max_target) = if self.tproxy_mode.is_non_aggregated() {
-            info!("Opening tProxy's own upstream channel...");
+            debug!("Opening tProxy's own SV2 channel");
             (0.0, sv1_server.minimum_hashrate_target())
         } else if config.enable_vardiff {
-            info!("Opening the aggregated upstream channel...");
+            debug!("Opening the aggregated SV2 channel");
             (0.0, sv1_server.channel_max_target())
         } else {
-            info!("Opening the aggregated upstream channel...");
+            debug!("Opening the aggregated SV2 channel");
             (
                 config.min_individual_miner_hashrate,
                 sv1_server.channel_max_target(),
@@ -543,11 +555,11 @@ impl TranslatorRuntime<UpstreamReady> {
             .send_open_channel_request(OWN_CHANNEL_REQUEST_ID, user_identity, hashrate, max_target)
             .await
         {
-            error!("Failed to request tProxy's own upstream channel: {e:?}");
+            error!(error = ?e, "Failed to request tProxy's own SV2 channel");
             return Err(BootstrapError::from((e.kind, self)));
         }
 
-        info!("Launching SV1 server...");
+        debug!("Launching SV1 server");
         if let Err(e) = self
             .state
             .sv1_server
@@ -559,11 +571,11 @@ impl TranslatorRuntime<UpstreamReady> {
             )
             .await
         {
-            error!("SV1 server startup failed: {e:?}");
+            debug!(error = ?e, "SV1 server startup failed");
             return Err(BootstrapError::from((e.kind, self)));
         }
 
-        info!("Launching ChannelManager tasks...");
+        debug!("Launching ChannelManager tasks");
         ChannelManager::run_channel_manager_tasks(
             self.state.channel_manager.clone(),
             self.translator.cancellation_token.clone(),
@@ -574,9 +586,9 @@ impl TranslatorRuntime<UpstreamReady> {
 
         #[cfg(feature = "monitoring")]
         if let Some(monitoring_addr) = self.translator.config.monitoring_address() {
-            info!("Initializing monitoring server on http://{monitoring_addr}");
+            debug!(address = %monitoring_addr, "Initializing monitoring server");
             if let Err(e) = self.start_monitoring_tasks(monitoring_addr) {
-                error!("Failed to initialize monitoring tasks: {e}");
+                error!(error = %e, "Failed to initialize monitoring tasks");
                 return Err(BootstrapError::from((e, self)));
             }
         }
@@ -657,12 +669,8 @@ impl TranslatorRuntime<UpstreamReady> {
         let fallback_coordinator_token = self.fallback_coordinator.token();
         let shutdown_signal = async move {
             tokio::select! {
-                _ = cancellation_token_clone.cancelled() => {
-                    info!("Monitoring server: received shutdown signal.");
-                }
-                _ = fallback_coordinator_token.cancelled() => {
-                    info!("Monitoring server: fallback triggered.");
-                }
+                _ = cancellation_token_clone.cancelled() => {}
+                _ = fallback_coordinator_token.cancelled() => {}
             }
         };
 
@@ -670,11 +678,11 @@ impl TranslatorRuntime<UpstreamReady> {
             let cancellation_token = self.translator.cancellation_token.clone();
             async move {
                 if let Err(e) = monitoring_server.run(shutdown_signal).await {
-                    error!("Monitoring server error: {:?}", e);
+                    error!(error = ?e, "Monitoring server encountered an error");
                     cancellation_token.cancel();
                 }
 
-                info!("Monitoring server task exited");
+                debug!("Monitoring server stopped");
             }
         }));
 
@@ -687,7 +695,7 @@ impl TranslatorRuntime<UpstreamReady> {
                     .run_miner_telemetry_loop(refresh_interval, cancellation_token, fallback_token)
                     .await;
 
-                info!("SV1 miner telemetry task exited");
+                debug!("SV1 miner telemetry stopped");
             }
         }));
 
@@ -730,9 +738,8 @@ impl TranslatorRuntime<Running> {
     }
 
     pub(super) async fn cleanup_for_fallback(self) -> TranslatorRuntime<Sv1ServerReady> {
-        info!("Preparing fallback");
+        debug!("Stopping components for fallback");
         self.fallback_coordinator.trigger_fallback_and_wait().await;
-        info!("All components finished fallback cleanup");
         // `wait` already took the request that caused this teardown. One recorded while it was
         // under way, after another component triggered it, is dropped rather than followed later.
         let _ = self

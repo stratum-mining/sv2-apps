@@ -32,7 +32,7 @@ use stratum_apps::{
         },
         parsers_sv2::{MiningOwned, Tlv},
     },
-    utils::types::ChannelId,
+    utils::{log_format::format_prev_hash, types::ChannelId},
 };
 use tracing::{debug, error, info, warn};
 
@@ -55,7 +55,10 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         m: OpenStandardMiningChannelSuccessOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        warn!("Received: {}", m);
+        debug!("Received from SV2 server: {}", m);
+        warn!(
+            "Ignoring unexpected OpenStandardMiningChannel.Success: Translator Proxy only opens extended SV2 channels"
+        );
         Err(TproxyError::log(TproxyErrorKind::UnexpectedMessage(
             0,
             MESSAGE_TYPE_OPEN_STANDARD_MINING_CHANNEL_SUCCESS,
@@ -68,14 +71,16 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         m: OpenExtendedMiningChannelSuccessOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
+        debug!("Received from SV2 server: {}", m);
+
         // In aggregated mode the only request tProxy sends upstream is its own, for the shared
         // channel; miners are served from that channel. A success for any other request answers
         // a request that was never sent upstream: it is dropped, and the miner requests waiting
         // for the shared channel keep waiting.
         if self.mode.is_aggregated() && m.request_id != OWN_CHANNEL_REQUEST_ID {
-            error!(
+            warn!(
                 request_id = m.request_id,
-                "Ignoring OpenExtendedMiningChannelSuccess for a request tProxy did not send upstream"
+                "Ignoring OpenExtendedMiningChannelSuccess for a request tProxy did not send to the SV2 server"
             );
             return Err(TproxyError::log(TproxyErrorKind::PendingChannelNotFound(
                 m.request_id,
@@ -92,10 +97,10 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                     channel_id = m.channel_id,
                     %target,
                     %max_target,
-                    "tProxy's own channel opened with a target easier than the requested max_target"
+                    "tProxy's own SV2 channel opened with a target easier than the requested max_target"
                 );
             }
-            info!(channel_id = m.channel_id, "tProxy's own channel is open");
+            info!("tProxy's own SV2 channel {} is open", m.channel_id);
             return self
                 .idle_channel_answered(Some((m.channel_id, m.group_channel_id)))
                 .await;
@@ -113,13 +118,16 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
             .pending_downstream_channels
             .remove(&m.request_id)
             .ok_or_else(|| {
-                error!("No pending channel found for request_id: {}", m.request_id);
+                error!(
+                    request_id = m.request_id,
+                    "No pending channel found for request ID"
+                );
                 TproxyError::log(TproxyErrorKind::PendingChannelNotFound(m.request_id))
             })?
             .1;
 
         if let Some(conflicting_id) = self.colliding_channel_id(m.channel_id, m.group_channel_id) {
-            error!(
+            warn!(
                 channel_id = m.channel_id,
                 group_channel_id = m.group_channel_id,
                 "Rejecting OpenExtendedMiningChannelSuccess with a colliding channel ID"
@@ -133,7 +141,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         // that cannot satisfy it must reject the open instead.
         let initial_target = Target::from_le_bytes(m.target.to_array());
         if initial_target > max_target {
-            error!(
+            warn!(
                 channel_id = m.channel_id,
                 %initial_target,
                 %max_target,
@@ -147,13 +155,16 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
             self.upstream_max_target_key(m.channel_id),
             UpstreamMaxTarget::new(max_target),
         );
+        // In non-aggregated mode the SV1 server announces each channel with its SV1 client.
+        if self.mode.is_aggregated() {
+            info!(
+                "SV2 channel {} opened, mining as {}",
+                m.channel_id,
+                aggregated_upstream_user_identity(&user_identity)
+            );
+        }
 
         let success = {
-            info!(
-                "Received: {:?}, user_identity: {}, nominal_hashrate: {}",
-                m, user_identity, nominal_hashrate
-            );
-
             let full_extranonce_size = m.extranonce_size as usize + m.extranonce_prefix.len();
 
             self.group_channels.with_mut_or_insert_with(
@@ -163,7 +174,12 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                     group_channel
                         .add_channel_id(m.channel_id, full_extranonce_size)
                         .map_err(|e| {
-                            error!("Failed to add channel id to group channel: {:?}", e);
+                            warn!(
+                                error = ?e,
+                                channel_id = m.channel_id,
+                                group_channel_id = m.group_channel_id,
+                                "Failed to add channel ID to group channel"
+                            );
                             TproxyError::fallback(
                                 TproxyErrorKind::FailedToAddChannelIdToGroupChannel(e),
                             )
@@ -190,10 +206,11 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                 if (m.extranonce_size as usize)
                     < AGGREGATED_TPROXY_LOCAL_PREFIX_BYTES as usize + downstream_extranonce_len
                 {
-                    error!(
-                        "Upstream-granted rollable size ({} bytes) is smaller than minimum required ({} bytes) in aggregated mode",
-                        m.extranonce_size,
-                        AGGREGATED_TPROXY_LOCAL_PREFIX_BYTES as usize + downstream_extranonce_len,
+                    warn!(
+                        granted_extranonce_size = m.extranonce_size,
+                        required_min_size = AGGREGATED_TPROXY_LOCAL_PREFIX_BYTES as usize
+                            + downstream_extranonce_len,
+                        "Upstream-granted rollable extranonce size is smaller than required minimum in aggregated mode"
                     );
                     return Err(TproxyError::fallback(
                         TproxyErrorKind::OpenMiningChannelError,
@@ -213,10 +230,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                     stratum_apps::utils::extranonce_allocator_seed(),
                 )
                 .map_err(|e| {
-                    error!(
-                        "Failed to create ExtranonceAllocator from upstream: {:?}",
-                        e
-                    );
+                    warn!(error = ?e, "Failed to create ExtranonceAllocator from upstream prefix");
                     TproxyError::fallback(TproxyErrorKind::OpenMiningChannelError)
                 })?;
 
@@ -245,10 +259,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                 .map_err(|e| {
                     // an upstream that hands out a target no share can meet is misbehaving, so
                     // fall back
-                    error!(
-                        "Upstream OpenExtendedMiningChannelSuccess rejected: {:?}",
-                        e
-                    );
+                    warn!(error = ?e, "Upstream OpenExtendedMiningChannel.Success rejected by channel manager");
                     TproxyError::fallback(TproxyErrorKind::OpenMiningChannelError)
                 })?;
                 self.extended_channels
@@ -283,9 +294,10 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                 // allocator and absorb the slack as zero-padding so the miner
                 // still rolls exactly `downstream_extranonce_len` bytes.
                 if (m.extranonce_size as usize) < downstream_extranonce_len {
-                    error!(
-                        "Upstream-granted rollable size ({} bytes) is smaller than requested ({} bytes) in non-aggregated mode",
-                        m.extranonce_size, downstream_extranonce_len,
+                    warn!(
+                        granted_extranonce_size = m.extranonce_size,
+                        requested_size = downstream_extranonce_len,
+                        "Upstream-granted rollable size is smaller than requested in non-aggregated mode"
                     );
                     return Err(TproxyError::fallback(
                         TproxyErrorKind::OpenMiningChannelError,
@@ -302,7 +314,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                     // rewriting.
                     let prefix = ExtranoncePrefix::from_wire(upstream_prefix_bytes.clone())
                         .map_err(|e| {
-                            error!("Upstream extranonce prefix rejected by from_wire: {:?}", e);
+                            error!(error = ?e, "Upstream extranonce prefix rejected by from_wire");
                             TproxyError::shutdown(TproxyErrorKind::OpenMiningChannelError)
                         })?;
                     (prefix, upstream_prefix_bytes)
@@ -311,9 +323,9 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                         bytes_needed(NON_AGGREGATED_TPROXY_MAX_CHANNELS) as usize;
                     if (m.extranonce_size as usize) < local_index_bytes + downstream_extranonce_len
                     {
-                        error!(
-                            "Upstream-granted rollable size ({} bytes) leaves no room for allocator local_index in non-aggregated mode",
-                            m.extranonce_size,
+                        warn!(
+                            granted_extranonce_size = m.extranonce_size,
+                            "Upstream-granted rollable size leaves no room for allocator local index in non-aggregated mode"
                         );
                         return Err(TproxyError::fallback(
                             TproxyErrorKind::OpenMiningChannelError,
@@ -342,16 +354,13 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                         stratum_apps::utils::extranonce_allocator_seed(),
                     )
                     .map_err(|e| {
-                        error!(
-                            "Failed to create ExtranonceAllocator from upstream: {:?}",
-                            e
-                        );
+                        warn!(error = ?e, "Failed to create ExtranonceAllocator from upstream prefix");
                         TproxyError::fallback(TproxyErrorKind::OpenMiningChannelError)
                     })?;
                     let prefix = allocator
                         .allocate_extended(downstream_extranonce_len)
                         .map_err(|e| {
-                            error!("Failed to allocate extended extranonce prefix: {:?}", e);
+                            warn!(error = ?e, "Failed to allocate extended extranonce prefix");
                             TproxyError::fallback(TproxyErrorKind::OpenMiningChannelError)
                         })?;
                     let wire_bytes = prefix.as_bytes().to_vec();
@@ -377,10 +386,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                 .map_err(|e| {
                     // an upstream that hands out a target no share can meet is misbehaving, so
                     // fall back
-                    error!(
-                        "Upstream OpenExtendedMiningChannelSuccess rejected: {:?}",
-                        e
-                    );
+                    warn!(error = ?e, "Upstream OpenExtendedMiningChannel.Success rejected by channel manager");
                     TproxyError::fallback(TproxyErrorKind::OpenMiningChannelError)
                 })?;
                 self.extended_channels
@@ -411,7 +417,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                 ))
                 .await
                 .map_err(|e| {
-                    error!("Failed to send OpenExtendedMiningChannelSuccess: {:?}", e);
+                    debug!(error = ?e, "Failed to forward message (channel closed)");
                     TproxyError::shutdown(TproxyErrorKind::ChannelErrorSender)
                 })?;
             self.sv1_advertised_extranonce_prefixes.insert(
@@ -446,11 +452,18 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         m: OpenMiningChannelErrorOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        warn!("Received: {}", m);
+        debug!("Received from SV2 server: {}", m);
         if self.idle_channel_request(m.request_id)?.is_some() {
-            warn!("The upstream refused tProxy's own channel, tProxy carries on without it");
+            warn!(
+                error_code = %m.error_code.as_str(),
+                "SV2 server refused tProxy's own SV2 channel; carrying on without it"
+            );
             return self.idle_channel_answered(None).await;
         }
+        warn!(
+            error_code = %m.error_code.as_str(),
+            "SV2 server refused to open an SV2 channel; disconnecting all SV1 clients"
+        );
         Err(TproxyError::fallback(
             TproxyErrorKind::OpenMiningChannelError,
         ))
@@ -462,7 +475,13 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         m: UpdateChannelErrorOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        warn!("Received: {}", m);
+        debug!("Received from SV2 server: {}", m);
+        let error_code = m.error_code.as_str();
+        warn!(
+            channel_id = m.channel_id,
+            error_code = %error_code,
+            "SV2 server rejected UpdateChannel; keeping previous target"
+        );
         // The upstream rejected a `max_target` change, so a value it accepted stays in force.
         let key = self.upstream_max_target_key(m.channel_id);
         self.upstream_max_targets.with_mut(&key, |bound| {
@@ -477,12 +496,17 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         m: CloseChannelOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        info!("Received: {}", m);
+        debug!("Received from SV2 server: {}", m);
         // are we working in aggregated mode?
         if self.mode.is_aggregated() {
             // even if aggregated channel_id != m.channel_id, we should trigger fallback
             // because why would a sane server send a CloseChannel message to a different
             // channel?
+            warn!(
+                channel_id = m.channel_id,
+                reason_code = %m.reason_code.as_str(),
+                "SV2 server closed SV2 channel; disconnecting all SV1 clients"
+            );
             return Err(TproxyError::fallback(
                 TproxyErrorKind::AggregatedChannelClosed,
             ));
@@ -526,9 +550,9 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
             closed_channel_ids = vec![m.channel_id];
             self.remove_channel_from_groups(m.channel_id);
         } else {
-            error!(
-                "Channel Id not found: {}, ignoring CloseChannel message",
-                m.channel_id
+            debug!(
+                channel_id = m.channel_id,
+                "Ignoring CloseChannel for unknown channel ID"
             );
             return Err(TproxyError::log(TproxyErrorKind::ChannelNotFound));
         }
@@ -549,10 +573,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                 .send(MiningOwned::CloseChannel(close))
                 .await
                 .map_err(|error| {
-                    error!(
-                        channel_id,
-                        "Failed to forward upstream CloseChannel to SV1 server: {error:?}"
-                    );
+                    debug!(error = ?error, channel_id, "Failed to forward message (channel closed)");
                     TproxyError::shutdown(TproxyErrorKind::ChannelErrorSender)
                 })?;
         }
@@ -567,9 +588,11 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         m: SetExtranoncePrefixOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        warn!("Received: {}", m);
+        debug!("Received from SV2 server: {}", m);
         if self.addresses_idle_channel(m.channel_id)? {
-            debug!("Ignoring SetExtranoncePrefix for tProxy's own channel, which serves no miner");
+            debug!(
+                "Ignoring SetExtranoncePrefix for tProxy's own SV2 channel, which serves no miner"
+            );
             return Ok(());
         }
 
@@ -586,7 +609,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                 })
                 .ok_or_else(|| TproxyError::shutdown(TproxyErrorKind::ChannelNotFound))?;
             if m.channel_id != upstream_channel_id {
-                warn!(
+                debug!(
                     channel_id = m.channel_id,
                     upstream_channel_id,
                     "Ignoring SetExtranoncePrefix for unknown aggregated channel"
@@ -696,7 +719,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                 Ok(())
             },
         ) else {
-            warn!(
+            debug!(
                 channel_id,
                 "Ignoring SetExtranoncePrefix for unknown channel"
             );
@@ -715,7 +738,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         m: SubmitSharesSuccessOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        info!("Received: {} ✅", m);
+        debug!("Received from SV2 server: {}", m);
 
         // In aggregated mode, the Pool responds with the upstream channel ID, but the
         // channel is stored under AGGREGATED_CHANNEL_ID in the shared channel map.
@@ -740,8 +763,20 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         m: SubmitSharesErrorOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        warn!("Received: {} ❌", m);
+        debug!("Received from SV2 server: {}", m);
         let error_code = m.error_code.as_str();
+        if error_code == "stale-share" {
+            info!(
+                "SV2 server rejected a stale share on SV2 channel {}",
+                m.channel_id
+            );
+        } else {
+            warn!(
+                channel_id = m.channel_id,
+                error_code = %error_code,
+                "SV2 server rejected a share"
+            );
+        }
 
         let key = if self.mode.is_aggregated() {
             AGGREGATED_CHANNEL_ID
@@ -763,10 +798,8 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         m: NewMiningJobOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        warn!("Received: {}", m);
-        warn!(
-            "⚠️ Cannot process NewMiningJob since Translator Proxy supports only extended mining jobs. Ignoring."
-        );
+        debug!("Received from SV2 server: {}", m);
+        warn!("NewMiningJob ignored: Translator Proxy only supports extended mining jobs");
         Ok(())
     }
 
@@ -776,9 +809,11 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         m: NewExtendedMiningJobOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        info!("Received: {}", m);
+        debug!("Received from SV2 server: {}", m);
         if self.addresses_idle_channel(m.channel_id)? {
-            debug!("Ignoring NewExtendedMiningJob for tProxy's own channel, which serves no miner");
+            debug!(
+                "Ignoring NewExtendedMiningJob for tProxy's own SV2 channel, which serves no miner"
+            );
             return Ok(());
         }
 
@@ -787,12 +822,29 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         // otherwise valid miner work during local validation. Treat the inconsistent upstream
         // response as a connection failure before exposing the job to any downstream.
         if !m.version_rolling_allowed {
-            error!(
-                "Upstream sent a NewExtendedMiningJob with version rolling disabled after accepting it as a required feature"
+            warn!(
+                channel_id = m.channel_id,
+                "Upstream sent NewExtendedMiningJob with version rolling disabled after accepting it as a required feature"
             );
             return Err(TproxyError::fallback(
                 TproxyErrorKind::VersionRollingNotAllowed,
             ));
+        }
+
+        let (channels, _, prev_hash) = self.describe_job_target(m.channel_id);
+        match (m.is_future(), prev_hash) {
+            (true, _) => info!(
+                "Future job {} received from the SV2 server for {channels}, waiting for its previous block hash",
+                m.job_id
+            ),
+            (false, Some(prev_hash)) => info!(
+                "Job {} received from the SV2 server for {channels} (previous block hash {prev_hash})",
+                m.job_id
+            ),
+            (false, None) => info!(
+                "Job {} received from the SV2 server for {channels}",
+                m.job_id
+            ),
         }
 
         let m_static = m.clone();
@@ -823,7 +875,10 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                     group_channel_id.get_or_insert(channel_id);
                 });
                 let Some(group_channel_id) = group_channel_id else {
-                    error!("Aggregated channel does not belong to any group channel");
+                    warn!(
+                        aggregated_channel_id,
+                        "Aggregated channel does not belong to any group channel"
+                    );
                     return Err(TproxyError::fallback(TproxyErrorKind::ChannelNotFound));
                 };
 
@@ -838,7 +893,11 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                             extended_channel
                                 .on_new_extended_mining_job(m_static.clone())
                                 .map_err(|e| {
-                                    error!("Failed to process new extended mining job: {:?}", e);
+                                    warn!(
+                                        error = ?e,
+                                        channel_id = m_static.channel_id,
+                                        "Failed to process new extended mining job"
+                                    );
                                     TproxyError::fallback(
                                         TproxyErrorKind::FailedToProcessNewExtendedMiningJob,
                                     )
@@ -855,9 +914,9 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                 } else {
                     // we got a nonsense channel id, we should log an error and ignore the
                     // message
-                    error!(
-                        "Channel not found: {}, ignoring NewExtendedMiningJob message",
-                        m_static.channel_id
+                    debug!(
+                        channel_id = m_static.channel_id,
+                        "Ignoring NewExtendedMiningJob for unknown channel"
                     );
                     return Err(TproxyError::log(TproxyErrorKind::ChannelNotFound));
                 }
@@ -868,9 +927,9 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                     .with_mut(&m.channel_id, |group_channel| {
                         let full_extranonce_size =
                             group_channel.get_full_extranonce_size().ok_or_else(|| {
-                                error!(
-                                    "Group channel {} has no full extranonce size",
-                                    m.channel_id
+                                warn!(
+                                    group_channel_id = m.channel_id,
+                                    "Group channel has no full extranonce size"
                                 );
                                 TproxyError::fallback(TproxyErrorKind::ChannelNotFound)
                             })?;
@@ -893,9 +952,10 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                                     // update each channel state
                                     channel.on_new_extended_mining_job(job.clone()).map_err(
                                         |e| {
-                                            error!(
-                                                "Failed to process new extended mining job: {:?}",
-                                                e
+                                            warn!(
+                                                error = ?e,
+                                                channel_id,
+                                                "Failed to process new extended mining job"
                                             );
                                             TproxyError::fallback(
                                             TproxyErrorKind::FailedToProcessNewExtendedMiningJob,
@@ -933,7 +993,11 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                         channel
                             .on_new_extended_mining_job(m_static.clone())
                             .map_err(|e| {
-                                error!("Failed to process new extended mining job: {:?}", e);
+                                warn!(
+                                    error = ?e,
+                                    channel_id = m_static.channel_id,
+                                    "Failed to process new extended mining job"
+                                );
                                 TproxyError::fallback(
                                     TproxyErrorKind::FailedToProcessNewExtendedMiningJob,
                                 )
@@ -946,9 +1010,9 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                         })
                     });
                 let Some(message) = message else {
-                    error!(
-                        "Channel not found: {}, ignoring NewExtendedMiningJob message",
-                        m_static.channel_id
+                    debug!(
+                        channel_id = m_static.channel_id,
+                        "Ignoring NewExtendedMiningJob for unknown channel"
                     );
                     return Err(TproxyError::log(TproxyErrorKind::ChannelNotFound));
                 };
@@ -974,11 +1038,18 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         m: SetNewPrevHashOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        info!("Received: {}", m);
+        debug!("Received from SV2 server: {}", m);
         if self.addresses_idle_channel(m.channel_id)? {
-            debug!("Ignoring SetNewPrevHash for tProxy's own channel, which serves no miner");
+            debug!("Ignoring SetNewPrevHash for tProxy's own SV2 channel, which serves no miner");
             return Ok(());
         }
+        let (channels, plural, _) = self.describe_job_target(m.channel_id);
+        info!(
+            "New previous block hash {} from the SV2 server, {channels} {} job {}",
+            format_prev_hash(&m.prev_hash.to_array()),
+            if plural { "start" } else { "starts" },
+            m.job_id
+        );
         let mut m_static = m.clone();
 
         // we update the channel states and keep track of the messages that need to be sent to the
@@ -1004,7 +1075,10 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                         group_channel_id.get_or_insert(channel_id);
                     });
                     let Some(group_channel_id) = group_channel_id else {
-                        error!("Aggregated channel does not belong to any group channel");
+                        warn!(
+                            aggregated_channel_id,
+                            "Aggregated channel does not belong to any group channel"
+                        );
                         return Err(TproxyError::fallback(TproxyErrorKind::ChannelNotFound));
                     };
 
@@ -1028,7 +1102,11 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                                 extended_channel
                                     .on_set_new_prev_hash(m_static.clone())
                                     .map_err(|e| {
-                                        error!("Failed to set new prev hash: {:?}", e);
+                                        warn!(
+                                            error = ?e,
+                                            channel_id = m.channel_id,
+                                            "Failed to set new previous hash"
+                                        );
                                         TproxyError::fallback(
                                             TproxyErrorKind::FailedToProcessSetNewPrevHash,
                                         )
@@ -1058,9 +1136,9 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                     } else {
                         // we got a nonsense channel id, we should log an error and ignore
                         // the message
-                        warn!(
-                            "Channel not found: {}, ignoring SetNewPrevHash message",
-                            m_static.channel_id
+                        debug!(
+                            channel_id = m_static.channel_id,
+                            "Ignoring SetNewPrevHash for unknown channel"
                         );
                         return Err(TproxyError::log(TproxyErrorKind::ChannelNotFound));
                     }
@@ -1072,7 +1150,11 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                             group_channel
                                 .on_set_new_prev_hash(m_static.clone())
                                 .map_err(|e| {
-                                    error!("Failed to set new prev hash: {:?}", e);
+                                    warn!(
+                                        error = ?e,
+                                        group_channel_id = m.channel_id,
+                                        "Failed to set new previous hash on group channel"
+                                    );
                                     TproxyError::fallback(
                                         TproxyErrorKind::FailedToProcessSetNewPrevHash,
                                     )
@@ -1090,7 +1172,11 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                                     .with_mut(&channel_id, |channel| {
                                         channel.on_set_new_prev_hash(m_static.clone()).map_err(
                                             |e| {
-                                                error!("Failed to set new prev hash: {:?}", e);
+                                                warn!(
+                                                    error = ?e,
+                                                    channel_id,
+                                                    "Failed to set new previous hash on channel"
+                                                );
                                                 TproxyError::fallback(
                                                     TproxyErrorKind::FailedToProcessSetNewPrevHash,
                                                 )
@@ -1136,7 +1222,11 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                                 channel
                                     .on_set_new_prev_hash(m_static.clone())
                                     .map_err(|e| {
-                                        error!("Failed to set new prev hash: {:?}", e);
+                                        warn!(
+                                            error = ?e,
+                                            channel_id = m_static.channel_id,
+                                            "Failed to set new previous hash"
+                                        );
                                         TproxyError::fallback(
                                             TproxyErrorKind::FailedToProcessSetNewPrevHash,
                                         )
@@ -1151,9 +1241,9 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                     let Some(new_extended_mining_job_message) = messages else {
                         // we got a nonsense channel id, we should log an error and ignore the
                         // message
-                        warn!(
-                            "Channel not found: {}, ignoring SetNewPrevHash message",
-                            m_static.channel_id
+                        debug!(
+                            channel_id = m_static.channel_id,
+                            "Ignoring SetNewPrevHash for unknown channel"
                         );
                         return Err(TproxyError::log(TproxyErrorKind::ChannelNotFound));
                     };
@@ -1177,7 +1267,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                 .send(MiningOwned::SetNewPrevHash(message))
                 .await
                 .map_err(|e| {
-                    error!("Failed to send SetNewPrevHash: {:?}", e);
+                    debug!(error = ?e, "Failed to forward message (channel closed)");
                     TproxyError::shutdown(TproxyErrorKind::ChannelErrorSender)
                 })?;
         }
@@ -1196,9 +1286,9 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         m: SetCustomMiningJobSuccessOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        warn!("Received: {}", m);
+        debug!("Received from SV2 server: {}", m);
         warn!(
-            "⚠️ Cannot process SetCustomMiningJobSuccess since Translator Proxy does not support custom mining jobs. Ignoring."
+            "Ignoring unexpected SetCustomMiningJob.Success: Translator Proxy does not support custom mining jobs"
         );
         Err(TproxyError::log(TproxyErrorKind::UnexpectedMessage(
             0,
@@ -1212,9 +1302,9 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         m: SetCustomMiningJobErrorOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        warn!("Received: {}", m);
+        debug!("Received from SV2 server: {}", m);
         warn!(
-            "⚠️ Cannot process SetCustomMiningJobError since Translator Proxy does not support custom mining jobs. Ignoring."
+            "Ignoring unexpected SetCustomMiningJob.Error: Translator Proxy does not support custom mining jobs"
         );
         Err(TproxyError::log(TproxyErrorKind::UnexpectedMessage(
             0,
@@ -1235,7 +1325,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         m: SetTargetOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        info!("Received: {}", m);
+        debug!("Received from SV2 server: {}", m);
         if self.addresses_idle_channel(m.channel_id)? {
             let target = Target::from_le_bytes(m.target.to_array());
             let max_target = self
@@ -1251,9 +1341,11 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                     channel_id = m.channel_id,
                     %target,
                     %max_target,
-                    "The upstream set tProxy's own channel to a target easier than the requested max_target"
+                    "SV2 server set tProxy's own SV2 channel to a target easier than the requested max_target"
                 ),
-                _ => debug!("Ignoring SetTarget for tProxy's own channel, which serves no miner"),
+                _ => {
+                    debug!("Ignoring SetTarget for tProxy's own SV2 channel, which serves no miner")
+                }
             }
             return Ok(());
         }
@@ -1281,7 +1373,10 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                     group_channel_id.get_or_insert(channel_id);
                 });
                 let Some(group_channel_id) = group_channel_id else {
-                    error!("Aggregated channel does not belong to any group channel");
+                    warn!(
+                        aggregated_channel_id,
+                        "Aggregated channel does not belong to any group channel"
+                    );
                     return Err(TproxyError::fallback(TproxyErrorKind::ChannelNotFound));
                 };
 
@@ -1295,7 +1390,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                         channel
                             .set_target(Target::from_le_bytes(m.target.to_array()))
                             .map_err(|e| {
-                                error!("Upstream SetTarget rejected: {:?}", e);
+                                warn!(error = ?e, "Upstream SetTarget rejected by channel manager");
                                 TproxyError::fallback(TproxyErrorKind::FailedToProcessSetTarget)
                             })
                     })?;
@@ -1306,9 +1401,9 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                 } else {
                     // we got a nonsense channel id, we should log an error and ignore the
                     // message
-                    warn!(
-                        "Channel not found: {}, ignoring SetTarget message",
-                        m_static.channel_id
+                    debug!(
+                        channel_id = m_static.channel_id,
+                        "Ignoring SetTarget for unknown channel"
                     );
                     return Err(TproxyError::log(TproxyErrorKind::ChannelNotFound));
                 }
@@ -1329,7 +1424,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                         })
                         .ok_or(TproxyError::fallback(TproxyErrorKind::ChannelNotFound))?
                         .map_err(|e| {
-                            error!("Upstream SetTarget rejected: {:?}", e);
+                            warn!(error = ?e, channel_id, "Upstream SetTarget rejected by channel manager");
                             TproxyError::fallback(TproxyErrorKind::FailedToProcessSetTarget)
                         })?;
 
@@ -1346,14 +1441,14 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                 }) else {
                     // we got a nonsense channel id, we should log an error and ignore the
                     // message
-                    warn!(
-                        "Channel not found: {}, ignoring SetTarget message",
-                        m_static.channel_id
+                    debug!(
+                        channel_id = m_static.channel_id,
+                        "Ignoring SetTarget for unknown channel"
                     );
                     return Err(TproxyError::log(TproxyErrorKind::ChannelNotFound));
                 };
                 res.map_err(|e| {
-                    error!("Upstream SetTarget rejected: {:?}", e);
+                    warn!(error = ?e, channel_id = m.channel_id, "Upstream SetTarget rejected by channel manager");
                     TproxyError::fallback(TproxyErrorKind::FailedToProcessSetTarget)
                 })?;
 
@@ -1370,7 +1465,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                 .send(MiningOwned::SetTarget(message))
                 .await
                 .map_err(|e| {
-                    error!("Failed to send SetTarget: {:?}", e);
+                    debug!(error = ?e, "Failed to forward message (channel closed)");
                     TproxyError::shutdown(TproxyErrorKind::ChannelErrorSender)
                 })?;
         }
@@ -1384,10 +1479,10 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         m: SetGroupChannelOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        info!("Received: {}", m);
+        debug!("Received from SV2 server: {}", m);
 
         if m.group_channel_id == AGGREGATED_CHANNEL_ID {
-            error!(
+            warn!(
                 group_channel_id = m.group_channel_id,
                 "Rejecting SetGroupChannel that uses tProxy's reserved broadcast identifier"
             );
@@ -1425,7 +1520,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                 ));
             }
         } else if self.extended_channels.contains_key(&m.group_channel_id) {
-            error!(
+            warn!(
                 group_channel_id = m.group_channel_id,
                 "Rejecting SetGroupChannel that reinterprets an extended channel ID"
             );
@@ -1459,7 +1554,12 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
             replacement_group
                 .add_channel_id(*channel_id, full_extranonce_size)
                 .map_err(|error| {
-                    error!("Failed to add channel id to group channel: {error:?}");
+                    warn!(
+                        error = ?error,
+                        channel_id = *channel_id,
+                        group_channel_id = m.group_channel_id,
+                        "Failed to add channel ID to group channel"
+                    );
                     TproxyError::fallback(TproxyErrorKind::FailedToAddChannelIdToGroupChannel(
                         error,
                     ))
@@ -1531,12 +1631,60 @@ impl ChannelManager {
                     full_extranonce_size,
                 )
                 .map_err(|e| {
-                    error!("NewExtendedMiningJob failed payout verification: {e}");
+                    warn!(error = %e, "NewExtendedMiningJob failed payout verification");
                     TproxyError::fallback(TproxyErrorKind::PayoutVerificationFailed(e.to_string()))
                 })?;
         }
 
         Ok(())
+    }
+
+    // Names, for operator-facing log lines, the SV2 channels a message sent to `channel_id`
+    // applies to, whether there are several, and the previous block hash they currently mine on.
+    //
+    // A message sent to a group channel applies to every channel in it; in aggregated mode that
+    // is the one aggregated channel.
+    fn describe_job_target(&self, channel_id: ChannelId) -> (String, bool, Option<String>) {
+        let prev_hash_of = |key: ChannelId| {
+            self.extended_channels
+                .with(&key, |channel| {
+                    channel
+                        .get_chain_tip()
+                        .map(|tip| format_prev_hash(&tip.prev_hash().to_array()))
+                })
+                .flatten()
+        };
+        if self.mode.is_aggregated() {
+            let id = self
+                .extended_channels
+                .with(&AGGREGATED_CHANNEL_ID, |channel| channel.get_channel_id())
+                .unwrap_or(channel_id);
+            return (
+                format!("SV2 channel {id}"),
+                false,
+                prev_hash_of(AGGREGATED_CHANNEL_ID),
+            );
+        }
+        match self.group_channels.with(&channel_id, |group| {
+            group.get_channel_ids().copied().collect::<Vec<_>>()
+        }) {
+            Some(members) => (
+                match members.as_slice() {
+                    [member] => format!("SV2 channel {member}"),
+                    _ => format!(
+                        "{} SV2 channels (group channel {channel_id})",
+                        members.len()
+                    ),
+                },
+                members.len() != 1,
+                members.first().and_then(|&member| prev_hash_of(member)),
+            ),
+            None => (
+                format!("SV2 channel {channel_id}"),
+                false,
+                prev_hash_of(channel_id),
+            ),
+        }
     }
 }
 

@@ -34,7 +34,7 @@ use stratum_apps::{
     },
 };
 use tokio::net::TcpStream;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, trace, warn};
 
 use crate::{
     error::{self, Action, JDCError, JDCErrorKind, JDCResult, LoopControl},
@@ -104,14 +104,14 @@ impl Upstream {
 
         match e.action {
             Action::Log => {
-                warn!(
+                debug!(
                     error_kind = ?e.kind,
                     "{context} returned a log-only error"
                 );
                 LoopControl::Continue
             }
             Action::Fallback => {
-                warn!(
+                debug!(
                     error_kind = ?e.kind,
                     "{context} requested fallback"
                 );
@@ -119,7 +119,7 @@ impl Upstream {
                 LoopControl::Break
             }
             Action::Shutdown => {
-                warn!(
+                error!(
                     error_kind = ?e.kind,
                     "{context} requested shutdown"
                 );
@@ -154,9 +154,11 @@ impl Upstream {
         let candidate_addrs = resolve_host(&upstream_entry.pool_host, upstream_entry.pool_port)
             .await
             .map_err(|e| {
-                error!(
-                    "Failed to resolve pool address {}:{}: {e}",
-                    upstream_entry.pool_host, upstream_entry.pool_port
+                warn!(
+                    host = %upstream_entry.pool_host,
+                    port = upstream_entry.pool_port,
+                    error = %e,
+                    "Failed to resolve SV2 server address; preparing fallback"
                 );
                 JDCError::fallback(JDCErrorKind::NetworkHelpersError(e.into()))
             })?;
@@ -171,13 +173,13 @@ impl Upstream {
         .map_err(JDCError::fallback)?
         .map_err(JDCError::fallback)?;
         let addr = stream.peer_addr().map_err(JDCError::fallback)?;
-        info!("Connected to upstream at {}", addr);
+        debug!(%addr, "Connected to upstream");
         debug!("Begin with noise setup in upstream connection");
 
         let (noise_stream_reader, noise_stream_writer) = tokio::select! {
             biased;
             _ = cancellation_token.cancelled() => {
-                info!("Shutdown received during handshake, dropping connection");
+                debug!("Shutdown signal received during upstream Noise handshake, aborting connection");
                 Err(JDCError::shutdown(JDCErrorKind::CouldNotInitiateSystem))
             }
             result = connect_with_noise(stream, upstream_entry.authority_pubkey) => {
@@ -223,39 +225,28 @@ impl Upstream {
         min_version: u16,
         max_version: u16,
     ) -> JDCResult<(), error::Upstream> {
-        info!("Upstream: initiating SV2 handshake...");
         let setup_connection =
             get_setup_connection_message(min_version, max_version, &self.address)
                 .map_err(JDCError::shutdown)?;
-        debug!(?setup_connection, "Prepared `SetupConnection` message");
+        debug!("Sending to SV2 server: {setup_connection}");
         let sv2_frame = OutboundFrame::from_message(Message::Common(setup_connection.into()))
             .map_err(JDCError::shutdown)?;
-        debug!(?sv2_frame, "Encoded `SetupConnection` frame");
 
         // Send SetupConnection
         if let Err(e) = self.upstream_io.upstream_sender.send(sv2_frame).await {
-            error!(?e, "Failed to send `SetupConnection` frame to upstream");
+            debug!(error = ?e, "Failed to forward message (channel closed)");
             return Err(JDCError::fallback(JDCErrorKind::ChannelErrorSender));
         }
-        info!("Sent `SetupConnection` to upstream, awaiting response...");
 
-        let incoming_frame = match self.upstream_io.upstream_receiver.recv().await {
-            Ok(frame) => {
-                debug!(?frame, "Received raw inbound frame during handshake");
-                frame
-            }
+        let mut incoming: InboundFrame = match self.upstream_io.upstream_receiver.recv().await {
+            Ok(frame) => frame,
             Err(e) => {
-                error!(?e, "Upstream closed connection during handshake");
+                warn!(error = ?e, "SV2 server connection closed during handshake; preparing fallback");
                 return Err(JDCError::fallback(e));
             }
         };
 
-        let mut incoming: InboundFrame = incoming_frame;
-        debug!(?incoming, "Decoded inbound handshake frame");
-
         let header = incoming.header();
-
-        info!(ext_type = ?header.ext_type(), msg_type = ?header.msg_type(), "Dispatching inbound handshake message");
 
         if header.ext_type() != 0
             || !matches!(
@@ -284,10 +275,6 @@ impl Upstream {
     /// The supported extensions are stored for potential retry if the server requires additional
     /// extensions.
     async fn send_request_extensions(&mut self) -> JDCResult<(), error::Upstream> {
-        info!(
-            "Sending RequestExtensions to upstream with required extensions: {:?}",
-            self.required_extensions
-        );
         if self.required_extensions.is_empty() {
             return Ok(());
         }
@@ -300,10 +287,7 @@ impl Upstream {
             requested_extensions,
         };
 
-        info!(
-            "Sending RequestExtensions to upstream with required extensions: {:?}",
-            self.required_extensions
-        );
+        debug!("Sending to SV2 server: {request_extensions}");
 
         let sv2_frame =
             OutboundFrame::from_message(AnyMessageOwned::Extensions(request_extensions.into()))
@@ -314,11 +298,10 @@ impl Upstream {
             .send(sv2_frame)
             .await
             .map_err(|e| {
-                error!(?e, "Failed to send RequestExtensions to upstream");
+                debug!(error = ?e, "Failed to forward message (channel closed)");
                 JDCError::fallback(JDCErrorKind::ChannelErrorSender)
             })?;
 
-        info!("Sent RequestExtensions to upstream");
         Ok(())
     }
 
@@ -349,16 +332,15 @@ impl Upstream {
                     biased;
 
                     _ = cancellation_token.cancelled() => {
-                        info!("Upstream: received shutdown signal");
+                        debug!("Upstream received shutdown signal");
                         break;
                     }
                     _ = fallback_token.cancelled() => {
-                        info!("Upstream: fallback triggered");
+                        debug!("Upstream fallback triggered");
                         break;
                     }
                     received = self.upstream_io.upstream_receiver.recv() => {
                         if let Err(e) = self_clone_1.handle_message_from_upstream(received).await {
-                            error!(error = ?e, "Upstream: error handling pool message.");
                             if let LoopControl::Break = Self::handle_error_action(
                                 "Upstream::handle_message_from_upstream",
                                 &e,
@@ -371,7 +353,6 @@ impl Upstream {
                     }
                     received = self.upstream_io.channel_manager_receiver.recv() => {
                         if let Err(e) = self_clone_2.handle_message_from_channel_manager(received).await {
-                            error!(error = ?e, "Upstream: error handling channel manager message.");
                             if let LoopControl::Break = Self::handle_error_action(
                                 "Upstream::handle_message_from_channel_manager",
                                 &e,
@@ -386,7 +367,7 @@ impl Upstream {
                 }
             }
             self.upstream_io.close();
-            warn!("Upstream: unified message loop exited.");
+            debug!("SV2 server connection stopped");
         }));
     }
 
@@ -401,14 +382,12 @@ impl Upstream {
         received: Result<InboundFrame, RecvError>,
     ) -> JDCResult<(), error::Upstream> {
         let mut sv2_frame = received.map_err(JDCError::fallback)?;
-        debug!("Received SV2 frame from upstream.");
         let header = sv2_frame.header();
         let message_type = header.msg_type();
         let extension_type = header.ext_type();
 
         match protocol_message_type(extension_type, message_type) {
             MessageType::Common => {
-                info!(ext_type = ?extension_type, msg_type = ?message_type, "Handling common message from Upstream.");
                 self.handle_common_message_frame_from_server(None, header, sv2_frame.payload())
                     .await?;
             }
@@ -418,12 +397,15 @@ impl Upstream {
                     .send(sv2_frame)
                     .await
                     .map_err(|e| {
-                        error!(error=?e, "Failed to send mining message to channel manager.");
+                        debug!(error = ?e, "Failed to forward message (channel closed)");
                         JDCError::shutdown(JDCErrorKind::ChannelErrorSender)
                     })?;
             }
             _ => {
-                warn!("Received unsupported message type from upstream: {message_type}");
+                debug!(
+                    message_type,
+                    extension_type, "Received unsupported message type from upstream"
+                );
             }
         }
         Ok(())
@@ -438,18 +420,18 @@ impl Upstream {
     ) -> JDCResult<(), error::Upstream> {
         match received {
             Ok(sv2_frame) => {
-                debug!("Received sv2 frame from channel manager, forwarding upstream.");
+                trace!("Channel manager -> SV2 server: forwarding frame");
                 self.upstream_io
                     .upstream_sender
                     .send(sv2_frame)
                     .await
                     .map_err(|e| {
-                        error!(error=?e, "Failed to send sv2 frame to upstream.");
+                        debug!(error = ?e, "Failed to forward message (channel closed)");
                         JDCError::fallback(JDCErrorKind::ChannelErrorSender)
                     })?;
             }
             Err(e) => {
-                warn!(error=?e, "Channel manager receiver closed or errored.");
+                debug!(error = ?e, "Channel manager receiver closed");
             }
         }
         Ok(())

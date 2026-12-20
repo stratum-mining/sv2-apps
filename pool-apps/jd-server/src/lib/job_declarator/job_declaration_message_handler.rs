@@ -26,7 +26,7 @@ use stratum_apps::{
     },
     utils::types::JdToken,
 };
-use tracing::{info, warn};
+use tracing::{debug, warn};
 
 #[cfg_attr(not(test), hotpath::measure_all)]
 impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
@@ -61,7 +61,7 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
         msg: AllocateMiningJobTokenOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        info!("Received: {}", msg);
+        debug!("Received from JDC: {msg}");
         // Shutdown: client_id is always Some; None indicates a bug.
         let client_id =
             client_id.ok_or_else(|| JDSError::shutdown(error::JDSErrorKind::ClientNotFound(0)))?;
@@ -121,7 +121,7 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
         msg: DeclareMiningJobOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        info!("Received: {}", msg);
+        debug!("Received from JDC: {msg}");
         // Shutdown: client_id is always Some; None indicates a bug.
         let client_id =
             client_id.ok_or_else(|| JDSError::shutdown(error::JDSErrorKind::ClientNotFound(0)))?;
@@ -329,7 +329,7 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
         msg: ProvideMissingTransactionsSuccessOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        info!("Received: {}", msg);
+        debug!("Received from JDC: {msg}");
         // Shutdown: client_id is always Some; None indicates a bug.
         let client_id =
             client_id.ok_or_else(|| JDSError::shutdown(error::JDSErrorKind::ClientNotFound(0)))?;
@@ -486,7 +486,7 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
             DeclareMiningJobResult::MissingTransactions(missing_wtxids) => {
                 match pending.next_round(client_id, &missing_wtxids) {
                     Some(unknown_tx_position_list) => {
-                        info!(
+                        debug!(
                             client_id,
                             request_id = msg.request_id,
                             transactions = unknown_tx_position_list.len(),
@@ -538,7 +538,7 @@ impl HandleJobDeclarationMessagesFromClientOwnedAsync for JobDeclarator {
         msg: PushSolutionOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        info!("Received: {}", msg);
+        debug!("Received from JDC: {msg}");
 
         // Shutdown: client_id is always Some; None indicates a bug.
         let client_id =
@@ -584,7 +584,7 @@ impl JobDeclarator {
             })
             .unwrap_or_default();
         for (request_id, token, rounds, received_at) in stale {
-            warn!(
+            debug!(
                 client_id,
                 request_id,
                 "Refusing DeclareMiningJob: the chain tip moved while it waited on the client"
@@ -630,7 +630,7 @@ impl JobDeclarator {
             .await
             .map_err(|e| error::JDSError::disconnect(e, client_id))?;
         if let Some((request_id, outcome)) = answer {
-            info!(
+            debug!(
                 client_id,
                 request_id,
                 outcome = %outcome,

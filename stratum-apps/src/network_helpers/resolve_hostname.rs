@@ -3,7 +3,7 @@ use std::{
     time::Duration,
 };
 
-use tracing::{debug, info};
+use tracing::debug;
 
 /// Maximum time to wait for a DNS lookup before giving up.
 /// DNS resolution should complete in milliseconds on a healthy network;
@@ -71,7 +71,7 @@ pub async fn resolve_host(host: &str, port: u16) -> Result<Vec<SocketAddr>, Reso
     }
 
     // Slow path: perform async DNS resolution
-    info!("Resolving hostname '{host}' via DNS...");
+    debug!(%host, "Resolving hostname via DNS");
     let lookup = format!("{host}:{port}");
     let addrs: Vec<SocketAddr> =
         tokio::time::timeout(DNS_TIMEOUT, tokio::net::lookup_host(&lookup))
@@ -84,7 +84,7 @@ pub async fn resolve_host(host: &str, port: u16) -> Result<Vec<SocketAddr>, Reso
         return Err(ResolveError::NoResults(host.to_string()));
     }
 
-    debug!("Resolved '{host}' -> {addrs:?}");
+    debug!(%host, ?addrs, "Resolved hostname via DNS");
     Ok(addrs)
 }
 
@@ -114,7 +114,7 @@ pub async fn resolve_host_port(addr: &str) -> Result<SocketAddr, ResolveError> {
     }
 
     // Slow path: perform async DNS resolution
-    info!("Resolving address '{addr}' via DNS...");
+    debug!(%addr, "Resolving address via DNS");
     let resolved = tokio::time::timeout(DNS_TIMEOUT, tokio::net::lookup_host(addr))
         .await
         .map_err(|_| ResolveError::Timeout(addr.to_string()))?
@@ -123,7 +123,7 @@ pub async fn resolve_host_port(addr: &str) -> Result<SocketAddr, ResolveError> {
         .next()
         .ok_or_else(|| ResolveError::NoResults(addr.to_string()))?;
 
-    debug!("Resolved '{addr}' -> {resolved}");
+    debug!(%addr, %resolved, "Resolved address via DNS");
     Ok(resolved)
 }
 

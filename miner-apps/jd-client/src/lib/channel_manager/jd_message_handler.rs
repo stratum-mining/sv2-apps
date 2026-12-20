@@ -19,7 +19,7 @@ use stratum_apps::{
     },
     utils::types::OutboundFrame,
 };
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, warn};
 
 use crate::{
     channel_manager::{
@@ -55,7 +55,7 @@ impl HandleJobDeclarationMessagesFromServerOwnedAsync for ChannelManager {
         msg: AllocateMiningJobTokenSuccessOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        info!("Received: {}", msg);
+        debug!("Received: {}", msg);
 
         // Only the answer to a token request JDC sent and has not seen answered is acted on,
         // before it reaches the outputs or the token queue (see `MiningJobTokens`).
@@ -66,7 +66,7 @@ impl HandleJobDeclarationMessagesFromServerOwnedAsync for ChannelManager {
         if !requested {
             warn!(
                 request_id = msg.request_id,
-                "Ignoring AllocateMiningJobToken.Success for a token request JDC did not send or already saw answered"
+                "Ignoring AllocateMiningJobToken.Success for a token request the Job Declarator Client did not send or already saw answered"
             );
             return Ok(());
         }
@@ -105,7 +105,7 @@ impl HandleJobDeclarationMessagesFromServerOwnedAsync for ChannelManager {
                 .send(TemplateDistributionOwned::CoinbaseOutputConstraints(room))
                 .await
                 .map_err(|_e| JDCError::shutdown(JDCErrorKind::ChannelErrorSender))?;
-            info!("Sent updated CoinbaseOutputConstraints to TP channel");
+            debug!("Sent updated CoinbaseOutputConstraints to TP channel");
         } else {
             debug!("Coinbase outputs fit the room reserved, skipping constraints update");
         }
@@ -164,7 +164,7 @@ impl HandleJobDeclarationMessagesFromServerOwnedAsync for ChannelManager {
         msg: DeclareMiningJobErrorOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        warn!("Received: {}", msg);
+        debug!("Received: {}", msg);
 
         // Only a declaration JDC sent and the JDS hasn't answered yet can be rejected. Any other
         // error answers nothing JDC is waiting for: one a prevhash hasn't activated yet was never
@@ -176,7 +176,7 @@ impl HandleJobDeclarationMessagesFromServerOwnedAsync for ChannelManager {
         else {
             warn!(
                 request_id = msg.request_id,
-                "Ignoring DeclareMiningJob.Error for a declaration JDC is not waiting on"
+                "Ignoring DeclareMiningJob.Error for a declaration the Job Declarator Client is not waiting on"
             );
             return Ok(());
         };
@@ -188,8 +188,9 @@ impl HandleJobDeclarationMessagesFromServerOwnedAsync for ChannelManager {
                 < MAX_CONSECUTIVE_DECLARATION_REFUSALS
         {
             warn!(
-                "Received non-fatal DeclareMiningJobError from JDS: {error_code} (request_id={})",
-                msg.request_id
+                request_id = msg.request_id,
+                error_code = %error_code,
+                "Job Declarator Server rejected DeclareMiningJob (non-fatal); dropping cached shares for template"
             );
             // Nothing else answers a rejected declaration, so it is gone, with its transactions,
             // and the shares cached for its template go too.
@@ -198,7 +199,8 @@ impl HandleJobDeclarationMessagesFromServerOwnedAsync for ChannelManager {
         }
 
         warn!(
-            "⚠️ JDS refused the declared job with a DeclareMiningJobError ❌. Starting fallback mechanism."
+            error_code = %error_code,
+            "DeclareMiningJob rejected by the Job Declarator Server; preparing fallback"
         );
         Err(JDCError::fallback(JDCErrorKind::DeclareMiningJobError))
     }
@@ -230,14 +232,14 @@ impl HandleJobDeclarationMessagesFromServerOwnedAsync for ChannelManager {
         // correlates this declaration across the JDC, JDS and Pool logs, and it only authorizes
         // the job exactly as declared, so it is printed rather than redacted. The JDS token
         // manager module documents the trust boundary this relies on.
-        info!("Received: {}", msg);
+        debug!("Received: {}", msg);
 
         let Some((mut job, prevhash)) = self
             .custom_jobs
             .with(|jobs| jobs.declaration_answered(msg.request_id))
             .map_err(JDCError::shutdown)?
         else {
-            warn!(
+            debug!(
                 request_id = msg.request_id,
                 "Ignoring DeclareMiningJob.Success for a declaration JDC is not waiting on"
             );
@@ -314,7 +316,6 @@ impl HandleJobDeclarationMessagesFromServerOwnedAsync for ChannelManager {
             .await
             .map_err(|_e| JDCError::fallback(JDCErrorKind::ChannelErrorSender))?;
 
-        info!("Successfully sent SetCustomMiningJob to the upstream with channel_id: {channel_id}");
         Ok(())
     }
 
@@ -338,7 +339,7 @@ impl HandleJobDeclarationMessagesFromServerOwnedAsync for ChannelManager {
     ) -> Result<(), Self::Error> {
         let request_id = msg.request_id;
 
-        info!("Received: {}", msg);
+        debug!("Received: {}", msg);
 
         let unknown_positions: Vec<u16> = msg.unknown_tx_position_list.into_inner();
         let transactions = self
@@ -372,8 +373,9 @@ impl HandleJobDeclarationMessagesFromServerOwnedAsync for ChannelManager {
             .await
             .map_err(|_e| JDCError::fallback(JDCErrorKind::ChannelErrorSender))?;
 
-        info!(
-            "Successfully sent ProvideMissingTransactionsSuccess to the JDS with request_id: {request_id}"
+        debug!(
+            request_id,
+            "Successfully sent ProvideMissingTransactionsSuccess to the JDS"
         );
 
         Ok(())
@@ -399,7 +401,7 @@ fn usable_coinbase_outputs(
         return Err(JDCErrorKind::AllocateMiningJobTokenSuccessCoinbaseOutputsTooLarge);
     }
     let constraints = coinbase_output_constraints_message(outputs.clone()).map_err(|e| {
-        warn!(error = %e, "JDS coinbase outputs don't fit CoinbaseOutputConstraints");
+        warn!(error = %e, "Job Declarator Server coinbase outputs don't fit CoinbaseOutputConstraints");
         JDCErrorKind::CoinbaseOutputConstraints(e)
     })?;
     Ok((outputs, constraints))
