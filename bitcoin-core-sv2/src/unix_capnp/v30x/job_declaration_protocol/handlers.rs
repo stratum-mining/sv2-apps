@@ -20,7 +20,7 @@ use stratum_core::{
     },
 };
 use tokio::sync::oneshot;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, warn};
 
 /// Consensus block weight limit, in weight units.
 ///
@@ -58,7 +58,7 @@ impl BitcoinCoreSv2JDP {
         missing_txs: Vec<Transaction>,
         response_tx: oneshot::Sender<JdResponse>,
     ) {
-        info!(
+        debug!(
             "Validating DeclareMiningJob - version: {:?}, coinbase inputs: {}, outputs: {}, locktime: {}",
             version,
             coinbase_tx.input.len(),
@@ -159,7 +159,7 @@ impl BitcoinCoreSv2JDP {
                 }
             };
 
-            info!(
+            debug!(
                 "Using prevhash: {:?}, nbits: {:?}, ntime: {} from mempool mirror",
                 initial_validation_context.prev_hash, initial_validation_context.nbits, ntime,
             );
@@ -279,7 +279,7 @@ impl BitcoinCoreSv2JDP {
                     .and_then(|reason| reason.to_str().ok())
                     .unwrap_or_default()
                     .to_owned();
-                error!(
+                warn!(
                     reason = %reason,
                     debug = ?check_block_result.get_debug(),
                     "Bitcoin Core rejected the block via checkBlock"

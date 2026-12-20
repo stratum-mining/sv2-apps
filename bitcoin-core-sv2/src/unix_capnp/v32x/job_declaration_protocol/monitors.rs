@@ -81,7 +81,7 @@ impl BitcoinCoreSv2JDP {
                     _ = self_clone.cancellation_token.cancelled() => {
                         debug!("Interrupting waitNext request");
                         self_clone.interrupt_wait_request().await;
-                        warn!("Exiting chain tip state loop");
+                        debug!("Exiting chain tip state loop");
                         debug!("monitor_chain_tip_state() exiting due to cancellation");
                         break;
                     }
