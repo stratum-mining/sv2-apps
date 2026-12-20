@@ -1,3 +1,4 @@
+use std::sync::atomic::Ordering;
 use stratum_apps::stratum_core::mining_sv2::{
     CloseChannelOwned, NewExtendedMiningJobOwned, NewMiningJobOwned,
     OpenExtendedMiningChannelSuccessOwned, OpenMiningChannelErrorOwned,
@@ -401,6 +402,11 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
     // When received, this updates the current extranonce prefix. Each active downstream channel is
     // then assigned a new extranonce prefix, and a corresponding `SetExtranoncePrefix` message
     // is sent downstream to synchronize state.
+    //
+    // A prefix of another length changes the full extranonce size, which every downstream group
+    // channel builds its jobs for, so each group channel is given the new size along with its
+    // channels. A size the coinbase scriptSig has no room for makes JDC fall back before any
+    // downstream state is changed.
     async fn handle_set_extranonce_prefix(
         &mut self,
         _server_id: Option<usize>,
@@ -433,6 +439,24 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                     let rollable_extranonce_size = upstream_channel.get_rollable_extranonce_size();
                     let full_extranonce_size = new_prefix_len + rollable_extranonce_size as usize;
                     if full_extranonce_size > MAX_EXTRANONCE_LEN as usize {
+                        return Err(JDCError::fallback(JDCErrorKind::ExtranonceSizeTooLarge));
+                    }
+                    // Every downstream channel and group channel builds its coinbases with the
+                    // same tags as `job_factory`, so a full extranonce this factory can't fit in
+                    // the coinbase scriptSig is one none of them can take.
+                    let fits_script_sig = self
+                        .job_factory
+                        .with(|job_factory| {
+                            job_factory.as_ref().is_none_or(|job_factory| {
+                                job_factory.fits_script_sig_budget(full_extranonce_size)
+                            })
+                        })
+                        .map_err(JDCError::shutdown)?;
+                    if !fits_script_sig {
+                        warn!(
+                            full_extranonce_size,
+                            "Pool set a prefix that makes the full extranonce too large for the coinbase scriptSig, preparing fallback"
+                        );
                         return Err(JDCError::fallback(JDCErrorKind::ExtranonceSizeTooLarge));
                     }
 
@@ -475,7 +499,23 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                         .set(extranonce_allocator)
                         .map_err(JDCError::shutdown)?;
 
-                    self.downstream.for_each(|downstream_id, downstream| {
+                    self.downstream.try_for_each(|downstream_id, downstream| {
+                        // The group channel drops its channels when its size changes, so the
+                        // ones that take a prefix of the new size are collected here and added
+                        // back below. The outer Result is the lock guard, the inner one is the
+                        // group channel refusing a size the coinbase scriptSig has no room for,
+                        // which the check above rules out.
+                        downstream
+                            .group_channel
+                            .with(|group_channel| {
+                                group_channel.set_full_extranonce_size(full_extranonce_size)
+                            })
+                            .map_err(JDCError::shutdown)?
+                            .map_err(JDCError::shutdown)?;
+                        let mut grouped_channel_ids = Vec::new();
+                        let requires_standard_jobs =
+                            downstream.require_std_job.load(Ordering::Relaxed);
+
                         downstream.standard_channels.for_each_mut(
                             |channel_id, standard_channel| match self
                                 .extranonce_allocator
@@ -486,6 +526,11 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                                     if let Err(e) = standard_channel.set_extranonce_prefix(prefix) {
                                         messages_results.push(Err(JDCError::shutdown(e)));
                                         return;
+                                    }
+                                    // a standard channel is in the group unless its downstream
+                                    // asked for standard jobs
+                                    if !requires_standard_jobs {
+                                        grouped_channel_ids.push(channel_id);
                                     }
                                     let extranonce_prefix = match prefix_bytes.try_into() {
                                         Ok(p) => p,
@@ -528,6 +573,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                                         messages_results.push(Err(JDCError::shutdown(e)));
                                         return;
                                     }
+                                    grouped_channel_ids.push(channel_id);
 
                                     let extranonce_prefix = match prefix_bytes.try_into() {
                                         Ok(p) => p,
@@ -556,7 +602,17 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                                 }
                             },
                         );
-                    });
+
+                        downstream
+                            .group_channel
+                            .with(|group_channel| {
+                                grouped_channel_ids.into_iter().try_for_each(|channel_id| {
+                                    group_channel.add_channel_id(channel_id, full_extranonce_size)
+                                })
+                            })
+                            .map_err(JDCError::shutdown)?
+                            .map_err(JDCError::shutdown)
+                    })?;
                 }
                 Ok(())
             })
