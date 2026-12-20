@@ -1,57 +1,60 @@
 //! Tracks the `max_target` an upstream channel must respect when it sends `SetTarget`.
-//!
-//! `SetTarget.target` must not exceed the `max_target` of the most recent `UpdateChannel` the
-//! upstream accepted for the channel, or of the request that opened it if there has been none.
-//! An accepted `UpdateChannel` has no response, so tProxy cannot tell when a new `max_target`
-//! starts to apply. It gives the upstream a grace period to process each `UpdateChannel`: a value
-//! sent longer ago than that is in force, unless the upstream rejected it with
-//! `UpdateChannel.Error`. A `SetTarget` is checked against the easiest of the value in force and
-//! every value sent within the grace period, since the upstream may not have processed those yet.
-//! A `SetTarget` within a newer value does not change that, since it may also have been sent
-//! before the upstream processed the change. A target above all of them is a violation.
-//!
-//! The spec says a client SHOULD NOT change `max_target` again before the grace period has
-//! passed, otherwise it cannot tell which value a `SetTarget` is bound by. tProxy sends every
-//! change right away instead, so the upstream learns each new value without waiting, and resolves
-//! that ambiguity by checking against the easiest value the `SetTarget` may be bound by. Sending
-//! changes this way therefore never makes a compliant `SetTarget` look like a violation.
-//!
-//! `UpdateChannel.Error` does not say which `UpdateChannel` it rejects, so it is attributed
-//! according to the values sent within the grace period:
-//! - a single one: the error rejects it, and the value in force stays;
-//! - several: any of them may have been rejected, so the easiest of them and of the value in force
-//!   stays in force until the next change;
-//! - none: the upstream answered late, and rejects a value tProxy already put in force. That is the
-//!   value in force or an earlier one, so the easier of the value in force and the one it replaced
-//!   stays in force.
-//!
-//! An upstream that takes longer than the grace period to answer an `UpdateChannel` can still be
-//! misjudged, in three ways:
-//! - A `SetTarget` above a lower value triggers fallback when it arrives after the grace period and
-//!   before the late rejection of that value. Nothing tells tProxy that a rejection is coming, and
-//!   only a longer grace period would tolerate it.
-//! - A late rejection that arrives while a newer value is within its grace period is attributed to
-//!   the newer value, so the rejected one stays in force and a `SetTarget` above it triggers
-//!   fallback. Attributing every rejection to the easiest candidate instead would leave a value
-//!   rejected in time unenforced whenever an easier one preceded it.
-//! - After the late rejection of a higher value, that value stays in force, so a `SetTarget`
-//!   between it and the one it replaced is not detected as a violation.
 
 use std::{
     collections::VecDeque,
     time::{Duration, Instant},
 };
-use stratum_apps::stratum_core::bitcoin::Target;
+use stratum_core::bitcoin::Target;
 
 /// Time the upstream is given to process an `UpdateChannel`.
 ///
 /// It covers the delivery and processing of the `UpdateChannel` itself: a `SetTarget` the
 /// upstream sends after accepting it must already respect the new value.
-pub(super) const MAX_TARGET_GRACE_PERIOD: Duration = Duration::from_secs(30);
+pub const MAX_TARGET_GRACE_PERIOD: Duration = Duration::from_secs(30);
 
 /// The `max_target` bound of one upstream channel.
+///
+/// `SetTarget.target` must not exceed the `max_target` of the most recent `UpdateChannel` the
+/// upstream accepted for the channel, or of the request that opened it if there has been none.
+/// An accepted `UpdateChannel` has no response, so the client cannot tell when a new `max_target`
+/// starts to apply. The tracker gives the upstream a grace period to process each
+/// `UpdateChannel`: a value sent longer ago than that is in force, unless the upstream rejected it
+/// with `UpdateChannel.Error`. A `SetTarget` is checked against the easiest of the value in force
+/// and every value sent within the grace period, since the upstream may not have processed those
+/// yet. A `SetTarget` within a newer value does not change that, since it may also have been sent
+/// before the upstream processed the change. A target above all of them is a violation.
+///
+/// The spec says a client SHOULD NOT change `max_target` again before the grace period has
+/// passed, otherwise it cannot tell which value a `SetTarget` is bound by. A client using this
+/// tracker may send every change right away instead, since a `SetTarget` is checked against the
+/// easiest value it may be bound by.
+///
+/// `UpdateChannel.Error` does not say which `UpdateChannel` it rejects, so it is attributed
+/// according to the values sent within the grace period:
+/// - a single one: the error rejects it, and the value in force stays;
+/// - several: any of them may have been rejected, so the easiest of them and of the value in force
+///   stays in force until the next change;
+/// - none: the upstream answered late, and rejects a value the tracker already put in force. That
+///   is the value in force or an earlier one, so the easier of the value in force and the one it
+///   replaced stays in force.
+///
+/// An upstream that takes longer than the grace period to answer an `UpdateChannel` can still be
+/// misjudged, in three ways:
+/// - A `SetTarget` above a lower value is reported as a violation when it arrives after the grace
+///   period and before the late rejection of that value. Nothing tells the client that a rejection
+///   is coming, and only a longer grace period would tolerate it.
+/// - A late rejection that arrives while a newer value is within its grace period is attributed to
+///   the newer value, so the rejected one stays in force and a `SetTarget` above it is reported as
+///   a violation. Attributing every rejection to the easiest candidate instead would leave a value
+///   rejected in time unenforced whenever an easier one preceded it.
+/// - After the late rejection of a higher value, that value stays in force, so a `SetTarget`
+///   between it and the one it replaced is not detected as a violation.
+///
+/// So can one that answers in time but rejects several changes: a rejection that arrives after an
+/// earlier one and after a newer value was sent is attributed to that newer value, and a
+/// `SetTarget` within it is reported as a violation if it is above the value in force.
 #[derive(Clone, Debug)]
-pub(super) struct UpstreamMaxTarget {
+pub struct UpstreamMaxTarget {
     /// The `max_target` known to be in force.
     in_force: Target,
     /// The value `in_force` replaced when its grace period ran out, kept in case the upstream
@@ -63,14 +66,16 @@ pub(super) struct UpstreamMaxTarget {
 
 /// A `SetTarget` easier than every `max_target` the upstream can be bound by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct MaxTargetViolation {
-    pub(super) target: Target,
-    pub(super) bound: Target,
+pub struct MaxTargetViolation {
+    /// The target of the `SetTarget`.
+    pub target: Target,
+    /// The easiest `max_target` the upstream could be bound by when the `SetTarget` arrived.
+    pub bound: Target,
 }
 
 impl UpstreamMaxTarget {
     /// Starts tracking a channel opened with `max_target`.
-    pub(super) fn new(max_target: Target) -> Self {
+    pub fn new(max_target: Target) -> Self {
         Self {
             in_force: max_target,
             replaced: None,
@@ -79,13 +84,21 @@ impl UpstreamMaxTarget {
     }
 
     /// Records the `max_target` of an `UpdateChannel` sent to the upstream.
-    pub(super) fn on_update_channel(&mut self, max_target: Target, now: Instant, grace: Duration) {
+    pub fn on_update_channel(&mut self, max_target: Target, now: Instant, grace: Duration) {
         self.expire(now, grace);
         self.recent.push_back((max_target, now));
     }
 
+    /// The `max_target` the upstream was last asked for, in an `UpdateChannel` or in the open, or
+    /// the value in force after a rejection.
+    pub fn latest(&self) -> Target {
+        self.recent
+            .back()
+            .map_or(self.in_force, |(max_target, _)| *max_target)
+    }
+
     /// Checks a `SetTarget` against the bound.
-    pub(super) fn on_set_target(
+    pub fn on_set_target(
         &mut self,
         target: Target,
         now: Instant,
@@ -100,7 +113,7 @@ impl UpstreamMaxTarget {
     }
 
     /// Takes back the change the upstream rejected.
-    pub(super) fn on_update_channel_error(&mut self, now: Instant, grace: Duration) {
+    pub fn on_update_channel_error(&mut self, now: Instant, grace: Duration) {
         self.expire(now, grace);
         match self.recent.len() {
             // A late rejection, of the value in force or of an earlier one.
@@ -172,6 +185,22 @@ mod tests {
             bound.on_set_target(target(101), now, GRACE),
             Err(violation(101, 100))
         );
+    }
+
+    #[test]
+    fn the_latest_value_is_the_last_one_sent_until_it_is_rejected() {
+        let now = Instant::now();
+        let mut bound = UpstreamMaxTarget::new(target(100));
+        assert_eq!(bound.latest(), target(100));
+
+        bound.on_update_channel(target(50), now, GRACE);
+        assert_eq!(bound.latest(), target(50));
+        bound.on_update_channel(target(80), now + GRACE, GRACE);
+        assert_eq!(bound.latest(), target(80));
+
+        // 50 is in force by now, so the rejection leaves it there.
+        bound.on_update_channel_error(now + GRACE, GRACE);
+        assert_eq!(bound.latest(), target(50));
     }
 
     #[test]

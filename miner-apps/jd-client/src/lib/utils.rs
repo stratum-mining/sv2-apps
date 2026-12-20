@@ -40,7 +40,7 @@ use stratum_apps::{
         parsers_sv2::{JobDeclarationOwned, MiningOwned, Tlv},
         template_distribution_sv2::SetNewPrevHashOwned as SetNewPrevHashTdp,
     },
-    utils::types::{ChannelId, DownstreamId, Hashrate, JobId},
+    utils::types::{ChannelId, DownstreamId, JobId},
 };
 use tracing::{debug, info};
 
@@ -298,24 +298,6 @@ pub(crate) fn create_close_channel_msg(channel_id: ChannelId, msg: &str) -> Clos
     }
 }
 
-/// The nominal hashrate and `max_target` JDC asks its upstream channel for, given the nominal
-/// hashrate and target of every downstream channel: their total hashrate, saturated at
-/// `Hashrate::MAX`, and the hardest of their targets. The targets are compared as numbers, not as
-/// their serialized bytes.
-pub(crate) fn upstream_channel_update(
-    channels: impl IntoIterator<Item = (Hashrate, Target)>,
-) -> (Hashrate, Target) {
-    let (hashrate, max_target) = channels.into_iter().fold(
-        (0.0, Target::from_le_bytes([0xff; 32])),
-        |(hashrate, max_target), (channel_hashrate, channel_target)| {
-            (hashrate + channel_hashrate, max_target.min(channel_target))
-        },
-    );
-    // Each channel hashrate is finite, but the sum can leave the f32 range, and a non-finite
-    // hashrate cannot go out in the upstream `UpdateChannel`.
-    (hashrate.min(Hashrate::MAX), max_target)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DownstreamChannelJobId {
     pub downstream_id: DownstreamId,
@@ -525,33 +507,5 @@ mod tests {
                 .any(|cached| cached.share_target == Target::from_le_bytes(best)),
             "the best share was evicted in favour of worse ones"
         );
-    }
-
-    // Two targets whose little-endian bytes order the other way round: the first byte of `hard` is
-    // larger, but `easy` is the larger number. The upstream channel gets the hard one.
-    #[test]
-    fn upstream_channel_update_asks_for_the_numerically_hardest_target() {
-        let mut easy = [0u8; 32];
-        easy[31] = 1;
-        let mut hard = [0u8; 32];
-        hard[0] = 0xff;
-        assert!(easy < hard);
-        let (easy, hard) = (Target::from_le_bytes(easy), Target::from_le_bytes(hard));
-        assert!(hard < easy);
-
-        let (hashrate, max_target) = upstream_channel_update([(10.0, easy), (5.0, hard)]);
-        assert_eq!(hashrate, 15.0);
-        assert_eq!(max_target, hard);
-    }
-
-    // Two hashrates near the top of the f32 range sum past it. The update JDC sends upstream must
-    // stay representable.
-    #[test]
-    fn upstream_channel_update_saturates_a_total_past_the_f32_range() {
-        let target = Target::from_le_bytes([0xff; 32]);
-        let (hashrate, _) =
-            upstream_channel_update([(Hashrate::MAX, target), (Hashrate::MAX, target)]);
-
-        assert_eq!(hashrate, Hashrate::MAX);
     }
 }

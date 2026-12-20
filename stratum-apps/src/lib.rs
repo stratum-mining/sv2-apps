@@ -93,6 +93,10 @@ pub mod fallback_coordinator;
 #[cfg(feature = "fallback-coordinator")]
 pub mod upstream_selector;
 
+/// Upstream channel targets shared by the miner-side applications
+#[cfg(feature = "core")]
+pub mod upstream_channel;
+
 /// Share synchronous primitives
 pub mod sync;
 

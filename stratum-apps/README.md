@@ -16,6 +16,8 @@ This crate is organized into several main modules:
 - **`fallback_coordinator`** - Runtime fallback cancellation and acknowledgement helpers
 - **`upstream_selector`** - Upstream priority, failure backoff, connection walks and probes shared by
   the miner-side applications
+- **`upstream_channel`** - The hashrate and `max_target` a proxy asks its upstream for, the bound of
+  the upstream's `SetTarget`, and the target each downstream works at
 
 The crate also re-exports `stratum-core`, the central hub for the Stratum V2 ecosystem that provides a cohesive API for all low-level protocol functionality.
 With the `bitcoin-core-sv2` feature enabled, it also re-exports `bitcoin_core_sv2` runtime APIs.
