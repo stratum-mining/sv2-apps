@@ -473,7 +473,9 @@ impl Downstream {
     /// - Messages from the SV1 server (notify, set_difficulty, etc.)
     ///
     /// The task will continue running until a cancellation signal is received, the client's
-    /// connection closes, or an unrecoverable error occurs.
+    /// connection closes, or an unrecoverable error occurs. `on_disconnect` runs only when the
+    /// client leaves on its own: a shutdown or fallback tears down the SV1 server together with
+    /// every client's state.
     pub(super) fn start<F, Fut>(
         self,
         cancellation_token: CancellationToken,
@@ -542,7 +544,9 @@ impl Downstream {
 
             self.downstream_cancellation_token.cancel();
             self.downstream_io.close();
-            on_disconnect().await;
+            if !cancellation_token.is_cancelled() && !fallback_token.is_cancelled() {
+                on_disconnect().await;
+            }
         }));
     }
 
