@@ -4,6 +4,8 @@ This is the main orchestrator of the Job Declaration process.
 
 It leverages a `impl JobValidationEngine` and a `TokenManager` to make sure that declared Custom Jobs are managed correctly.
 
+Once a client's connection is set up, it only carries Job Declaration messages. A client that sends a message of another protocol, a Job Declaration message only a server sends, or a message of no known type, is disconnected. A message with an extension type the JDS does not know is discarded instead. Extension negotiation messages are ignored.
+
 ## Job Validation Engine
 
 The goal of the `JobValidationEngine` trait is to allow for Custom Job validation and solution propagation to be done over a modular interface that is agnostic to:
@@ -60,4 +62,4 @@ Malformed, unknown, expired, wrong-owner, identity-mismatched, or already consum
 
 A downstream holds at most 16 allocated tokens and 16 active ones. The Job Declaration Protocol has no message that refuses an `AllocateMiningJobToken`, so a client is always answered: a token past that number takes the place of one the downstream holds of its kind, which is then refused with `invalid-mining-job-token` like any unknown token, and each replacement is logged. An active token takes the place of the oldest active one, and the job accepted with that one goes with it. An allocated token takes the place of the oldest allocated one that backs no declaration waiting for transactions. A client that keeps no more than 16 tokens of a kind at a time never has one replaced. One that keeps more has a `DeclareMiningJob` or a `SetCustomMiningJob` refused, and the Job Declaration Protocol says a refused `DeclareMiningJob` should make a client fall back, which SRI's JDC does for this error code.
 
-Allocated and active tokens are periodically removed by a janitor task after their configured timeouts. An active token stops being accepted as soon as its timeout has passed, whether or not the janitor has removed it yet. When a downstream disconnects, both allocated and active tokens owned by that downstream are removed immediately.
+Allocated and active tokens are periodically removed by a janitor task after their configured timeouts. An active token stops being accepted as soon as its timeout has passed, whether or not the janitor has removed it yet. When a client disconnects, the `JobDeclarator` tears it down from the loop that handles the messages of all its clients: its allocated and active tokens, its waiting declarations and what the `JobValidationEngine` keeps for it are removed together, once the message being handled at that moment is done. A client is therefore never torn down in the middle of one of its own declarations, and the messages it still had queued are dropped without being handled.
