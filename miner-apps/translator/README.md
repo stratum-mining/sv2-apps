@@ -35,7 +35,9 @@ max_supported_version = 2
 min_supported_version = 2
 
 # Extranonce Configuration
-downstream_extranonce2_size = 4  # Min: 2, Max: 16 (CGminer max: 8)
+# Bytes of extranonce2 each miner rolls. Min: 2 (CGminer max: 8). More than 30 is rejected at
+# startup, and the upstream may allow less: SRI Pool allows 16, or 14 with aggregate_channels.
+downstream_extranonce2_size = 4
 
 # User Identity (appended with counter for each miner unless it starts with `sri/`)
 user_identity = "your_username_here"
@@ -106,7 +108,7 @@ does not reset the shared allocator, job history, or keepalive timer.
 
 #### **Protocol Configuration**
 - `max_supported_version`/`min_supported_version`: SV2 protocol version support
-- `min_extranonce2_size`: Minimum extranonce2 size (affects mining efficiency)
+- `downstream_extranonce2_size`: Bytes of extranonce2 each miner rolls, at most 30 (affects mining efficiency)
 
 #### **Channel Configuration**
 - `aggregate_channels`: 

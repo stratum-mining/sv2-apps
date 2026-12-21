@@ -256,7 +256,7 @@ pub enum TproxyErrorKind {
     AggregatedChannelClosed,
     /// Aggregated channel state is missing its extranonce allocator
     MissingAggregatedExtranonceAllocator,
-    /// Updated prefix and existing rollable space cannot form a supported extranonce
+    /// The upstream's prefix and the channel's rollable space cannot form a supported extranonce
     InvalidExtranonceSize {
         prefix_len: usize,
         rollable_size: u16,

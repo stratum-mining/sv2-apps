@@ -101,10 +101,10 @@ mod upstream_message_handler;
 // * `downstream rollable`: what an extended downstream rolls (absent for standard downstreams).
 //
 // The size JDC asks the pool for at open time must cover **every** future
-// downstream, not just the one that triggered the open. The floor on the
-// rollable region is configured by
+// downstream, not just the one that triggered the open. The rollable region
+// it asks for is configured by
 // [`JobDeclaratorClientConfig::reserved_downstream_rollable_extranonce_size`];
-// see `handle_message_from_downstream` for the exact formula.
+// see `ChannelManager::upstream_min_extranonce_size`.
 
 /// Maximum number of downstream channels JDC can have, counting the closed ones whose extranonce
 /// prefix the allocator still keeps reserved.
@@ -113,7 +113,7 @@ const JDC_MAX_CHANNELS: u32 = 65_536;
 
 /// Bytes consumed by JDC's per-channel `local_index`. Derived from
 /// [`JDC_MAX_CHANNELS`] so the two stay in sync.
-const JDC_LOCAL_PREFIX_BYTES: u8 = bytes_needed(JDC_MAX_CHANNELS);
+pub(crate) const JDC_LOCAL_PREFIX_BYTES: u8 = bytes_needed(JDC_MAX_CHANNELS);
 
 /// Random bytes the allocator adds to every extranonce prefix. None: JDC computes no payout
 /// from the shares it accepts from its clients. A value other than 0 also has to be
@@ -987,6 +987,15 @@ impl ChannelManager {
         self.user_identity.get().expect("identity should be set")
     }
 
+    // The rollable bytes JDC asks the Pool for, and the fewest it accepts: its own `local_index`
+    // plus `reserved_downstream_rollable_extranonce_size`. What a downstream asks for is left out,
+    // because the Pool answers an open it can't meet with an error, and JDC then falls back with
+    // every downstream it has. A downstream that needs more than the Pool granted is refused on
+    // its own, when its channel is opened.
+    fn upstream_min_extranonce_size(&self) -> u16 {
+        JDC_LOCAL_PREFIX_BYTES as u16 + self.reserved_downstream_rollable_extranonce_size as u16
+    }
+
     // Sends `open`, the `OpenExtendedMiningChannel` of JDC's single upstream channel, and keeps
     // it for the answer (see `pending_upstream_open`).
     async fn open_upstream_channel(
@@ -1605,22 +1614,8 @@ impl ChannelManager {
                             upstream_message.user_identity =
                                 identity.as_str().try_into().map_err(JDCError::shutdown)?;
                             upstream_message.request_id = UPSTREAM_CHANNEL_REQUEST_ID;
-                            // The upstream extended channel is opened once and its
-                            // `extranonce_size` is fixed. Size its rollable region to fit:
-                            //   - JDC's own `local_index` (JDC_LOCAL_PREFIX_BYTES), plus
-                            //   - the larger of the downstream's request `M` and JDC's retroactive
-                            //     commitment to future downstreams
-                            //     (`reserved_downstream_rollable_extranonce_size`).
-                            // Equivalently:
-                            //   JDC_LOCAL_PREFIX_BYTES +
-                            //     max(reserved_downstream_rollable, M).
-                            let reserved_downstream_rollable =
-                                self.reserved_downstream_rollable_extranonce_size as usize;
-                            let downstream_min = upstream_message.min_extranonce_size as usize;
-                            let upstream_min = (JDC_LOCAL_PREFIX_BYTES as usize).saturating_add(
-                                std::cmp::max(reserved_downstream_rollable, downstream_min),
-                            );
-                            upstream_message.min_extranonce_size = upstream_min as u16;
+                            upstream_message.min_extranonce_size =
+                                self.upstream_min_extranonce_size();
                             self.open_upstream_channel(upstream_message).await?;
                         }
                     }
@@ -1682,14 +1677,6 @@ impl ChannelManager {
                             .compare_and_set(UpstreamState::NoChannel, UpstreamState::Pending)
                             .is_ok()
                         {
-                            // The first downstream is a standard channel, which doesn't
-                            // roll the extranonce itself. Ask the pool for
-                            // JDC_LOCAL_PREFIX_BYTES +
-                            // `reserved_downstream_rollable_extranonce_size` so we
-                            // still honor our retroactive commitment to any later
-                            // extended downstream that attaches to this upstream.
-                            let upstream_min_extranonce_size = (JDC_LOCAL_PREFIX_BYTES as u16)
-                                + self.reserved_downstream_rollable_extranonce_size as u16;
                             let identity = self.user_identity().to_string();
                             let upstream_open = OpenExtendedMiningChannelOwned {
                                 user_identity: identity
@@ -1699,7 +1686,7 @@ impl ChannelManager {
                                 request_id: UPSTREAM_CHANNEL_REQUEST_ID,
                                 nominal_hash_rate: downstream_channel_request.nominal_hash_rate,
                                 max_target: downstream_channel_request.max_target,
-                                min_extranonce_size: upstream_min_extranonce_size,
+                                min_extranonce_size: self.upstream_min_extranonce_size(),
                             };
                             self.open_upstream_channel(upstream_open).await?;
                         }

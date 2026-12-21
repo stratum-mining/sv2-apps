@@ -389,7 +389,7 @@ async fn jdc_falls_back_from_a_pool_extranonce_layout_it_cannot_allocate_from() 
                 ABSENCE_WINDOW,
             )
             .await,
-        "no downstream channel may open on an extranonce layout JDC can't allocate from"
+        "no downstream channel may open on an extranonce longer than 32 bytes"
     );
 
     jdc.jdc.shutdown().await;

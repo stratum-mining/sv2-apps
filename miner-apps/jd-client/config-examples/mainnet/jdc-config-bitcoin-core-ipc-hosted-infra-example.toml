@@ -23,7 +23,9 @@ shares_per_minute = 6.0
 # this many shares in that time. With 0, shares are acknowledged only every 30 seconds.
 share_batch_size = 10
 
-# Number of rollable extranonce bytes reserved for extended downstreams (default 8)
+# Rollable extranonce bytes JDC asks the Pool to leave for its downstreams (default 8, at most
+# 30). A downstream that needs more than the Pool grants is refused its channel, so raise this
+# if your miners need more.
 # reserved_downstream_rollable_extranonce_size = 8
 
 # JDC supports two modes:

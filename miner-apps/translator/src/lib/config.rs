@@ -19,8 +19,25 @@ use stratum_apps::{
     config_helpers::{opt_path_from_toml, user_identity_from_toml},
     key_utils::Secp256k1PublicKey,
     payout::{MissingMinerPayoutMode, PayoutMode, PayoutModeError},
+    stratum_core::channels_sv2::extranonce_manager::MAX_EXTRANONCE_LEN,
     utils::types::{Hashrate, SharesPerMinute},
 };
+
+use crate::sv2::AGGREGATED_TPROXY_LOCAL_PREFIX_BYTES;
+
+fn deserialize_downstream_extranonce2_size<'de, D>(deserializer: D) -> Result<u16, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let max = (MAX_EXTRANONCE_LEN - AGGREGATED_TPROXY_LOCAL_PREFIX_BYTES) as u16;
+    let size = u16::deserialize(deserializer)?;
+    if size > max {
+        return Err(serde::de::Error::custom(format!(
+            "downstream_extranonce2_size is {size}, expected at most {max}"
+        )));
+    }
+    Ok(size)
+}
 
 /// Configuration for the Translator.
 #[derive(Debug, Deserialize, Clone)]
@@ -35,6 +52,10 @@ pub struct TranslatorConfig {
     /// The minimum supported protocol version for communication.
     pub min_supported_version: u16,
     /// The size of the extranonce2 field for downstream mining connections.
+    ///
+    /// A config file that sets more than 30 is rejected: with the 2 bytes that aggregated mode
+    /// adds it would not fit the longest extranonce.
+    #[serde(deserialize_with = "deserialize_downstream_extranonce2_size")]
     pub downstream_extranonce2_size: u16,
     /// Whether to verify upstream coinbase outputs against a payout address encoded in each
     /// upstream `user_identity`. Defaults to `false` for standard pool-mining configurations,
@@ -564,6 +585,25 @@ mod tests {
         "#;
         let error = toml::from_str::<Upstream>(toml).unwrap_err();
         assert!(error.to_string().contains("printable ASCII"));
+    }
+
+    #[test]
+    fn downstream_extranonce2_size_must_fit_an_extranonce() {
+        let example =
+            include_str!("../../config-examples/testnet4/tproxy-config-local-pool-example.toml");
+        let configured = "downstream_extranonce2_size = 4";
+        assert!(example.contains(configured));
+        let load = |size: u16| {
+            toml::from_str::<TranslatorConfig>(
+                &example.replace(configured, &format!("downstream_extranonce2_size = {size}")),
+            )
+        };
+
+        assert_eq!(load(30).unwrap().downstream_extranonce2_size, 30);
+        for size in [31, u16::MAX] {
+            let error = load(size).unwrap_err().to_string();
+            assert!(error.contains("expected at most 30"), "{error}");
+        }
     }
 
     #[test]

@@ -12,6 +12,8 @@ min_supported_version = 2
 # This controls the rollable part of the extranonce for downstream SV1 miners
 # Max value for CGminer: 8
 # Min value: 2
+# More than 30 is rejected at startup, and the upstream may allow less: SRI Pool allows 16, or 14
+# with aggregate_channels.
 downstream_extranonce2_size = 4
 
 # If true, tProxy verifies upstream coinbase outputs against the payout encoded by each upstream

@@ -81,6 +81,7 @@ mod tests {
             ("JDC__JDC_SIGNATURE", "Sv2MinerSignature"),
             ("JDC__SHARES_PER_MINUTE", "6.0"),
             ("JDC__SHARE_BATCH_SIZE", "10"),
+            ("JDC__RESERVED_DOWNSTREAM_ROLLABLE_EXTRANONCE_SIZE", "12"),
             // Single values must come out as 1-element lists.
             ("JDC__SUPPORTED_EXTENSIONS", "2"),
             ("JDC__REQUIRED_EXTENSIONS", "2"),
@@ -128,6 +129,7 @@ mod tests {
         ));
         assert_eq!(config.upstreams().len(), 1);
         assert_eq!(config.upstreams()[0].pool_port, 34254);
+        assert_eq!(config.reserved_downstream_rollable_extranonce_size(), 12);
 
         for (key, _) in vars {
             unsafe { std::env::remove_var(key) };
