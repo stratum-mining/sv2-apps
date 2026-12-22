@@ -56,6 +56,7 @@ use utoipa_swagger_ui::SwaggerUi;
         handle_server,
         handle_server_channels,
         handle_clients,
+        handle_channels,
         handle_client_by_id,
         handle_client_channels,
         handle_sv1_clients,
@@ -79,6 +80,9 @@ use utoipa_swagger_ui::SwaggerUi;
         ServerResponse,
         ServerChannelsResponse,
         Sv2ClientsResponse,
+        Sv2ChannelKind,
+        Sv2ChannelSummary,
+        Sv2ChannelsResponse,
         Sv2ClientResponse,
         Sv2ClientChannelsResponse,
         Sv1ClientsResponse,
@@ -122,7 +126,30 @@ impl Pagination {
     }
 }
 
+#[derive(Deserialize, IntoParams)]
+struct SnapshotQuery {
+    /// Snapshot returned by the first /channels page. Required for subsequent channel pages.
+    snapshot: Option<String>,
+}
+
+fn expired_snapshot() -> (StatusCode, Json<ErrorResponse>) {
+    (
+        StatusCode::CONFLICT,
+        Json(ErrorResponse {
+            error: "Snapshot expired. Restart from the first channel page.".into(),
+        }),
+    )
+}
+
 fn paginate<T: Clone>(items: &[T], params: &Pagination) -> (usize, Vec<T>) {
+    paginate_with(items, params, T::clone)
+}
+
+fn paginate_with<T, U>(
+    items: &[T],
+    params: &Pagination,
+    map: impl FnMut(&T) -> U,
+) -> (usize, Vec<U>) {
     let total = items.len();
     let limit = params.effective_limit();
     let offset = params.offset.min(total);
@@ -130,7 +157,7 @@ fn paginate<T: Clone>(items: &[T], params: &Pagination) -> (usize, Vec<T>) {
         .iter()
         .skip(offset)
         .take(limit)
-        .cloned()
+        .map(map)
         .collect::<Vec<_>>();
     (total, sliced)
 }
@@ -203,9 +230,9 @@ impl MonitoringServer {
         sv1_monitoring: Arc<dyn Sv1ClientsMonitoring + Send + Sync + 'static>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         // Determine what sources the cache already has
-        let snapshot = self.state.cache.get_snapshot();
-        let has_server = snapshot.server_info.is_some();
-        let has_sv2_clients = snapshot.sv2_clients_summary.is_some();
+        let snapshot = self.state.cache.shared_snapshot();
+        let has_server = snapshot.data.server_info.is_some();
+        let has_sv2_clients = snapshot.data.sv2_clients_summary.is_some();
 
         // Create metrics with SV1 monitoring enabled
         let metrics = PrometheusMetrics::new(has_server, has_sv2_clients, true)?;
@@ -267,6 +294,7 @@ impl MonitoringServer {
                 get(handle_server_channels),
             )
             .route(routes::segments::CLIENTS, get(handle_clients))
+            .route(routes::segments::CHANNELS, get(handle_channels))
             .route(routes::segments::CLIENT_BY_ID, get(handle_client_by_id))
             .route(
                 routes::segments::CLIENT_CHANNELS,
@@ -376,6 +404,69 @@ pub struct Sv2ClientChannelsResponse {
     pub standard_channels: Vec<StandardChannelInfo>,
 }
 
+/// Channel type within an Sv2 downstream connection.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, ToSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Sv2ChannelKind {
+    Extended,
+    Standard,
+}
+
+/// Numeric channel counters keyed by connection, kind and channel ID.
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+pub struct Sv2ChannelSummary {
+    pub client_id: usize,
+    pub channel_id: u32,
+    pub kind: Sv2ChannelKind,
+    pub nominal_hashrate: f32,
+    pub shares_accepted: u32,
+    pub shares_rejected: u32,
+    pub share_work_sum: f64,
+    pub best_diff: f64,
+    pub blocks_found: u32,
+}
+
+impl Sv2ChannelSummary {
+    fn from_client(client: &Sv2ClientInfo, index: usize) -> Self {
+        if let Some(channel) = client.extended_channels.get(index) {
+            Self {
+                client_id: client.client_id,
+                channel_id: channel.channel_id,
+                kind: Sv2ChannelKind::Extended,
+                nominal_hashrate: channel.nominal_hashrate,
+                shares_accepted: channel.shares_accepted,
+                shares_rejected: channel.shares_rejected,
+                share_work_sum: channel.share_work_sum,
+                best_diff: channel.best_diff,
+                blocks_found: channel.blocks_found,
+            }
+        } else {
+            let channel = &client.standard_channels[index - client.extended_channels.len()];
+            Self {
+                client_id: client.client_id,
+                channel_id: channel.channel_id,
+                kind: Sv2ChannelKind::Standard,
+                nominal_hashrate: channel.nominal_hashrate,
+                shares_accepted: channel.shares_accepted,
+                shares_rejected: channel.shares_rejected,
+                share_work_sum: channel.share_work_sum,
+                best_diff: channel.best_diff,
+                blocks_found: channel.blocks_found,
+            }
+        }
+    }
+}
+
+/// A bounded page across all Sv2 downstream channels in one snapshot.
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+pub struct Sv2ChannelsResponse {
+    pub snapshot: String,
+    pub offset: usize,
+    pub limit: usize,
+    pub total: usize,
+    pub items: Vec<Sv2ChannelSummary>,
+}
+
 #[derive(Serialize, Deserialize, Debug, ToSchema)]
 pub struct Sv1ClientsResponse {
     pub offset: usize,
@@ -422,6 +513,10 @@ async fn handle_root() -> Json<RootResponse> {
     endpoints.insert(
         routes::CLIENT_BY_ID_PATTERN.to_string(),
         "Single Sv2 client metadata".to_string(),
+    );
+    endpoints.insert(
+        routes::CHANNELS.to_string(),
+        "Channels across all Sv2 clients (paginated)".to_string(),
     );
     endpoints.insert(
         routes::CLIENT_CHANNELS_PATTERN.to_string(),
@@ -496,12 +591,12 @@ async fn handle_global(State(state): State<ServerState>) -> Json<GlobalInfo> {
         .as_secs()
         - state.start_time;
 
-    let snapshot = state.cache.get_snapshot();
+    let snapshot = state.cache.shared_snapshot();
 
     Json(GlobalInfo {
-        server: snapshot.server_summary,
-        sv2_clients: snapshot.sv2_clients_summary,
-        sv1_clients: snapshot.sv1_clients_summary,
+        server: snapshot.data.server_summary.clone(),
+        sv2_clients: snapshot.data.sv2_clients_summary.clone(),
+        sv1_clients: snapshot.data.sv1_clients_summary.clone(),
         uptime_secs,
     })
 }
@@ -517,9 +612,9 @@ async fn handle_global(State(state): State<ServerState>) -> Json<GlobalInfo> {
     )
 )]
 async fn handle_server(State(state): State<ServerState>) -> Response {
-    let snapshot = state.cache.get_snapshot();
+    let snapshot = state.cache.shared_snapshot();
 
-    match snapshot.server_summary {
+    match &snapshot.data.server_summary {
         Some(summary) => Json(ServerResponse {
             extended_channels_count: summary.extended_channels,
             standard_channels_count: summary.standard_channels,
@@ -551,9 +646,9 @@ async fn handle_server_channels(
     Query(params): Query<Pagination>,
     State(state): State<ServerState>,
 ) -> Response {
-    let snapshot = state.cache.get_snapshot();
+    let snapshot = state.cache.shared_snapshot();
 
-    match snapshot.server_info {
+    match &snapshot.data.server_info {
         Some(server) => {
             let (total_extended, extended_channels) = paginate(&server.extended_channels, &params);
             let (total_standard, standard_channels) = paginate(&server.standard_channels, &params);
@@ -578,29 +673,87 @@ async fn handle_server_channels(
     }
 }
 
-/// Get all Sv2 clients (downstream) - returns metadata only, use /clients/{id}/channels for
-/// channels
+/// List downstream Sv2 channels. Use the first page's snapshot for every subsequent page.
+#[utoipa::path(
+    get,
+    path = "/api/v1/channels",
+    tag = "clients",
+    params(Pagination, SnapshotQuery),
+    responses(
+        (status = 200, description = "Sv2 channel summaries", body = Sv2ChannelsResponse),
+        (status = 400, description = "A non-zero offset requires a snapshot"),
+        (status = 404, description = "Sv2 clients monitoring not available", body = ErrorResponse),
+        (status = 409, description = "Snapshot expired. Restart at offset zero.", body = ErrorResponse)
+    )
+)]
+async fn handle_channels(
+    Query(params): Query<Pagination>,
+    Query(version): Query<SnapshotQuery>,
+    State(state): State<ServerState>,
+) -> Result<Json<Sv2ChannelsResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let snapshot = match version.snapshot {
+        Some(id) => state
+            .cache
+            .snapshot_by_id(&id)
+            .ok_or_else(expired_snapshot)?,
+        None if params.offset == 0 => state.cache.begin_channel_pages(),
+        None => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: "A non-zero offset requires a snapshot".into(),
+                }),
+            ));
+        }
+    };
+    let clients = snapshot.data.sv2_clients.as_ref().ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse {
+                error: "Sv2 clients monitoring not available".into(),
+            }),
+        )
+    })?;
+    let (total, items) = paginate_with(&snapshot.channels, &params, |position| {
+        Sv2ChannelSummary::from_client(&clients[position.client], position.channel)
+    });
+    Ok(Json(Sv2ChannelsResponse {
+        snapshot: snapshot.id.clone(),
+        offset: params.offset,
+        limit: params.effective_limit(),
+        total,
+        items,
+    }))
+}
+
+/// Get downstream Sv2 client metadata, optionally from the snapshot used by /channels.
 #[utoipa::path(
     get,
     path = "/api/v1/clients",
     tag = "clients",
-    params(Pagination),
+    params(Pagination, SnapshotQuery),
     responses(
         (status = 200, description = "List of Sv2 clients (metadata only)", body = Sv2ClientsResponse),
-        (status = 404, description = "Sv2 clients monitoring not available", body = ErrorResponse)
+        (status = 404, description = "Sv2 clients monitoring not available", body = ErrorResponse),
+        (status = 409, description = "Snapshot expired. Restart at offset zero.", body = ErrorResponse)
     )
 )]
 async fn handle_clients(
     Query(params): Query<Pagination>,
+    Query(version): Query<SnapshotQuery>,
     State(state): State<ServerState>,
 ) -> Response {
-    let snapshot = state.cache.get_snapshot();
+    let snapshot = match version.snapshot {
+        None => state.cache.shared_snapshot(),
+        Some(id) => match state.cache.snapshot_by_id(&id) {
+            Some(snapshot) => snapshot,
+            None => return expired_snapshot().into_response(),
+        },
+    };
 
-    match snapshot.sv2_clients {
-        Some(ref sv2_clients) => {
-            let metadata: Vec<Sv2ClientMetadata> =
-                sv2_clients.iter().map(|c| c.to_metadata()).collect();
-            let (total, items) = paginate(&metadata, &params);
+    match &snapshot.data.sv2_clients {
+        Some(sv2_clients) => {
+            let (total, items) = paginate_with(sv2_clients, &params, Sv2ClientInfo::to_metadata);
 
             Json(Sv2ClientsResponse {
                 offset: params.offset,
@@ -637,10 +790,10 @@ async fn handle_client_by_id(
     Path(client_id): Path<usize>,
     State(state): State<ServerState>,
 ) -> Response {
-    let snapshot = state.cache.get_snapshot();
+    let snapshot = state.cache.shared_snapshot();
 
-    let sv2_clients = match snapshot.sv2_clients {
-        Some(ref clients) => clients,
+    let sv2_clients = match &snapshot.data.sv2_clients {
+        Some(clients) => clients,
         None => {
             return (
                 StatusCode::NOT_FOUND,
@@ -696,10 +849,10 @@ async fn handle_client_channels(
     Query(params): Query<Pagination>,
     State(state): State<ServerState>,
 ) -> Response {
-    let snapshot = state.cache.get_snapshot();
+    let snapshot = state.cache.shared_snapshot();
 
-    let sv2_clients = match snapshot.sv2_clients {
-        Some(ref clients) => clients,
+    let sv2_clients = match &snapshot.data.sv2_clients {
+        Some(clients) => clients,
         None => {
             return (
                 StatusCode::NOT_FOUND,
@@ -752,10 +905,10 @@ async fn handle_sv1_clients(
     Query(params): Query<Pagination>,
     State(state): State<ServerState>,
 ) -> Response {
-    let snapshot = state.cache.get_snapshot();
+    let snapshot = state.cache.shared_snapshot();
 
-    match snapshot.sv1_clients {
-        Some(ref sv1_clients) => {
+    match &snapshot.data.sv1_clients {
+        Some(sv1_clients) => {
             let (total, items) = paginate(sv1_clients, &params);
 
             Json(Sv1ClientsResponse {
@@ -793,10 +946,10 @@ async fn handle_sv1_client_by_id(
     Path(client_id): Path<usize>,
     State(state): State<ServerState>,
 ) -> Response {
-    let snapshot = state.cache.get_snapshot();
+    let snapshot = state.cache.shared_snapshot();
 
-    let sv1_clients = match snapshot.sv1_clients {
-        Some(ref clients) => clients,
+    let sv1_clients = match &snapshot.data.sv1_clients {
+        Some(clients) => clients,
         None => {
             return (
                 StatusCode::NOT_FOUND,
@@ -1072,12 +1225,14 @@ mod tests {
             .unwrap_or_default()
             .as_secs();
 
-        let state = ServerState {
+        test_router(ServerState {
             cache,
             start_time,
             metrics,
-        };
+        })
+    }
 
+    fn test_router(state: ServerState) -> Router {
         let api_v1 = Router::new()
             .route(routes::segments::HEALTH, get(handle_health))
             .route(routes::segments::GLOBAL, get(handle_global))
@@ -1087,6 +1242,7 @@ mod tests {
                 get(handle_server_channels),
             )
             .route(routes::segments::CLIENTS, get(handle_clients))
+            .route(routes::segments::CHANNELS, get(handle_channels))
             .route(routes::segments::CLIENT_BY_ID, get(handle_client_by_id))
             .route(
                 routes::segments::CLIENT_CHANNELS,
@@ -1173,6 +1329,24 @@ mod tests {
     }
 
     #[test]
+    fn paginate_maps_only_the_requested_page() {
+        let items: Vec<_> = (0..100).collect();
+        let params = Pagination {
+            offset: 50,
+            limit: Some(2),
+        };
+        let mut visited = Vec::new();
+        let (total, page) = paginate_with(&items, &params, |&item| {
+            visited.push(item);
+            item.to_string()
+        });
+
+        assert_eq!(total, 100);
+        assert_eq!(visited, [50, 51]);
+        assert_eq!(page, ["50", "51"]);
+    }
+
+    #[test]
     fn paginate_offset_beyond_length() {
         let items: Vec<i32> = vec![1, 2, 3];
         let params = Pagination {
@@ -1219,6 +1393,7 @@ mod tests {
         let resp: RootResponse = serde_json::from_str(&body).unwrap();
         assert_eq!(resp.service, ApiDoc::openapi().info.title);
         assert!(resp.endpoints.contains_key(routes::HEALTH));
+        assert!(resp.endpoints.contains_key(routes::CHANNELS));
     }
 
     #[tokio::test]
@@ -1572,6 +1747,155 @@ mod tests {
         assert_eq!(resp.total_extended, 3);
         assert_eq!(resp.total_standard, 1);
         assert_eq!(resp.extended_channels.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn channel_pages_span_clients_and_hide_mining_identities() {
+        let clients = Arc::new(MockClients(vec![
+            Sv2ClientInfo::new(4, vec![], vec![]),
+            Sv2ClientInfo::new(
+                7,
+                vec![create_extended_channel_info(1, 120.0)],
+                vec![create_standard_channel_info(2, 50.0)],
+            ),
+            Sv2ClientInfo::new(9, vec![], vec![create_standard_channel_info(2, 70.0)]),
+        ]));
+        let app = build_test_app(None, Some(clients), None);
+        let first = app
+            .clone()
+            .oneshot(make_request(&format!("{}?limit=1", routes::CHANNELS)))
+            .await
+            .unwrap();
+        let body = get_body(first).await;
+        // Check the wire fields, including any a typed client would silently ignore.
+        let first: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(first["total"], 3);
+        assert_eq!(
+            first["items"],
+            serde_json::json!([{
+                "client_id": 7, "channel_id": 1, "kind": "extended",
+                "nominal_hashrate": 120.0, "shares_accepted": 10, "shares_rejected": 0,
+                "share_work_sum": 100.0, "best_diff": 50.0, "blocks_found": 0
+            }])
+        );
+
+        let next = format!(
+            "{}?offset=1&limit=2&snapshot={}",
+            routes::CHANNELS,
+            first["snapshot"].as_str().unwrap()
+        );
+        let second_body = get_body(app.oneshot(make_request(&next)).await.unwrap()).await;
+        let second: serde_json::Value = serde_json::from_str(&second_body).unwrap();
+        assert_eq!(first["snapshot"], second["snapshot"]);
+        assert_eq!(second["items"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            second["items"][0],
+            serde_json::json!({
+                "client_id": 7, "channel_id": 2, "kind": "standard",
+                "nominal_hashrate": 50.0, "shares_accepted": 20, "shares_rejected": 1,
+                "share_work_sum": 200.0, "best_diff": 80.0, "blocks_found": 0
+            })
+        );
+        assert_eq!(second["items"][1]["client_id"], 9);
+        assert_eq!(second["items"][1]["nominal_hashrate"], 70.0);
+    }
+
+    #[tokio::test]
+    async fn channel_pages_bound_a_single_large_client_and_require_a_snapshot() {
+        let channels = (0..101)
+            .map(|id| create_standard_channel_info(id, 50.0))
+            .collect();
+        let clients = Arc::new(MockClients(vec![Sv2ClientInfo::new(8, vec![], channels)]));
+        let app = build_test_app(None, Some(clients), None);
+        let get = |query: &str| {
+            app.clone()
+                .oneshot(make_request(&format!("{}?{query}", routes::CHANNELS)))
+        };
+        let page: Sv2ChannelsResponse =
+            serde_json::from_str(&get_body(get("limit=101").await.unwrap()).await).unwrap();
+        assert_eq!(page.total, 101);
+        assert_eq!(page.items.len(), MAX_LIMIT);
+        assert_eq!(
+            get("offset=100").await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+        let last = get(&format!("offset=100&snapshot={}", page.snapshot))
+            .await
+            .unwrap();
+        let last: Sv2ChannelsResponse = serde_json::from_str(&get_body(last).await).unwrap();
+        assert_eq!(last.items.len(), 1);
+        assert_eq!(last.items[0].channel_id, 100);
+    }
+
+    #[tokio::test]
+    async fn channel_and_metadata_pages_survive_one_refresh_then_expire() {
+        let miner = Sv2ClientInfo::new(7, vec![], vec![create_standard_channel_info(2, 50.0)]);
+        #[cfg(feature = "asic-rs-telemetry")]
+        let miner = Sv2ClientInfo {
+            client_kind: Sv2ClientKind::Miner,
+            management_ip: Some([192, 0, 2, 7].into()),
+            miner_telemetry: Some(create_miner_telemetry()),
+            miner_telemetry_status: Some(MinerTelemetryStatus::Matched),
+            ..miner
+        };
+        let clients = Arc::new(MutableMockClients(Mutex::new(vec![
+            Sv2ClientInfo::new(4, vec![create_extended_channel_info(1, 120.0)], vec![]),
+            miner,
+        ])));
+        let server = MonitoringServer::new(
+            ([127, 0, 0, 1], 0).into(),
+            None,
+            Some(clients.clone()),
+            Duration::from_secs(15),
+        )
+        .unwrap();
+        let cache = server.state.cache.clone();
+        let app = test_router(server.state);
+        let get = |uri: &str| app.clone().oneshot(make_request(uri));
+        let response = get(&format!("{}?limit=1", routes::CHANNELS)).await.unwrap();
+        let first: Sv2ChannelsResponse = serde_json::from_str(&get_body(response).await).unwrap();
+        assert_eq!(first.total, 2);
+        assert_eq!(first.items[0].client_id, 4);
+
+        // Client 7 disconnects before the reader requests its channel and metadata.
+        clients.0.lock().unwrap().pop();
+        cache.refresh();
+        let query = format!("?offset=1&limit=1&snapshot={}", first.snapshot);
+        let channels = format!("{}{query}", routes::CHANNELS);
+        let metadata = format!("{}{query}", routes::CLIENTS);
+        let next: Sv2ChannelsResponse =
+            serde_json::from_str(&get_body(get(&channels).await.unwrap()).await).unwrap();
+        assert_eq!(next.snapshot, first.snapshot);
+        assert_eq!(next.total, 2);
+        assert_eq!(next.items[0].client_id, 7);
+        let pinned: Sv2ClientsResponse =
+            serde_json::from_str(&get_body(get(&metadata).await.unwrap()).await).unwrap();
+        assert_eq!(pinned.total, 2);
+        assert_eq!(pinned.items[0].client_id, 7);
+        #[cfg(feature = "asic-rs-telemetry")]
+        {
+            let miner = &pinned.items[0];
+            assert_eq!(miner.management_ip, Some([192, 0, 2, 7].into()));
+            let telemetry = miner.miner_telemetry.as_ref().unwrap();
+            assert_eq!(telemetry.model.as_deref(), Some("HashBox"));
+        }
+
+        let latest: Sv2ClientsResponse =
+            serde_json::from_str(&get_body(get(routes::CLIENTS).await.unwrap()).await).unwrap();
+        assert_eq!(latest.total, 1);
+        assert_eq!(latest.items[0].client_id, 4);
+
+        cache.refresh();
+        for uri in [channels, metadata] {
+            assert_eq!(get(&uri).await.unwrap().status(), StatusCode::CONFLICT);
+        }
+    }
+
+    #[tokio::test]
+    async fn all_channels_unavailable_without_sv2_monitoring() {
+        let app = build_test_app(None, None, None);
+        let response = app.oneshot(make_request(routes::CHANNELS)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

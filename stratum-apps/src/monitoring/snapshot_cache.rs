@@ -106,6 +106,49 @@ pub struct MonitoringSnapshot {
     pub sv1_clients_summary: Option<Sv1ClientsSummary>,
 }
 
+// Both indices refer to the same immutable clients vector. Within a client,
+// extended channels come first, followed by standard channels.
+pub(super) struct ChannelPosition {
+    pub(super) client: usize,
+    pub(super) channel: usize,
+}
+
+// Keep the index and its version out of the public, independently cloneable snapshot.
+#[derive(Default)]
+pub(super) struct PublishedSnapshot {
+    pub(super) data: MonitoringSnapshot,
+    pub(super) id: String,
+    pub(super) channels: Vec<ChannelPosition>,
+}
+
+impl PublishedSnapshot {
+    fn new(data: MonitoringSnapshot) -> Self {
+        let clients = data.sv2_clients.as_deref().unwrap_or_default();
+        let mut channels =
+            Vec::with_capacity(clients.iter().map(Sv2ClientInfo::total_channels).sum());
+        for (client, info) in clients.iter().enumerate() {
+            channels.extend(
+                (0..info.total_channels()).map(|channel| ChannelPosition { client, channel }),
+            );
+        }
+        Self {
+            data,
+            // A restart must also invalidate outstanding page requests.
+            id: format!("{:032x}", rand::random::<u128>()),
+            channels,
+        }
+    }
+}
+
+// Only keep the previous generation when a reader started paging through it.
+// The window is shared by all readers and never grows with their number.
+#[derive(Default, Clone)]
+struct SnapshotWindow {
+    current: Arc<PublishedSnapshot>,
+    previous: Option<Arc<PublishedSnapshot>>,
+    paging: bool,
+}
+
 /// A cache that holds monitoring snapshots and refreshes them periodically.
 ///
 /// When `PrometheusMetrics` are attached, the cache also updates Prometheus
@@ -113,7 +156,7 @@ pub struct MonitoringSnapshot {
 /// snapshot data. This means the `/metrics` handler never needs to compute
 /// values — it only gathers and encodes.
 pub struct SnapshotCache {
-    snapshot: RwLock<MonitoringSnapshot>,
+    snapshot: RwLock<SnapshotWindow>,
     refresh_interval: Duration,
     server_source: Option<Arc<dyn ServerMonitoring + Send + Sync>>,
     sv2_clients_source: Option<Arc<dyn Sv2ClientsMonitoring + Send + Sync>>,
@@ -173,7 +216,7 @@ impl SnapshotCache {
         sv2_clients_source: Option<Arc<dyn Sv2ClientsMonitoring + Send + Sync>>,
     ) -> Self {
         Self {
-            snapshot: RwLock::new(MonitoringSnapshot::default()),
+            snapshot: RwLock::default(),
             refresh_interval,
             server_source,
             sv2_clients_source,
@@ -201,12 +244,31 @@ impl SnapshotCache {
         self
     }
 
-    /// Get the current snapshot.
+    /// Get an independent copy of the current snapshot.
     ///
-    /// This is a fast read that does NOT acquire any business logic locks.
     /// The returned snapshot may be up to `refresh_interval` old.
     pub fn get_snapshot(&self) -> MonitoringSnapshot {
-        self.snapshot.read().unwrap().clone()
+        self.shared_snapshot().data.clone()
+    }
+
+    // Each request keeps one snapshot without holding the read lock while building its response.
+    pub(super) fn shared_snapshot(&self) -> Arc<PublishedSnapshot> {
+        Arc::clone(&self.snapshot.read().unwrap().current)
+    }
+
+    // Mark the current generation before returning the token to the first reader.
+    pub(super) fn begin_channel_pages(&self) -> Arc<PublishedSnapshot> {
+        let mut window = self.snapshot.write().unwrap();
+        window.paging = window.current.data.sv2_clients.is_some();
+        Arc::clone(&window.current)
+    }
+
+    pub(super) fn snapshot_by_id(&self, id: &str) -> Option<Arc<PublishedSnapshot>> {
+        let window = self.snapshot.read().unwrap();
+        if window.current.id == id {
+            return Some(Arc::clone(&window.current));
+        }
+        window.previous.as_ref().filter(|s| s.id == id).cloned()
     }
 
     /// Refresh the cache by reading from the data sources.
@@ -246,8 +308,17 @@ impl SnapshotCache {
             self.update_metrics(metrics, &new_snapshot);
         }
 
-        // Update the cache
-        *self.snapshot.write().unwrap() = new_snapshot;
+        // Release the write lock before dropping the previous snapshot and its channel lists.
+        let mut next = SnapshotWindow {
+            current: Arc::new(PublishedSnapshot::new(new_snapshot)),
+            previous: None,
+            paging: false,
+        };
+        let mut window = self.snapshot.write().unwrap();
+        if window.paging {
+            next.previous = Some(Arc::clone(&window.current));
+        }
+        std::mem::swap(&mut *window, &mut next);
     }
 
     /// Update all Prometheus gauges from the given snapshot, then remove stale
@@ -619,6 +690,53 @@ mod tests {
         assert!(snapshot.sv2_clients_summary.is_some());
     }
 
+    #[test]
+    fn readers_share_a_snapshot_until_refresh() {
+        let cache = SnapshotCache::new(
+            Duration::from_secs(5),
+            None,
+            Some(Arc::new(MockSv2ClientsMonitoring)),
+        );
+        let first = cache.shared_snapshot();
+        assert!(Arc::ptr_eq(&first, &cache.shared_snapshot()));
+
+        cache.refresh();
+        let current = cache.shared_snapshot();
+        assert!(!Arc::ptr_eq(&first, &current));
+        assert!(first.data.sv2_clients.is_none());
+        assert!(current.data.sv2_clients.is_some());
+
+        let previous = Arc::downgrade(&first);
+        drop(first);
+        assert!(previous.upgrade().is_none());
+    }
+
+    #[test]
+    fn only_a_paged_snapshot_survives_the_next_refresh() {
+        let cache = SnapshotCache::new(
+            Duration::from_secs(5),
+            None,
+            Some(Arc::new(MockSv2ClientsMonitoring)),
+        );
+        cache.refresh();
+        let unused = Arc::downgrade(&cache.shared_snapshot());
+        cache.refresh();
+        assert!(unused.upgrade().is_none());
+
+        let first = cache.begin_channel_pages();
+        let id = first.id.clone();
+        assert!(Arc::ptr_eq(&first, &cache.begin_channel_pages()));
+        let paged = Arc::downgrade(&first);
+        drop(first);
+        cache.refresh();
+        assert!(cache.snapshot_by_id(&id).is_some());
+
+        cache.begin_channel_pages();
+        cache.refresh();
+        assert!(cache.snapshot_by_id(&id).is_none());
+        assert!(paged.upgrade().is_none());
+    }
+
     /// Mock monitoring that simulates lock contention with business logic.
     ///
     /// This is used to verify that the snapshot cache eliminates lock contention
@@ -708,7 +826,7 @@ mod tests {
                 let mut requests = 0u64;
                 // Tight loop - cache reads are extremely fast
                 while start.elapsed() < Duration::from_millis(100) {
-                    let _ = cache_ref.get_snapshot();
+                    let _ = cache_ref.shared_snapshot();
                     requests += 1;
                 }
                 requests
