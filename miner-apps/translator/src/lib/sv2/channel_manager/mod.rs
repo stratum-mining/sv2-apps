@@ -1656,8 +1656,32 @@ impl ChannelManager {
         Ok(())
     }
 
+    /// Gives `group_channel` the full extranonce size of its channels, once they all share one.
+    ///
+    /// The upstream sends each channel of a group its own `SetExtranoncePrefix`, so their sizes
+    /// can differ for a while. Until they agree, the group keeps the size it has, which is the one
+    /// it needs if the channels that already changed are moved to another group. They can come to
+    /// agree when a channel takes a new prefix or leaves the group, so this runs after both.
+    ///
+    /// Only for non-aggregated mode, where a group holds keys of `extended_channels`.
+    fn sync_group_extranonce_size(&self, group_channel: &mut GroupChannel) {
+        let size_of = |channel_id: &ChannelId| {
+            self.extended_channels
+                .with(channel_id, |channel| channel.get_full_extranonce_size())
+        };
+        let size = group_channel.get_channel_ids().next().and_then(size_of);
+        if let Some(new_size) = size
+            && size != group_channel.get_full_extranonce_size()
+            && group_channel
+                .get_channel_ids()
+                .all(|id| size_of(id) == size)
+        {
+            group_channel.set_full_extranonce_size(new_size);
+        }
+    }
+
     /// Removes `channel_id` from every group channel that contains it, and drops the groups it
-    /// leaves empty.
+    /// leaves empty. The groups that keep other channels take the size those share.
     ///
     /// An empty group would otherwise keep its ID reserved and its `full_extranonce_size`, so a
     /// later channel joining a group with the same ID could be rejected.
@@ -1670,6 +1694,8 @@ impl ChannelManager {
                     debug!("Removed channel {channel_id} from group channel {group_channel_id}");
                     if group_channel.is_empty() {
                         emptied_groups.push(group_channel_id);
+                    } else {
+                        self.sync_group_extranonce_size(group_channel);
                     }
                 }
             });
@@ -2882,6 +2908,211 @@ mod tests {
             Some(vec![1, 2, 3, 4])
         );
         assert!(sv1_server_receiver_for_test.try_recv().is_err());
+    }
+
+    // A non-aggregated channel manager that verifies the payout of the jobs it is sent, with
+    // channels 7 and 8 in group 100, each with a full extranonce of 12 bytes.
+    fn payout_verifying_manager_with_grouped_channels() -> (ChannelManager, TestIo) {
+        use stratum_apps::config_helpers::CoinbaseRewardScript;
+        let (manager, io) = channel_manager_with_test_io(TproxyMode::NonAggregated);
+        // the script `test_extended_job` pays
+        manager.set_expected_payout_distribution(Some(PayoutMode::Solo {
+            address: "miner".to_string(),
+            script: CoinbaseRewardScript::from_descriptor(
+                "raw(0014ebe1b7dcc293ccaa0ee743a86f89df8258c208fc)",
+            )
+            .unwrap(),
+        }));
+        let mut group = GroupChannel::new(100);
+        for channel_id in [7, 8] {
+            manager
+                .extended_channels
+                .insert(channel_id, test_extended_channel(channel_id));
+            group.add_channel_id(channel_id, 12).unwrap();
+        }
+        manager.group_channels.insert(100, group);
+        (manager, io)
+    }
+
+    // The upstream gives channel `channel_id` a 5-byte prefix, one byte longer than the one it
+    // has.
+    async fn upstream_sets_longer_prefix(manager: &mut ChannelManager, channel_id: ChannelId) {
+        manager
+            .handle_set_extranonce_prefix(
+                None,
+                SetExtranoncePrefixOwned {
+                    channel_id,
+                    extranonce_prefix: vec![1; 5].try_into().unwrap(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    // A job for group 100 whose coinbase has room for the extranonce that
+    // `upstream_sets_longer_prefix` leaves a channel with.
+    fn job_for_longer_prefix(job_id: u32) -> NewExtendedMiningJobOwned {
+        let mut job = test_extended_job(100, job_id);
+        // byte 41 is the length of the scriptSig, after the version, the input count and the
+        // previous output
+        let mut coinbase_tx_prefix = job.coinbase_tx_prefix.to_owned_bytes();
+        coinbase_tx_prefix[41] += 1;
+        job.coinbase_tx_prefix = coinbase_tx_prefix.try_into().unwrap();
+        job
+    }
+
+    // The upstream gives each channel of a group a prefix of another length, with one
+    // `SetExtranoncePrefix` per channel. The group follows its channels: it keeps them and the job
+    // it already holds, a job built for the new full extranonce size passes payout verification,
+    // and a channel of that size can join.
+    #[tokio::test]
+    async fn non_aggregated_prefix_change_of_another_length_reaches_the_group() {
+        let (mut manager, _io) = payout_verifying_manager_with_grouped_channels();
+        manager
+            .handle_new_extended_mining_job(None, test_extended_job(100, 1), None)
+            .await
+            .unwrap();
+
+        for channel_id in [7, 8] {
+            upstream_sets_longer_prefix(&mut manager, channel_id).await;
+        }
+
+        let group = manager
+            .group_channels
+            .with(&100, |group| {
+                (
+                    group.get_full_extranonce_size(),
+                    group.has_channel_id(7),
+                    group.has_channel_id(8),
+                    group.get_future_job(1).is_some(),
+                )
+            })
+            .unwrap();
+        assert_eq!(group, (Some(13), true, true, true));
+
+        manager
+            .handle_new_extended_mining_job(None, job_for_longer_prefix(2), None)
+            .await
+            .unwrap();
+
+        manager
+            .group_channels
+            .with_mut(&100, |group| group.add_channel_id(9, 13))
+            .unwrap()
+            .unwrap();
+    }
+
+    // The upstream gives one channel of a group a prefix of another length, then moves it to a
+    // group of its own. The group it leaves keeps the size of the channel that stays, so the next
+    // job built for that size passes payout verification, and the new group has the size of the
+    // channel moved into it.
+    #[tokio::test]
+    async fn non_aggregated_group_keeps_its_size_until_its_channels_agree() {
+        let (mut manager, _io) = payout_verifying_manager_with_grouped_channels();
+        let group_size = |manager: &ChannelManager, group_channel_id| {
+            manager
+                .group_channels
+                .with(&group_channel_id, |group| group.get_full_extranonce_size())
+                .unwrap()
+        };
+
+        upstream_sets_longer_prefix(&mut manager, 7).await;
+        assert_eq!(group_size(&manager, 100), Some(12));
+
+        manager
+            .handle_set_group_channel(
+                None,
+                SetGroupChannelOwned {
+                    group_channel_id: 200,
+                    channel_ids: vec![7].try_into().unwrap(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(group_size(&manager, 100), Some(12));
+        assert_eq!(group_size(&manager, 200), Some(13));
+        manager
+            .handle_new_extended_mining_job(None, test_extended_job(100, 1), None)
+            .await
+            .unwrap();
+    }
+
+    // The last channel of a group still waiting for its prefix leaves: the upstream closes it, its
+    // miner disconnects, or the upstream moves it to another group. The group takes the size of
+    // the channel that stays, so the next job built for that size passes payout verification.
+    #[tokio::test]
+    async fn non_aggregated_group_follows_its_channels_when_one_leaves() {
+        for departure in ["upstream close", "miner disconnect", "move"] {
+            let (mut manager, _io) = payout_verifying_manager_with_grouped_channels();
+            upstream_sets_longer_prefix(&mut manager, 7).await;
+
+            match departure {
+                "upstream close" => {
+                    manager
+                        .handle_close_channel(None, close_channel(8), None)
+                        .await
+                }
+                "miner disconnect" => {
+                    let close = MiningOwned::CloseChannel(close_channel(8));
+                    Arc::new(manager.clone())
+                        .handle_message_from_sv1_server(Ok((close, None)))
+                        .await
+                }
+                _ => {
+                    let set_group_channel = SetGroupChannelOwned {
+                        group_channel_id: 200,
+                        channel_ids: vec![8].try_into().unwrap(),
+                    };
+                    manager
+                        .handle_set_group_channel(None, set_group_channel, None)
+                        .await
+                }
+            }
+            .unwrap();
+
+            let size = manager
+                .group_channels
+                .with(&100, |group| group.get_full_extranonce_size())
+                .unwrap();
+            assert_eq!(size, Some(13), "{departure}");
+            manager
+                .handle_new_extended_mining_job(None, job_for_longer_prefix(1), None)
+                .await
+                .unwrap();
+        }
+    }
+
+    // In aggregated mode the group holds the one upstream channel, and follows it to a prefix of
+    // another length too.
+    #[tokio::test]
+    async fn aggregated_prefix_change_of_another_length_reaches_the_group() {
+        let (mut manager, _sv1_server_receiver) = create_connected_aggregated_channel_manager();
+        let mut group = GroupChannel::new(100);
+        group.add_channel_id(42, 12).unwrap();
+        manager.group_channels.insert(100, group);
+
+        manager
+            .handle_set_extranonce_prefix(
+                None,
+                SetExtranoncePrefixOwned {
+                    channel_id: 42,
+                    extranonce_prefix: vec![1; 5].try_into().unwrap(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        let group = manager
+            .group_channels
+            .with(&100, |group| {
+                (group.get_full_extranonce_size(), group.has_channel_id(42))
+            })
+            .unwrap();
+        assert_eq!(group, (Some(13), true));
     }
 
     #[tokio::test]

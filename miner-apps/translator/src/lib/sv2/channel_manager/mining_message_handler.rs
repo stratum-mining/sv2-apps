@@ -649,6 +649,15 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                         error,
                     })
                 })?;
+            // A group channel admits joining channels with the full extranonce size its
+            // channels share, so it follows the one channel it holds here: the upstream
+            // channel, under its upstream channel ID. Payout verification doesn't depend on
+            // it in this mode, it reads the size from the aggregated channel.
+            self.group_channels.for_each_mut(|_, group_channel| {
+                if group_channel.has_channel_id(upstream_channel_id) {
+                    group_channel.set_full_extranonce_size(total_extranonce_len);
+                }
+            });
 
             let mut downstream_channel_ids = Vec::new();
             self.extended_channels.for_each(|channel_id, _| {
@@ -715,6 +724,11 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         };
 
         update_result?;
+        self.group_channels.for_each_mut(|_, group_channel| {
+            if group_channel.has_channel_id(channel_id) {
+                self.sync_group_extranonce_size(group_channel);
+            }
+        });
         // Defer mining.set_extranonce until the exact job carrying this prefix is forwarded.
 
         Ok(())
@@ -1480,17 +1494,8 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         // Validation above makes this mutation phase infallible. Move the listed channels out of
         // their previous groups, remove the old definition of the target group, then install the
         // validated replacement.
-        let mut groups_to_remove = Vec::new();
-        self.group_channels.for_each_mut(|group_id, group| {
-            for channel_id in &new_channel_ids {
-                group.remove_channel_id(*channel_id);
-            }
-            if group.is_empty() {
-                groups_to_remove.push(group_id);
-            }
-        });
-        for group_id in groups_to_remove {
-            self.group_channels.remove(&group_id);
+        for channel_id in &new_channel_ids {
+            self.remove_channel_from_groups(*channel_id);
         }
         self.group_channels.remove(&m.group_channel_id);
         if !new_channel_ids.is_empty() {

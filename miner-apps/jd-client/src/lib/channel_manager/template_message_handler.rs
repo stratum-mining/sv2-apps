@@ -3726,6 +3726,284 @@ mod tests {
         assert_eq!(routed, vec![(2, 3)]);
     }
 
+    // The full extranonce of the upstream channel a channel manager from `channel_manager` mines
+    // through: its 4-byte prefix and the 12 bytes the Pool left it.
+    const UPSTREAM_FULL_EXTRANONCE_SIZE: usize = 16;
+
+    // Registers downstream 1 with `manager`, a channel manager from `channel_manager`, and returns
+    // it. Its group channel holds an extended channel (5) and a standard channel (6), their
+    // prefixes allocated under the upstream channel's, and builds its coinbases with `pool_tag`.
+    fn downstream_with_grouped_channels(
+        manager: &ChannelManager,
+        pool_tag: Option<String>,
+    ) -> Downstream {
+        use crate::channel_manager::{JDC_MAX_CHANNELS, JDC_RANDOM_BYTES};
+        use stratum_apps::stratum_core::channels_sv2::{
+            extranonce_manager::ExtranonceAllocator,
+            server::{
+                extended::ExtendedChannel as DownstreamExtendedChannel,
+                standard::StandardChannel as DownstreamStandardChannel,
+            },
+        };
+        manager
+            .extranonce_allocator
+            .set(
+                ExtranonceAllocator::from_upstream_prefix(
+                    vec![0, 0, 0, 1],
+                    Vec::new(),
+                    UPSTREAM_FULL_EXTRANONCE_SIZE as u8,
+                    JDC_MAX_CHANNELS,
+                    JDC_RANDOM_BYTES,
+                    [0; 16],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        manager
+            .job_factory
+            .set(Some(JobFactory::new(
+                true,
+                pool_tag.clone(),
+                Some("test-jdc".to_string()),
+            )))
+            .unwrap();
+
+        let mut group_channel = GroupChannel::new_for_job_declaration_client(
+            1,
+            UPSTREAM_FULL_EXTRANONCE_SIZE,
+            true,
+            pool_tag.clone(),
+            "test-jdc".to_string(),
+        )
+        .unwrap();
+        for channel_id in [5, 6] {
+            group_channel
+                .add_channel_id(channel_id, UPSTREAM_FULL_EXTRANONCE_SIZE)
+                .unwrap();
+        }
+        let downstream = Downstream::for_test(1, group_channel);
+
+        let extranonce_prefix = manager
+            .extranonce_allocator
+            .with(|allocator| allocator.allocate_extended(8))
+            .unwrap()
+            .unwrap();
+        let rollable_extranonce_size = UPSTREAM_FULL_EXTRANONCE_SIZE - extranonce_prefix.len();
+        downstream.extended_channels.insert(
+            5,
+            DownstreamExtendedChannel::new_for_job_declaration_client(
+                5,
+                "test-user".to_string(),
+                extranonce_prefix,
+                Target::from_le_bytes([0xff; 32]),
+                1.0,
+                true,
+                rollable_extranonce_size as u16,
+                1,
+                1.0,
+                pool_tag.clone(),
+                "test-jdc".to_string(),
+                None,
+            )
+            .unwrap(),
+        );
+        let extranonce_prefix = manager
+            .extranonce_allocator
+            .with(|allocator| allocator.allocate_standard())
+            .unwrap()
+            .unwrap();
+        downstream.standard_channels.insert(
+            6,
+            DownstreamStandardChannel::new_for_job_declaration_client(
+                6,
+                "test-user".to_string(),
+                extranonce_prefix,
+                Target::from_le_bytes([0xff; 32]),
+                1.0,
+                1,
+                1.0,
+                pool_tag,
+                "test-jdc".to_string(),
+                None,
+            )
+            .unwrap(),
+        );
+        manager.downstream.insert(1, downstream.clone());
+        downstream
+    }
+
+    // The Pool replaces the prefix of the upstream channel with `extranonce_prefix`.
+    async fn pool_sets_extranonce_prefix(
+        manager: &mut ChannelManager,
+        extranonce_prefix: Vec<u8>,
+    ) -> Result<(), JDCError<error::ChannelManager>> {
+        use stratum_apps::stratum_core::{
+            handlers_sv2::HandleMiningMessagesFromServerOwnedAsync,
+            mining_sv2::SetExtranoncePrefixOwned,
+        };
+        manager
+            .handle_set_extranonce_prefix(
+                None,
+                SetExtranoncePrefixOwned {
+                    channel_id: 7,
+                    extranonce_prefix: extranonce_prefix.try_into().unwrap(),
+                },
+                None,
+            )
+            .await
+    }
+
+    // The full extranonce size of `downstream`'s group channel, and whether its channels 5 and 6
+    // are in it.
+    fn group_state(downstream: &Downstream) -> (usize, bool, bool) {
+        downstream
+            .group_channel
+            .with(|group| {
+                (
+                    group.get_full_extranonce_size(),
+                    group.has_channel_id(5),
+                    group.has_channel_id(6),
+                )
+            })
+            .unwrap()
+    }
+
+    // A prefix of another length changes the full extranonce of every downstream channel, and
+    // their group channel follows: it keeps its channels, and the coinbase of the next job it
+    // builds leaves room for an extranonce of the new length.
+    #[tokio::test]
+    async fn prefix_of_another_length_reaches_the_group_job() {
+        let (mut manager, _sent_to_pool, _sent_to_jds) = channel_manager().await;
+        let downstream = downstream_with_grouped_channels(&manager, None);
+
+        pool_sets_extranonce_prefix(&mut manager, vec![0, 0, 0, 0, 2])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            group_state(&downstream),
+            (UPSTREAM_FULL_EXTRANONCE_SIZE + 1, true, true)
+        );
+        manager
+            .handle_new_template(None, template(2, true), None)
+            .await
+            .unwrap();
+        let job = downstream
+            .group_channel
+            .with(|group| {
+                let job_id = group.get_future_job_id_from_template_id(2).unwrap();
+                group
+                    .get_future_job(job_id)
+                    .unwrap()
+                    .get_job_message()
+                    .clone()
+            })
+            .unwrap();
+        let mut coinbase = job.coinbase_tx_prefix.to_owned_bytes();
+        coinbase.extend_from_slice(&[0; UPSTREAM_FULL_EXTRANONCE_SIZE + 1]);
+        coinbase.extend_from_slice(job.coinbase_tx_suffix.as_bytes());
+        consensus::deserialize::<Transaction>(&coinbase)
+            .expect("the group job leaves room for an extranonce of the new length");
+    }
+
+    // A downstream that asked for standard jobs keeps its standard channels out of its group
+    // channel. After a prefix of another length the group holds the extended channel again, and
+    // still not the standard one.
+    #[tokio::test]
+    async fn prefix_of_another_length_keeps_standard_job_channels_out_of_the_group() {
+        let (mut manager, _sent_to_pool, _sent_to_jds) = channel_manager().await;
+        let downstream = downstream_with_grouped_channels(&manager, None);
+        downstream.require_std_job.store(true, Ordering::Relaxed);
+        downstream
+            .group_channel
+            .with(|group| group.remove_channel_id(6))
+            .unwrap();
+
+        pool_sets_extranonce_prefix(&mut manager, vec![0, 0, 0, 0, 2])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            group_state(&downstream),
+            (UPSTREAM_FULL_EXTRANONCE_SIZE + 1, true, false)
+        );
+    }
+
+    // A channel the downstream opens after a prefix of another length joins its group channel.
+    #[tokio::test]
+    async fn channel_opened_after_a_prefix_of_another_length_joins_the_group() {
+        use stratum_apps::stratum_core::{
+            handlers_sv2::HandleMiningMessagesFromClientOwnedAsync,
+            mining_sv2::OpenExtendedMiningChannelOwned,
+        };
+        let (mut manager, _sent_to_pool, _sent_to_jds) = channel_manager().await;
+        let downstream = downstream_with_grouped_channels(&manager, None);
+        // the template of the chain tip, which a channel is handed as it opens
+        manager
+            .handle_new_template(None, template(1, true), None)
+            .await
+            .unwrap();
+        pool_sets_extranonce_prefix(&mut manager, vec![0, 0, 0, 0, 2])
+            .await
+            .unwrap();
+
+        manager
+            .handle_open_extended_mining_channel(
+                Some(1),
+                OpenExtendedMiningChannelOwned {
+                    request_id: 1,
+                    user_identity: "test-user".to_string().try_into().unwrap(),
+                    nominal_hash_rate: 1.0,
+                    max_target: [0xff; 32].into(),
+                    min_extranonce_size: 8,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        let mut opened = downstream.extended_channels.keys();
+        opened.retain(|channel_id| *channel_id != 5);
+        assert_eq!(opened.len(), 1);
+        let grouped = downstream
+            .group_channel
+            .with(|group| group.has_channel_id(opened[0]))
+            .unwrap();
+        assert!(grouped);
+    }
+
+    // A prefix that leaves the full extranonce within `MAX_EXTRANONCE_LEN`, but too long for the
+    // coinbase scriptSig next to JDC's tags, is one no downstream channel can take. JDC falls
+    // back from the Pool, and the downstream keeps the prefixes and the group it had.
+    #[tokio::test]
+    async fn prefix_too_long_for_the_coinbase_script_falls_back() {
+        let (mut manager, _sent_to_pool, _sent_to_jds) = channel_manager().await;
+        // with this tag, 16 bytes of extranonce are the most the scriptSig has room for
+        let downstream = downstream_with_grouped_channels(&manager, Some("p".repeat(60)));
+        let prefixes = |downstream: &Downstream| {
+            (
+                downstream
+                    .extended_channels
+                    .with(&5, |channel| channel.get_extranonce_prefix().to_vec()),
+                downstream
+                    .standard_channels
+                    .with(&6, |channel| channel.get_extranonce_prefix().to_vec()),
+            )
+        };
+        let prefixes_before = prefixes(&downstream);
+
+        let error = pool_sets_extranonce_prefix(&mut manager, vec![0, 0, 0, 0, 2])
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error.action, Action::Fallback));
+        assert_eq!(
+            group_state(&downstream),
+            (UPSTREAM_FULL_EXTRANONCE_SIZE, true, true)
+        );
+        assert_eq!(prefixes(&downstream), prefixes_before);
+    }
+
     // The loop handles a message it took off a channel to the end, even while the handler waits
     // and another channel has a message ready.
     #[tokio::test]
