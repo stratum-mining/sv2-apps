@@ -38,7 +38,7 @@ impl HandleJobDeclarationMessagesFromServerOwnedAsync for ChannelManager {
     ) -> Result<Vec<u16>, Self::Error> {
         self.negotiated_extensions
             .with(|data| data.clone())
-            .map_err(JDCError::shutdown)
+            .map_err(JDCError::stop_mining)
     }
 
     // Handles a successful `AllocateMiningJobToken` response from the JDS:
@@ -62,7 +62,7 @@ impl HandleJobDeclarationMessagesFromServerOwnedAsync for ChannelManager {
         let requested = self
             .mining_job_tokens
             .with(|tokens| tokens.answered(msg.request_id))
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
         if !requested {
             warn!(
                 request_id = msg.request_id,
@@ -82,10 +82,10 @@ impl HandleJobDeclarationMessagesFromServerOwnedAsync for ChannelManager {
         let room = self
             .output_sets
             .with(|output_sets| output_sets.update(new_coinbase_outputs, constraints))
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
         self.mining_job_tokens
             .with(|tokens| tokens.queue(msg.clone()))
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
 
         //
         // A template the Template Provider built before applying new constraints, but sent after
@@ -104,7 +104,7 @@ impl HandleJobDeclarationMessagesFromServerOwnedAsync for ChannelManager {
                 .tp_sender
                 .send(TemplateDistributionOwned::CoinbaseOutputConstraints(room))
                 .await
-                .map_err(|_e| JDCError::shutdown(JDCErrorKind::ChannelErrorSender))?;
+                .map_err(|_e| JDCError::stop_mining(JDCErrorKind::ChannelErrorSender))?;
             info!("Sent updated CoinbaseOutputConstraints to TP channel");
         } else {
             debug!("Coinbase outputs fit the room reserved, skipping constraints update");
@@ -116,7 +116,7 @@ impl HandleJobDeclarationMessagesFromServerOwnedAsync for ChannelManager {
         let waiting = self
             .waiting_for_token
             .with(|waiting| waiting.next())
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
         match waiting {
             Some(WaitingWork::Declaration {
                 template,
@@ -128,7 +128,7 @@ impl HandleJobDeclarationMessagesFromServerOwnedAsync for ChannelManager {
                 if let Some(custom_job) = self.build_coinbase_only_custom_job(&template).await? {
                     let message = MiningOwned::SetCustomMiningJob(custom_job);
                     let sv2_frame = OutboundFrame::from_message(AnyMessageOwned::Mining(message))
-                        .map_err(JDCError::shutdown)?;
+                        .map_err(JDCError::stop_mining)?;
                     self.channel_manager_io
                         .upstream_sender
                         .send(sv2_frame)
@@ -172,7 +172,7 @@ impl HandleJobDeclarationMessagesFromServerOwnedAsync for ChannelManager {
         let Some((rejected, _)) = self
             .custom_jobs
             .with(|jobs| jobs.declaration_answered(msg.request_id))
-            .map_err(JDCError::shutdown)?
+            .map_err(JDCError::stop_mining)?
         else {
             warn!(
                 request_id = msg.request_id,
@@ -235,7 +235,7 @@ impl HandleJobDeclarationMessagesFromServerOwnedAsync for ChannelManager {
         let Some((mut job, prevhash)) = self
             .custom_jobs
             .with(|jobs| jobs.declaration_answered(msg.request_id))
-            .map_err(JDCError::shutdown)?
+            .map_err(JDCError::stop_mining)?
         else {
             warn!(
                 request_id = msg.request_id,
@@ -255,7 +255,7 @@ impl HandleJobDeclarationMessagesFromServerOwnedAsync for ChannelManager {
                     .as_ref()
                     .map(|channel| (channel.get_channel_id(), channel.get_full_extranonce_size()))
             })
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
 
         let Some((upstream_channel_id, full_extranonce_size)) = upstream_channel_info else {
             return Err(JDCError::log(JDCErrorKind::FailedToCreateCustomJob));
@@ -277,22 +277,22 @@ impl HandleJobDeclarationMessagesFromServerOwnedAsync for ChannelManager {
                 );
                 Some(custom_job)
             })
-            .map_err(JDCError::shutdown)?
+            .map_err(JDCError::stop_mining)?
         else {
             return Err(JDCError::log(JDCErrorKind::FailedToCreateCustomJob));
         };
 
         // A rejected custom job would leave the downstreams mining work whose shares could never
-        // reach the Pool. JDC shuts down instead, as it does when a coinbase-only custom job can't
-        // be built. The declaration was built from the same template and outputs, so a rejection
-        // is not expected.
+        // reach the Pool. JDC ends the mining run instead (see `jdc_runtime`), as it does when a
+        // coinbase-only custom job can't be built. The declaration was built from the same
+        // template and outputs, so a rejection is not expected.
         let custom_job = custom_job.map_err(|e| {
             error!(
                 error = ?e,
                 template_id,
                 "Failed to build the custom job of a declared template"
             );
-            JDCError::shutdown(JDCErrorKind::FailedToCreateCustomJob)
+            JDCError::stop_mining(JDCErrorKind::FailedToCreateCustomJob)
         })?;
 
         job.stage = CustomJobStage::Proposed {
@@ -300,14 +300,14 @@ impl HandleJobDeclarationMessagesFromServerOwnedAsync for ChannelManager {
         };
         self.custom_jobs
             .with(|jobs| jobs.insert(job))
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
 
         let channel_id = custom_job.channel_id;
 
         debug!("Sending SetCustomMiningJob to the upstream with channel_id: {channel_id}");
         let message = MiningOwned::SetCustomMiningJob(custom_job);
         let sv2_frame = OutboundFrame::from_message(AnyMessageOwned::Mining(message))
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
         self.channel_manager_io
             .upstream_sender
             .send(sv2_frame)
@@ -344,7 +344,7 @@ impl HandleJobDeclarationMessagesFromServerOwnedAsync for ChannelManager {
         let transactions = self
             .custom_jobs
             .with(|jobs| jobs.missing_transactions(request_id, &unknown_positions))
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
 
         let Some(transactions) = transactions else {
             warn!(
@@ -357,12 +357,12 @@ impl HandleJobDeclarationMessagesFromServerOwnedAsync for ChannelManager {
 
         let missing_txns: Vec<B016MOwned> = transactions
             .into_iter()
-            .map(|raw| raw.try_into().map_err(JDCError::shutdown))
+            .map(|raw| raw.try_into().map_err(JDCError::stop_mining))
             .collect::<Result<_, _>>()?;
 
         let response = ProvideMissingTransactionsSuccessOwned {
             request_id: msg.request_id,
-            transaction_list: Seq064KOwned::new(missing_txns).map_err(JDCError::shutdown)?,
+            transaction_list: Seq064KOwned::new(missing_txns).map_err(JDCError::stop_mining)?,
         };
         let message = JobDeclarationOwned::ProvideMissingTransactionsSuccess(response);
 

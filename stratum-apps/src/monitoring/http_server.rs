@@ -16,6 +16,10 @@ use super::{
     snapshot_cache::SnapshotCache,
     sv1::{Sv1ClientInfo, Sv1ClientsMonitoring, Sv1ClientsSummary},
 };
+use crate::{
+    app_state::{AppState, ReasonCode, StateResponse},
+    task_manager::TaskManager,
+};
 use axum::{
     Router,
     extract::{Path, Query, State},
@@ -32,7 +36,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::net::TcpListener;
-use tracing::info;
+use tracing::{error, info};
 use utoipa::{IntoParams, OpenApi, ToSchema};
 use utoipa_swagger_ui::SwaggerUi;
 
@@ -52,6 +56,7 @@ use utoipa_swagger_ui::SwaggerUi;
     ),
     paths(
         handle_health,
+        handle_state,
         handle_global,
         handle_server,
         handle_server_channels,
@@ -75,6 +80,8 @@ use utoipa_swagger_ui::SwaggerUi;
         Sv1ClientInfo,
         Sv1ClientsSummary,
         HealthResponse,
+        StateResponse,
+        ReasonCode,
         ErrorResponse,
         ServerResponse,
         ServerChannelsResponse,
@@ -85,6 +92,7 @@ use utoipa_swagger_ui::SwaggerUi;
     )),
     tags(
         (name = "health", description = "Health check endpoints"),
+        (name = "state", description = "What the application is doing"),
         (name = "global", description = "Global statistics"),
         (name = "server", description = "Server (upstream) monitoring"),
         (name = "clients", description = "Clients (downstream) monitoring"),
@@ -99,6 +107,7 @@ struct ServerState {
     cache: Arc<SnapshotCache>,
     start_time: u64,
     metrics: PrometheusMetrics,
+    app_state: Option<Arc<AppState>>,
 }
 
 const DEFAULT_LIMIT: usize = 25;
@@ -140,6 +149,12 @@ pub struct MonitoringServer {
     bind_address: SocketAddr,
     state: ServerState,
     refresh_interval: Duration,
+}
+
+/// A [`MonitoringServer`] whose address is bound, see [`MonitoringServer::bind`].
+pub struct BoundMonitoringServer {
+    listener: TcpListener,
+    server: MonitoringServer,
 }
 
 impl MonitoringServer {
@@ -191,8 +206,17 @@ impl MonitoringServer {
                 cache,
                 start_time,
                 metrics,
+                app_state: None,
             },
         })
+    }
+
+    /// Add the state of the application, which `/api/v1/state` reports
+    ///
+    /// This must be called before `run()`.
+    pub fn with_app_state(mut self, app_state: Arc<AppState>) -> Self {
+        self.state.app_state = Some(app_state);
+        self
     }
 
     /// Add Sv1 clients monitoring (optional, for Translator Proxy only)
@@ -227,6 +251,28 @@ impl MonitoringServer {
         Ok(self)
     }
 
+    /// Binds the server's address without serving requests yet.
+    ///
+    /// For an application that treats an address it cannot bind as a startup error: it binds
+    /// here, where the error comes back to it, and runs the result in a task afterwards.
+    pub async fn bind(self) -> std::io::Result<BoundMonitoringServer> {
+        let listener = TcpListener::bind(self.bind_address).await?;
+        Ok(BoundMonitoringServer {
+            listener,
+            server: self,
+        })
+    }
+
+    /// Binds the server's address and runs the server, as [`BoundMonitoringServer::run`] does.
+    pub async fn run(
+        self,
+        shutdown_signal: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.bind().await?.run(shutdown_signal).await
+    }
+}
+
+impl BoundMonitoringServer {
     /// Run the monitoring server until the shutdown signal completes
     ///
     /// Starts an HTTP server that exposes monitoring data as JSON.
@@ -241,14 +287,16 @@ impl MonitoringServer {
         self,
         shutdown_signal: impl Future<Output = ()> + Send + 'static,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        info!("Starting monitoring server on http://{}", self.bind_address);
-        info!("Cache refresh interval: {:?}", self.refresh_interval);
-
-        let listener = TcpListener::bind(self.bind_address).await?;
+        let Self { listener, server } = self;
+        info!(
+            "Starting monitoring server on http://{}",
+            server.bind_address
+        );
+        info!("Cache refresh interval: {:?}", server.refresh_interval);
 
         // Spawn background task to refresh cache periodically
-        let cache_for_refresh = self.state.cache.clone();
-        let refresh_interval = self.refresh_interval;
+        let cache_for_refresh = server.state.cache.clone();
+        let refresh_interval = server.refresh_interval;
         let refresh_handle = tokio::spawn(async move {
             let mut interval = tokio::time::interval(refresh_interval);
             loop {
@@ -260,6 +308,7 @@ impl MonitoringServer {
         // Versioned JSON API under /api/v1
         let api_v1 = Router::new()
             .route(routes::segments::HEALTH, get(handle_health))
+            .route(routes::segments::STATE, get(handle_state))
             .route(routes::segments::GLOBAL, get(handle_global))
             .route(routes::segments::SERVER, get(handle_server))
             .route(
@@ -283,15 +332,15 @@ impl MonitoringServer {
             .merge(SwaggerUi::new(routes::SWAGGER_UI).url(routes::OPENAPI_SPEC, ApiDoc::openapi()))
             .nest(routes::API_V1_PREFIX, api_v1)
             .route(routes::METRICS, get(handle_prometheus_metrics))
-            .with_state(self.state);
+            .with_state(server.state);
 
         info!(
             "Swagger UI available at http://{}/swagger-ui",
-            self.bind_address
+            server.bind_address
         );
         info!(
             "Prometheus metrics available at http://{}/metrics",
-            self.bind_address
+            server.bind_address
         );
 
         let server_handle = axum::serve(listener, app).with_graceful_shutdown(async move {
@@ -307,6 +356,20 @@ impl MonitoringServer {
 
         info!("Monitoring server stopped");
         result.map_err(|e| e.into())
+    }
+
+    /// Runs the server in a task of `application`, the task manager of what lasts as long as the
+    /// application does, until that is told to stop. A server that fails stops it: the application
+    /// does not go on without the API it was configured to serve.
+    pub fn spawn(self, application: &TaskManager) {
+        let shutdown = application.token().clone();
+        application.spawn(async move {
+            if let Err(e) = self.run(shutdown.clone().cancelled_owned()).await {
+                error!("Monitoring server error: {e:?}");
+                shutdown.cancel();
+            }
+            info!("Monitoring server task exited");
+        });
     }
 }
 
@@ -409,6 +472,10 @@ async fn handle_root() -> Json<RootResponse> {
         "OpenAPI specification".to_string(),
     );
     endpoints.insert(routes::HEALTH.to_string(), "Health check".to_string());
+    endpoints.insert(
+        routes::STATE.to_string(),
+        "State of the application".to_string(),
+    );
     endpoints.insert(routes::GLOBAL.to_string(), "Global statistics".to_string());
     endpoints.insert(routes::SERVER.to_string(), "Server metadata".to_string());
     endpoints.insert(
@@ -471,6 +538,32 @@ async fn handle_health() -> Json<HealthResponse> {
             .unwrap_or_default()
             .as_secs(),
     })
+}
+
+/// Get the state of the application
+///
+/// Tells whether the application is doing its job and, when it is not, why. Unlike the statistics
+/// it does not come from the cache: the answer is the state as it is now.
+#[utoipa::path(
+    get,
+    path = "/api/v1/state",
+    tag = "state",
+    responses(
+        (status = 200, description = "State of the application", body = StateResponse),
+        (status = 404, description = "State not available", body = ErrorResponse)
+    )
+)]
+async fn handle_state(State(state): State<ServerState>) -> Response {
+    match state.app_state {
+        Some(app_state) => Json(app_state.current()).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse {
+                error: "State not available".to_string(),
+            }),
+        )
+            .into_response(),
+    }
 }
 
 /// Get global statistics
@@ -868,7 +961,7 @@ async fn handle_prometheus_metrics(State(state): State<ServerState>) -> Response
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::monitoring::server::ServerInfo;
+    use crate::{mining_run::MiningRun, monitoring::server::ServerInfo};
     use axum::body::Body;
     use http_body_util::BodyExt;
     use std::{collections::HashMap, sync::Mutex};
@@ -1076,10 +1169,12 @@ mod tests {
             cache,
             start_time,
             metrics,
+            app_state: None,
         };
 
         let api_v1 = Router::new()
             .route(routes::segments::HEALTH, get(handle_health))
+            .route(routes::segments::STATE, get(handle_state))
             .route(routes::segments::GLOBAL, get(handle_global))
             .route(routes::segments::SERVER, get(handle_server))
             .route(
@@ -1209,6 +1304,73 @@ mod tests {
         assert_eq!(resp.status, "ok");
     }
 
+    // The fields and their types are what a client relies on, so they are checked as they are sent.
+    #[tokio::test]
+    async fn state_endpoint_reports_the_state_as_it_is_now() {
+        let handle = MiningRun::new(&TaskManager::default());
+        let app_state = handle.state().clone();
+        let server = MonitoringServer::new(
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            None,
+            Duration::from_secs(60),
+        )
+        .unwrap()
+        .with_app_state(app_state.clone());
+        let app = Router::new()
+            .route(routes::STATE, get(handle_state))
+            .with_state(server.state);
+        let state = || async {
+            let response = app
+                .clone()
+                .oneshot(make_request(routes::STATE))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            serde_json::from_str::<serde_json::Value>(&get_body(response).await).unwrap()
+        };
+
+        handle.report_ready();
+        let since = app_state.current().since;
+        assert_eq!(
+            state().await,
+            serde_json::json!({ "ready": true, "reason": null, "message": null, "since": since })
+        );
+
+        handle.fail(
+            ReasonCode::TemplateProviderUnreachable,
+            "connection refused",
+        );
+        let since = app_state.current().since;
+        assert_eq!(
+            state().await,
+            serde_json::json!({
+                "ready": false,
+                "reason": "template_provider_unreachable",
+                "message": "connection refused",
+                "since": since
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn state_endpoint_not_available() {
+        let app = build_test_app(None, None, None);
+        let response = app.oneshot(make_request(routes::STATE)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    // A client built with an older version of this crate reads the state of a newer application.
+    #[test]
+    fn a_reason_that_is_not_known_does_not_keep_the_state_from_being_read() {
+        let state: StateResponse = serde_json::from_str(
+            r#"{"ready":false,"reason":"added_later","message":"text","since":1}"#,
+        )
+        .unwrap();
+        assert_eq!(state.reason, Some(ReasonCode::Unknown));
+        assert_eq!(state.message.as_deref(), Some("text"));
+    }
+
     #[tokio::test]
     async fn root_endpoint_lists_endpoints() {
         let app = build_test_app(None, None, None);
@@ -1219,6 +1381,7 @@ mod tests {
         let resp: RootResponse = serde_json::from_str(&body).unwrap();
         assert_eq!(resp.service, ApiDoc::openapi().info.title);
         assert!(resp.endpoints.contains_key(routes::HEALTH));
+        assert!(resp.endpoints.contains_key(routes::STATE));
     }
 
     #[tokio::test]
@@ -1746,6 +1909,7 @@ mod tests {
             cache: cache.clone(),
             start_time,
             metrics,
+            app_state: None,
         };
 
         let app = Router::new()

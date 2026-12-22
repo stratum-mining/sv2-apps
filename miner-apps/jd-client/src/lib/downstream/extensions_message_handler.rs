@@ -23,7 +23,9 @@ impl HandleExtensionsFromClientOwnedAsync for Downstream {
         &self,
         _client_id: Option<usize>,
     ) -> Result<Vec<u16>, Self::Error> {
-        self.negotiated_extensions.get().map_err(JDCError::shutdown)
+        self.negotiated_extensions
+            .get()
+            .map_err(JDCError::stop_mining)
     }
 
     async fn handle_request_extensions(
@@ -74,15 +76,15 @@ impl HandleExtensionsFromClientOwnedAsync for Downstream {
             let error = RequestExtensionsErrorOwned {
                 request_id: msg.request_id,
                 unsupported_extensions: Seq064KOwned::new(unsupported).map_err(|_| {
-                    JDCError::shutdown(JDCErrorKind::InvalidUnsupportedExtensionsSequence)
+                    JDCError::stop_mining(JDCErrorKind::InvalidUnsupportedExtensionsSequence)
                 })?,
                 required_extensions: Seq064KOwned::new(missing_required.clone()).map_err(|_| {
-                    JDCError::shutdown(JDCErrorKind::InvalidRequiredExtensionsSequence)
+                    JDCError::stop_mining(JDCErrorKind::InvalidRequiredExtensionsSequence)
                 })?,
             };
 
             let frame = OutboundFrame::from_message(AnyMessageOwned::Extensions(error.into()))
-                .map_err(JDCError::shutdown)?;
+                .map_err(JDCError::stop_mining)?;
             if let Err(e) = self.downstream_io.downstream_sender.send(frame).await {
                 error!(
                     "Failed to send RequestExtensionsError to downstream {}: {e}",
@@ -115,17 +117,17 @@ impl HandleExtensionsFromClientOwnedAsync for Downstream {
             // Store the negotiated extensions
             self.negotiated_extensions
                 .set(supported.clone())
-                .map_err(JDCError::shutdown)?;
+                .map_err(JDCError::stop_mining)?;
 
             let success = RequestExtensionsSuccessOwned {
                 request_id: msg.request_id,
                 supported_extensions: Seq064KOwned::new(supported.clone()).map_err(|_| {
-                    JDCError::shutdown(JDCErrorKind::InvalidSupportedExtensionsSequence)
+                    JDCError::stop_mining(JDCErrorKind::InvalidSupportedExtensionsSequence)
                 })?,
             };
 
             let frame = OutboundFrame::from_message(AnyMessageOwned::Extensions(success.into()))
-                .map_err(JDCError::shutdown)?;
+                .map_err(JDCError::stop_mining)?;
             if let Err(e) = self.downstream_io.downstream_sender.send(frame).await {
                 error!(
                     "Failed to send RequestExtensionsSuccess to downstream {}: {e}",

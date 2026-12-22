@@ -8,12 +8,13 @@ use crate::{
 use async_channel::{Receiver, RecvError, Sender, unbounded};
 use std::{
     net::SocketAddr,
-    sync::Arc,
     time::{Duration, Instant},
 };
 use stratum_apps::{
+    app_state::ReasonCode,
     channel_utils::ReceiverCleanup,
     fallback_coordinator::FallbackCoordinator,
+    mining_run::MiningRun,
     network_helpers::{TCP_CONNECT_TIMEOUT, connect_with_noise, resolve_host},
     stratum_core::{
         binary_sv2::Seq064KOwned,
@@ -26,7 +27,6 @@ use stratum_apps::{
         parsers_sv2::AnyMessageOwned,
     },
     sync::SharedLock,
-    task_manager::TaskManager,
     utils::{
         protocol_message_type::{MessageType, protocol_message_type},
         types::{InboundFrame, Message, OutboundFrame},
@@ -154,13 +154,13 @@ impl Upstream {
         &self,
         context: &str,
         e: &TproxyError<error::Upstream>,
-        cancellation_token: &CancellationToken,
+        mining_run: &MiningRun,
         fallback_token: &CancellationToken,
     ) -> LoopControl {
-        if cancellation_token.is_cancelled() {
+        if mining_run.is_cancelled() {
             debug!(
                 error_kind = ?e.kind,
-                "{context} returned an error after shutdown was requested"
+                "{context} returned an error after it was told to stop"
             );
             return LoopControl::Continue;
         }
@@ -217,17 +217,20 @@ impl Upstream {
                     }
                     Err(_) => {
                         error!("{context}: failed to record the requested reconnect");
-                        cancellation_token.cancel();
+                        mining_run.fail(
+                            ReasonCode::InternalError,
+                            "Could not record the reconnect the server asked for",
+                        );
                         LoopControl::Break
                     }
                 }
             }
-            Action::Shutdown => {
+            Action::StopMining => {
                 warn!(
                     error_kind = ?e.kind,
-                    "{context} requested shutdown"
+                    "{context} requested to stop mining"
                 );
-                cancellation_token.cancel();
+                mining_run.fail(ReasonCode::InternalError, &e.kind);
                 LoopControl::Break
             }
             other => {
@@ -248,7 +251,8 @@ impl Upstream {
     /// * `upstream` - The upstream candidate currently being attempted.
     /// * `channel_manager_sender` - Channel to send messages to the channel manager
     /// * `channel_manager_receiver` - Channel to receive messages from the channel manager
-    /// * `cancellation_token` - Global application cancellation token
+    /// * `mining_run` - What the component spawns its tasks on and stops with: it is stopped when
+    ///   the translator shuts down, and by any component that hits an error it cannot go on from
     /// * `fallback_coordinator` - Coordinator the connection's I/O ends with
     /// * `protocol_reconnect` - Where a reconnect requested by the upstream is handed to the
     ///   runtime
@@ -261,9 +265,8 @@ impl Upstream {
         upstream: &UpstreamEntry,
         channel_manager_sender: Sender<InboundFrame>,
         channel_manager_receiver: Receiver<OutboundFrame>,
-        cancellation_token: CancellationToken,
+        mining_run: &MiningRun,
         fallback_coordinator: FallbackCoordinator,
-        task_manager: Arc<TaskManager>,
         required_extensions: Vec<u16>,
         protocol_reconnect: SharedLock<ProtocolReconnect>,
     ) -> TproxyResult<Self, error::Upstream> {
@@ -272,9 +275,9 @@ impl Upstream {
             upstream.host, upstream.port
         );
 
-        if cancellation_token.is_cancelled() {
-            info!("Shutdown signal received during upstream connection attempt. Aborting.");
-            return Err(TproxyError::shutdown(
+        if mining_run.is_cancelled() {
+            info!("Stop signal received during upstream connection attempt. Aborting.");
+            return Err(TproxyError::stop_mining(
                 TproxyErrorKind::CouldNotInitiateSystem,
             ));
         }
@@ -304,9 +307,9 @@ impl Upstream {
 
                 tokio::select! {
                     biased;
-                    _ = cancellation_token.cancelled() => {
-                        info!("Shutdown received during handshake, dropping connection");
-                        Err(TproxyError::shutdown(TproxyErrorKind::CouldNotInitiateSystem))
+                    _ = mining_run.cancelled() => {
+                        info!("Stop signal received during handshake, dropping connection");
+                        Err(TproxyError::stop_mining(TproxyErrorKind::CouldNotInitiateSystem))
                     }
                     result = connect_with_noise(socket, upstream.authority_pubkey) => {
                         match result {
@@ -317,12 +320,12 @@ impl Upstream {
                                 let (inbound_tx, inbound_rx) = unbounded();
 
                                 spawn_io_tasks(
-                                    task_manager,
+                                    mining_run,
                                     reader,
                                     writer,
                                     outbound_rx,
                                     inbound_tx,
-                                    cancellation_token.clone(),
+                                    mining_run.token(),
                                     fallback_coordinator.clone(),
                                 );
 
@@ -377,9 +380,8 @@ impl Upstream {
     /// message flow between the channel manager and upstream server.
     pub async fn start(
         mut self,
-        cancellation_token: CancellationToken,
+        mining_run: MiningRun,
         fallback_coordinator: FallbackCoordinator,
-        task_manager: Arc<TaskManager>,
     ) -> TproxyResult<(), error::Upstream> {
         let fallback_token: CancellationToken = fallback_coordinator.token();
 
@@ -387,8 +389,8 @@ impl Upstream {
         tokio::select! {
             biased;
 
-            _ = cancellation_token.cancelled() => {
-                info!("Upstream: shutdown signal received during connection setup.");
+            _ = mining_run.cancelled() => {
+                info!("Upstream: stop signal received during connection setup.");
                 self.upstream_io.close();
                 return Ok(());
             }
@@ -405,7 +407,7 @@ impl Upstream {
             }
         }
 
-        self.run_upstream_task(cancellation_token, fallback_coordinator, task_manager)?;
+        self.run_upstream_task(mining_run, fallback_coordinator)?;
 
         Ok(())
     }
@@ -423,11 +425,11 @@ impl Upstream {
         debug!("Upstream: initiating SV2 handshake...");
         // Build SetupConnection message
         let setup_conn_msg = Self::get_setup_connection_message(2, 2, &self.address, false)
-            .map_err(TproxyError::shutdown)?;
+            .map_err(TproxyError::stop_mining)?;
         let sv2_frame = OutboundFrame::from_message(Message::Common(setup_conn_msg.into()))
             .map_err(|error| {
                 error!("Failed to serialize SetupConnection message: {error:?}");
-                TproxyError::shutdown(error)
+                TproxyError::stop_mining(error)
             })?;
 
         // Send SetupConnection message to upstream
@@ -476,7 +478,7 @@ impl Upstream {
             let require_extensions = RequestExtensionsOwned {
                 request_id: 1,
                 requested_extensions: Seq064KOwned::new(self.required_extensions.clone())
-                    .map_err(TproxyError::shutdown)?,
+                    .map_err(TproxyError::stop_mining)?,
             };
 
             info!(
@@ -486,7 +488,7 @@ impl Upstream {
 
             let sv2_frame =
                 OutboundFrame::from_message(AnyMessageOwned::Extensions(require_extensions.into()))
-                    .map_err(TproxyError::shutdown)?;
+                    .map_err(TproxyError::stop_mining)?;
 
             self.upstream_io
                 .upstream_sender
@@ -528,7 +530,7 @@ impl Upstream {
                     .await
                     .map_err(|e| {
                         error!("Failed to send mining message to channel manager: {:?}", e);
-                        TproxyError::shutdown(TproxyErrorKind::ChannelErrorSender)
+                        TproxyError::stop_mining(TproxyErrorKind::ChannelErrorSender)
                     })?;
             }
             _ => {
@@ -548,13 +550,13 @@ impl Upstream {
     }
 
     /// Handles what the `channel_manager_receiver` channel delivered: one SV2 frame from the
-    /// channel manager, which is forwarded upstream, or a shutdown error once the channel is
+    /// channel manager, which is forwarded upstream, or a stop-mining error once the channel is
     /// closed.
     async fn handle_message_from_channel_manager(
         &self,
         received: Result<OutboundFrame, RecvError>,
     ) -> TproxyResult<(), error::Upstream> {
-        let sv2_frame = received.map_err(TproxyError::shutdown)?;
+        let sv2_frame = received.map_err(TproxyError::stop_mining)?;
 
         debug!(
             "Upstream: sending sv2 frame from channel manager: {:?}",
@@ -576,24 +578,25 @@ impl Upstream {
     #[allow(clippy::result_large_err)]
     fn run_upstream_task(
         self,
-        cancellation_token: CancellationToken,
+        mining_run: MiningRun,
         fallback_coordinator: FallbackCoordinator,
-        task_manager: Arc<TaskManager>,
     ) -> TproxyResult<(), error::Upstream> {
         let fallback_token = fallback_coordinator.token();
-        task_manager.spawn(fallback_coordinator.track(async move {
+        mining_run
+            .clone()
+            .spawn(fallback_coordinator.track(async move {
             loop {
                 // Each message arm only receives. A handler runs in its arm's body, where a message
                 // on another channel cannot stop it, and shutdown and fallback are looked at again
                 // once it returns. A handler that waits holds both back for as long as it waits,
-                // and nothing bounds fallback's wait for this loop, so whatever a handler awaits
-                // has to be bounded.
+                // and a fallback that waits for this loop past the graceful timeout ends the
+                // mining run, so whatever a handler awaits has to be bounded.
                 tokio::select! {
                     biased;
 
-                    // Handle app shutdown signal
-                    _ = cancellation_token.cancelled() => {
-                        info!("Upstream: received shutdown signal. Exiting loop.");
+                    // Handle stop signal
+                    _ = mining_run.cancelled() => {
+                        info!("Upstream: received stop signal. Exiting loop.");
                         break;
                     }
 
@@ -608,7 +611,7 @@ impl Upstream {
                             if let LoopControl::Break = self.handle_error_action(
                                 "Upstream::handle_message_from_upstream",
                                 &e,
-                                &cancellation_token,
+                                &mining_run,
                                 &fallback_token,
                             ) {
                                 break;
@@ -620,7 +623,7 @@ impl Upstream {
                             if let LoopControl::Break = self.handle_error_action(
                                 "Upstream::handle_message_from_channel_manager",
                                 &e,
-                                &cancellation_token,
+                                &mining_run,
                                 &fallback_token,
                             ) {
                                 break;
@@ -674,8 +677,11 @@ impl Upstream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stratum_apps::stratum_core::{
-        codec_sv2::EncodableFrame as _, mining_sv2::CloseChannelOwned, parsers_sv2::MiningOwned,
+    use stratum_apps::{
+        stratum_core::{
+            codec_sv2::EncodableFrame as _, mining_sv2::CloseChannelOwned, parsers_sv2::MiningOwned,
+        },
+        task_manager::TaskManager,
     };
 
     // The loop handles a message it took off a channel to the end, even while the handler waits
@@ -723,14 +729,14 @@ mod tests {
                     .parse()
                     .expect("valid public key"),
                 user_identity: "".to_string(),
+                payout_mode: None,
             },
             protocol_reconnect: SharedLock::new(ProtocolReconnect::default()),
         };
         upstream
             .run_upstream_task(
-                CancellationToken::new(),
+                MiningRun::new(&TaskManager::default()),
                 FallbackCoordinator::new(),
-                Arc::new(TaskManager::new()),
             )
             .unwrap();
 

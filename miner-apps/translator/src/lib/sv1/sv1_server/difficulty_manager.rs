@@ -75,7 +75,7 @@ impl Sv1Server {
                             // doing vardiff)
                             (data.channel_id, data.hashrate.unwrap(), data.target)
                         })
-                        .map_err(TproxyError::shutdown)
+                        .map_err(TproxyError::stop_mining)
                 }) {
                 Ok(snapshot) => snapshot,
                 Err(e) if matches!(e.kind, TproxyErrorKind::DownstreamNotPresent(_)) => {
@@ -100,7 +100,7 @@ impl Sv1Server {
                 Ok(Some(new_hashrate)) => {
                     // Calculate new target based on new hashrate. A failure here is
                     // specific to this downstream's hashrate, so skip its update
-                    // instead of shutting down the whole proxy.
+                    // instead of ending the mining run.
                     let new_target: Target = match hash_rate_to_target(
                         new_hashrate as f64,
                         self.shares_per_minute as f64,
@@ -121,7 +121,7 @@ impl Sv1Server {
                                 data.desired_target = Some(new_target);
                                 data.stable_hashrate = false;
                             })
-                            .map_err(crate::error::TproxyError::shutdown)
+                            .map_err(crate::error::TproxyError::stop_mining)
                     }) {
                         if matches!(e.kind, TproxyErrorKind::DownstreamNotPresent(_)) {
                             return Ok(());
@@ -137,7 +137,7 @@ impl Sv1Server {
                             .with(|data| {
                                 data.stable_hashrate = true;
                             })
-                            .map_err(crate::error::TproxyError::shutdown)
+                            .map_err(crate::error::TproxyError::stop_mining)
                     }) {
                         if matches!(e.kind, TproxyErrorKind::DownstreamNotPresent(_)) {
                             return Ok(());
@@ -172,7 +172,7 @@ impl Sv1Server {
 
         for downstream_id in updated_downstreams {
             if let Err(e) = self.update_difficulty(downstream_id) {
-                // This loop only fails to shut down. A closed notification channel means the
+                // This loop only fails to stop mining. A closed notification channel means the
                 // downstream is disconnecting, and its own task cleans it up.
                 if !matches!(e.action, Action::Disconnect(_)) {
                     return Err(e);
@@ -228,7 +228,7 @@ impl Sv1Server {
             .await
             .map_err(|e| {
                 error!("Failed to send aggregated UpdateChannel: {:?}", e);
-                TproxyError::shutdown(TproxyErrorKind::ChannelErrorSender)
+                TproxyError::stop_mining(TproxyErrorKind::ChannelErrorSender)
             })
     }
 
@@ -257,7 +257,7 @@ impl Sv1Server {
                         "Failed to send UpdateChannel for downstream {}: {:?}",
                         downstream_id, e
                     );
-                    TproxyError::shutdown(TproxyErrorKind::ChannelErrorSender)
+                    TproxyError::stop_mining(TproxyErrorKind::ChannelErrorSender)
                 })?;
         }
         Ok(())
@@ -279,7 +279,7 @@ impl Sv1Server {
                             .expect("vardiff implies downstream must have a hashrate")
                     })
                 })
-                .map_err(TproxyError::shutdown)?;
+                .map_err(TproxyError::stop_mining)?;
 
             let Some(hashrate) = hashrate else {
                 trace!(
@@ -292,7 +292,7 @@ impl Sv1Server {
             // UpdateChannel is upstream-facing, so rebuild the exact target from
             // hashrate instead of reusing the rounded SV1 advertised target.
             // A failure is specific to this downstream's hashrate, so exclude it
-            // from the aggregate instead of shutting down the whole proxy.
+            // from the aggregate instead of ending the mining run.
             let target = match hash_rate_to_target(hashrate as f64, shares_per_minute) {
                 Ok(target) => target,
                 Err(e) => {
@@ -363,7 +363,7 @@ impl Sv1Server {
                             downstream_ids.push(downstream_id);
                         }
                     })
-                    .map_err(TproxyError::shutdown)
+                    .map_err(TproxyError::stop_mining)
             })?;
         } else {
             let Some(downstream_id) = self.channel_owner(set_target.channel_id) else {
@@ -374,7 +374,7 @@ impl Sv1Server {
                 downstream
                     .downstream_data
                     .with(|data| record(data, downstream_id))
-                    .map_err(TproxyError::shutdown)
+                    .map_err(TproxyError::stop_mining)
             }) {
                 if matches!(e.kind, TproxyErrorKind::DownstreamNotPresent(_)) {
                     warn!("No downstream found for downstream_id {}", downstream_id);
@@ -446,7 +446,7 @@ impl Sv1Server {
                     data.advertised_target = Some(difficulty.target);
                     Some(difficulty)
                 })
-                .map_err(TproxyError::shutdown)
+                .map_err(TproxyError::stop_mining)
         });
         let difficulty = match recorded {
             Ok(Some(difficulty)) => difficulty,
@@ -542,7 +542,7 @@ impl Sv1Server {
                     "Failed to send UpdateChannel after downstream state change: {:?}",
                     e
                 );
-                TproxyError::shutdown(TproxyErrorKind::ChannelErrorSender)
+                TproxyError::stop_mining(TproxyErrorKind::ChannelErrorSender)
             })
     }
 }

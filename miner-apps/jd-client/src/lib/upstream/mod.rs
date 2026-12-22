@@ -9,16 +9,18 @@
 //! - Forward SV2 mining messages between upstream and channel manager
 //! - Handle common messages from upstream
 
-use std::{net::SocketAddr, sync::Arc};
+use std::net::SocketAddr;
 use stratum_apps::stratum_core::{
     binary_sv2::Seq064KOwned, extensions_sv2::RequestExtensionsOwned,
 };
 
 use async_channel::{Receiver, RecvError, Sender, unbounded};
 use stratum_apps::{
+    app_state::ReasonCode,
     bitcoin_core_sv2::CancellationToken,
     channel_utils::ReceiverCleanup,
     fallback_coordinator::FallbackCoordinator,
+    mining_run::MiningRun,
     network_helpers::{TCP_CONNECT_TIMEOUT, connect_with_noise, resolve_host},
     stratum_core::{
         common_messages_sv2::{
@@ -27,7 +29,6 @@ use stratum_apps::{
         handlers_sv2::HandleCommonMessagesFromServerOwnedAsync,
         parsers_sv2::AnyMessageOwned,
     },
-    task_manager::TaskManager,
     utils::{
         protocol_message_type::{MessageType, protocol_message_type},
         types::{InboundFrame, Message, OutboundFrame},
@@ -83,13 +84,13 @@ impl Upstream {
     fn handle_error_action(
         context: &str,
         e: &JDCError<error::Upstream>,
-        cancellation_token: &CancellationToken,
+        mining_run: &MiningRun,
         fallback_token: &CancellationToken,
     ) -> LoopControl {
-        if cancellation_token.is_cancelled() {
+        if mining_run.is_cancelled() {
             debug!(
                 error_kind = ?e.kind,
-                "{context} returned an error after shutdown was requested"
+                "{context} returned an error after it was told to stop"
             );
             return LoopControl::Continue;
         }
@@ -118,12 +119,12 @@ impl Upstream {
                 fallback_token.cancel();
                 LoopControl::Break
             }
-            Action::Shutdown => {
+            Action::StopMining => {
                 warn!(
                     error_kind = ?e.kind,
-                    "{context} requested shutdown"
+                    "{context} requested to stop mining"
                 );
-                cancellation_token.cancel();
+                mining_run.fail(ReasonCode::InternalError, &e.kind);
                 LoopControl::Break
             }
             other => {
@@ -146,9 +147,8 @@ impl Upstream {
         upstream_entry: &UpstreamEntry,
         channel_manager_sender: Sender<InboundFrame>,
         channel_manager_receiver: Receiver<OutboundFrame>,
-        cancellation_token: CancellationToken,
+        mining_run: &MiningRun,
         fallback_coordinator: FallbackCoordinator,
-        task_manager: Arc<TaskManager>,
         required_extensions: Vec<u16>,
     ) -> JDCResult<Self, error::Upstream> {
         let candidate_addrs = resolve_host(&upstream_entry.pool_host, upstream_entry.pool_port)
@@ -176,9 +176,9 @@ impl Upstream {
 
         let (noise_stream_reader, noise_stream_writer) = tokio::select! {
             biased;
-            _ = cancellation_token.cancelled() => {
-                info!("Shutdown received during handshake, dropping connection");
-                Err(JDCError::shutdown(JDCErrorKind::CouldNotInitiateSystem))
+            _ = mining_run.cancelled() => {
+                info!("Stop signal received during handshake, dropping connection");
+                Err(JDCError::stop_mining(JDCErrorKind::CouldNotInitiateSystem))
             }
             result = connect_with_noise(stream, upstream_entry.authority_pubkey) => {
                 match result {
@@ -192,12 +192,12 @@ impl Upstream {
         let (outbound_tx, outbound_rx) = unbounded::<OutboundFrame>();
 
         spawn_io_tasks(
-            task_manager,
+            mining_run,
             noise_stream_reader,
             noise_stream_writer,
             outbound_rx,
             inbound_tx,
-            cancellation_token.clone(),
+            mining_run.token(),
             Some(fallback_coordinator.clone()),
         );
 
@@ -226,10 +226,10 @@ impl Upstream {
         info!("Upstream: initiating SV2 handshake...");
         let setup_connection =
             get_setup_connection_message(min_version, max_version, &self.address)
-                .map_err(JDCError::shutdown)?;
+                .map_err(JDCError::stop_mining)?;
         debug!(?setup_connection, "Prepared `SetupConnection` message");
         let sv2_frame = OutboundFrame::from_message(Message::Common(setup_connection.into()))
-            .map_err(JDCError::shutdown)?;
+            .map_err(JDCError::stop_mining)?;
         debug!(?sv2_frame, "Encoded `SetupConnection` frame");
 
         // Send SetupConnection
@@ -293,7 +293,7 @@ impl Upstream {
         }
 
         let requested_extensions =
-            Seq064KOwned::new(self.required_extensions.clone()).map_err(JDCError::shutdown)?;
+            Seq064KOwned::new(self.required_extensions.clone()).map_err(JDCError::stop_mining)?;
 
         let request_extensions = RequestExtensionsOwned {
             request_id: 0,
@@ -307,7 +307,7 @@ impl Upstream {
 
         let sv2_frame =
             OutboundFrame::from_message(AnyMessageOwned::Extensions(request_extensions.into()))
-                .map_err(JDCError::shutdown)?;
+                .map_err(JDCError::stop_mining)?;
 
         self.upstream_io
             .upstream_sender
@@ -329,27 +329,22 @@ impl Upstream {
     /// - React to shutdown signals
     ///
     /// This function spawns an async task and returns immediately.
-    pub async fn start(
-        self,
-        cancellation_token: CancellationToken,
-        fallback_coordinator: FallbackCoordinator,
-        task_manager: Arc<TaskManager>,
-    ) {
+    pub async fn start(self, mining_run: MiningRun, fallback_coordinator: FallbackCoordinator) {
         let fallback_token = fallback_coordinator.token();
-        task_manager.spawn(fallback_coordinator.track(async move {
+        mining_run.clone().spawn(fallback_coordinator.track(async move {
             let mut self_clone_1 = self.clone();
             let mut self_clone_2 = self.clone();
             loop {
                 // Each message arm only receives. A handler runs in its arm's body, where a message
                 // on another channel cannot stop it, and shutdown and fallback are looked at again
                 // once it returns. A handler that waits holds both back for as long as it waits,
-                // and nothing bounds fallback's wait for this loop, so whatever a handler awaits
-                // has to be bounded.
+                // and a fallback that waits for this loop past the graceful timeout ends the
+                // mining run, so whatever a handler awaits has to be bounded.
                 tokio::select! {
                     biased;
 
-                    _ = cancellation_token.cancelled() => {
-                        info!("Upstream: received shutdown signal");
+                    _ = mining_run.cancelled() => {
+                        info!("Upstream: received stop signal");
                         break;
                     }
                     _ = fallback_token.cancelled() => {
@@ -362,7 +357,7 @@ impl Upstream {
                             if let LoopControl::Break = Self::handle_error_action(
                                 "Upstream::handle_message_from_upstream",
                                 &e,
-                                &cancellation_token,
+                                &mining_run,
                                 &fallback_token,
                             ) {
                                 break;
@@ -375,7 +370,7 @@ impl Upstream {
                             if let LoopControl::Break = Self::handle_error_action(
                                 "Upstream::handle_message_from_channel_manager",
                                 &e,
-                                &cancellation_token,
+                                &mining_run,
                                 &fallback_token,
                             ) {
                                 break;
@@ -419,7 +414,7 @@ impl Upstream {
                     .await
                     .map_err(|e| {
                         error!(error=?e, "Failed to send mining message to channel manager.");
-                        JDCError::shutdown(JDCErrorKind::ChannelErrorSender)
+                        JDCError::stop_mining(JDCErrorKind::ChannelErrorSender)
                     })?;
             }
             _ => {
@@ -458,6 +453,7 @@ impl Upstream {
 
 #[cfg(test)]
 mod tests {
+    use stratum_apps::task_manager::TaskManager;
 
     // A peer sends framed bytes, so a test standing in for one has to frame and serialize the
     // message it injects.
@@ -542,9 +538,8 @@ mod tests {
         };
         upstream
             .start(
-                CancellationToken::new(),
+                MiningRun::new(&TaskManager::default()),
                 FallbackCoordinator::new(),
-                Arc::new(TaskManager::new()),
             )
             .await;
 

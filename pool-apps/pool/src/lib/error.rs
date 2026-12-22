@@ -23,7 +23,7 @@ use stratum_apps::{
         noise_sv2,
         parsers_sv2::ParserError,
     },
-    utils::types::{CanDisconnect, CanShutdown, DownstreamId, ExtensionType, MessageType},
+    utils::types::{CanDisconnect, CanStopMining, DownstreamId, ExtensionType, MessageType},
 };
 use tokio::time::error::Elapsed;
 
@@ -49,7 +49,9 @@ pub struct PoolError<Owner> {
 pub enum Action {
     Log,
     Disconnect(DownstreamId),
-    Shutdown,
+    /// Stop every component of the current mining run. The runtime then starts the next run, so
+    /// this ends mining as it stands and not the Pool.
+    StopMining,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,9 +63,9 @@ pub enum LoopControl {
 impl CanDisconnect for Downstream {}
 impl CanDisconnect for ChannelManager {}
 
-impl CanShutdown for ChannelManager {}
-impl CanShutdown for TemplateProvider {}
-impl CanShutdown for Downstream {}
+impl CanStopMining for ChannelManager {}
+impl CanStopMining for TemplateProvider {}
+impl CanStopMining for Downstream {}
 
 impl<O> PoolError<O> {
     pub fn log<E: Into<PoolErrorKind>>(kind: E) -> Self {
@@ -90,12 +92,12 @@ where
 
 impl<O> PoolError<O>
 where
-    O: CanShutdown,
+    O: CanStopMining,
 {
-    pub fn shutdown<E: Into<PoolErrorKind>>(kind: E) -> Self {
+    pub fn stop_mining<E: Into<PoolErrorKind>>(kind: E) -> Self {
         Self {
             kind: kind.into(),
-            action: Action::Shutdown,
+            action: Action::StopMining,
             _owner: PhantomData,
         }
     }
@@ -184,6 +186,8 @@ pub enum PoolErrorKind {
     Timeout,
     /// Error deserializing the configuration.
     BadConfigDeserialize(stratum_apps::config_helpers::ConfigError),
+    /// Error from the network helpers, such as server keys that fail their check
+    NetworkHelpersError(stratum_apps::network_helpers::Error),
 }
 
 impl std::fmt::Display for PoolErrorKind {
@@ -244,6 +248,7 @@ impl std::fmt::Display for PoolErrorKind {
             Jds(e) => write!(f, "JDS error: {e:?}"),
             Timeout => write!(f, "Time out error"),
             BadConfigDeserialize(e) => write!(f, "Bad `config` TOML deserialize: `{e:?}`"),
+            NetworkHelpersError(e) => write!(f, "Network error: {e}"),
         }
     }
 }
@@ -257,6 +262,12 @@ impl From<std::io::Error> for PoolErrorKind {
 impl From<stratum_apps::config_helpers::ConfigError> for PoolErrorKind {
     fn from(e: stratum_apps::config_helpers::ConfigError) -> PoolErrorKind {
         PoolErrorKind::BadConfigDeserialize(e)
+    }
+}
+
+impl From<stratum_apps::network_helpers::Error> for PoolErrorKind {
+    fn from(e: stratum_apps::network_helpers::Error) -> PoolErrorKind {
+        PoolErrorKind::NetworkHelpersError(e)
     }
 }
 

@@ -22,6 +22,7 @@ pub const API_V1_PREFIX: &str = "/api/v1";
 /// URL paths and are not interchangeable with the full-path constants below.
 pub mod segments {
     pub const HEALTH: &str = "/health";
+    pub const STATE: &str = "/state";
     pub const GLOBAL: &str = "/global";
     pub const SERVER: &str = "/server";
     pub const SERVER_CHANNELS: &str = "/server/channels";
@@ -35,6 +36,7 @@ pub mod segments {
 // ── Full paths under /api/v1 ────────────────────────────────────────
 
 pub const HEALTH: &str = "/api/v1/health";
+pub const STATE: &str = "/api/v1/state";
 pub const GLOBAL: &str = "/api/v1/global";
 pub const SERVER: &str = "/api/v1/server";
 pub const SERVER_CHANNELS: &str = "/api/v1/server/channels";

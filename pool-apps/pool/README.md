@@ -52,7 +52,7 @@ The configuration file contains the following information:
 1. The keys the Pool presents to downstreams in the Noise handshake, see [Server keys](#server-keys).
 2. The address which it will use to listen to new connection from downstream roles (`listen_address`)
 3. The coinbase reward script specified as a descriptor (`coinbase_reward_script`)
-4. A string that serves as signature on the coinbase tx (`pool_signature`).
+4. (Optional) A string that serves as signature on the coinbase tx (`pool_signature`). Defaults to none
 5. The `template_provider_type` section, which determines how the pool obtains block templates. There are two options:
    - `[template_provider_type.Sv2Tp]` - Connects to an SV2 Template Provider, with the following parameters:
      - `address` - The Template Provider's network address
@@ -60,8 +60,8 @@ The configuration file contains the following information:
    - `[template_provider_type.BitcoinCoreIpc]` - Connects directly to Bitcoin Core via IPC. The node's major version (30, 31 or 32) is worked out at every connection, and a newer version is refused. A `version` parameter left over from an earlier configuration is ignored. On Bitcoin Core 32, the version is read with the `getnetworkinfo` RPC over IPC, made with an empty user name: a node started with `-rpcwhitelist` has to allow it (`-rpcwhitelist=:getnetworkinfo`, or `-rpcwhitelist=:getnetworkinfo,getblockheader` when the Pool runs a JDS), or the connection is refused. It takes the following parameters:
      - `network` - Bitcoin network (mainnet, testnet4, signet, regtest) for determining socket path
      - `data_dir` - (Optional) Custom Bitcoin data directory. Uses OS default if not set. The directory holding `node.sock` must be owned by the Bitcoin Core user and not writable by others; run this app as that user (see [Socket Trust](../../bitcoin-core-sv2/README.md#socket-trust))
-     - `fee_threshold` - Minimum fee threshold to trigger new templates
-     - `min_interval` - Minimum interval between template updates in seconds
+     - `fee_threshold` - (Optional) Minimum fee threshold to trigger new templates, in satoshis. Defaults to 100
+     - `min_interval` - (Optional) Minimum interval between template updates in seconds. Defaults to 5
 
 `public_key` is the authority key your TP prints at startup, for example:
 
@@ -168,6 +168,32 @@ Run the Pool (example using hosted Sv2 TP):
 cd pool-apps/pool
 cargo run -- -c config-examples/pool-config-hosted-sv2-tp-example.toml
 ```
+
+### Running Without Mining
+
+Pool runs until it is told to stop. Besides that, only an error in its configuration ends it: one
+that cannot be loaded, server keys that fail their check at startup, a `[jds]` section without
+`BitcoinCoreIpc`, a Bitcoin Core data directory that cannot be worked out, or a monitoring address
+that cannot be bound.
+
+- `coinbase_reward_script` may be left out. Pool is not configured while it has none, and runs
+  without mining: its downstream port and the one of its Job Declaration Server stay closed, and it
+  does not connect to the Template Provider. An empty `coinbase_reward_script` counts as left out.
+- Only what Pool cannot know by itself is required, in the TOML file or as `POOL__*` environment
+  variables: `listen_address`, its keys, and the Template Provider. The other settings take their
+  defaults when they are left out: no `pool_signature`, `shares_per_minute = 6.0`,
+  `share_batch_size = 10`, and in `[template_provider_type.BitcoinCoreIpc]` `fee_threshold = 100`
+  and `min_interval = 5`.
+- While the Template Provider cannot be reached, at startup or after it was lost, Pool runs without
+  mining: its downstream port is closed, and so is the one of its Job Declaration Server, so that
+  miners and Job Declaration clients can go elsewhere. Once the Template Provider is back Pool mines
+  again, on the same addresses.
+- Any other error Pool cannot go on from, such as a downstream port that cannot be opened, ends
+  mining in the same way: every client is disconnected, and Pool starts mining again.
+- Pool starts mining again no sooner than 10 seconds after the attempt that ended on the error
+  started.
+- The monitoring API, when an address is configured for it, answers the whole time. While Pool is
+  not mining it reports no clients, and `/api/v1/state` says why.
 
 ## Solo Mining Mode
 

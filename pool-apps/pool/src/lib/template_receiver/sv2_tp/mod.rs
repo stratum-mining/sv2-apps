@@ -1,11 +1,11 @@
-use std::sync::Arc;
 use stratum_apps::stratum_core::parsers_sv2::{AnyMessageOwned, TemplateDistributionOwned};
 mod common_message_handler;
 use async_channel::{Receiver, RecvError, Sender, unbounded};
 use stratum_apps::{
-    bitcoin_core_sv2::CancellationToken,
+    app_state::ReasonCode,
     channel_utils::ReceiverCleanup,
     key_utils::Secp256k1PublicKey,
+    mining_run::MiningRun,
     network_helpers::{TCP_CONNECT_TIMEOUT, connect_with_noise, resolve_host_port},
     stratum_core::{
         common_messages_sv2::{
@@ -14,7 +14,6 @@ use stratum_apps::{
         handlers_sv2::HandleCommonMessagesFromServerOwnedAsync,
         parsers_sv2::TemplateDistribution,
     },
-    task_manager::TaskManager,
     utils::{
         protocol_message_type::{MessageType, protocol_message_type},
         types::{InboundFrame, Message, OutboundFrame},
@@ -56,12 +55,12 @@ impl Sv2Tp {
     fn handle_error_action(
         context: &str,
         e: &PoolError<error::TemplateProvider>,
-        cancellation_token: &CancellationToken,
+        mining_run: &MiningRun,
     ) -> LoopControl {
-        if cancellation_token.is_cancelled() {
+        if mining_run.is_cancelled() {
             debug!(
                 error_kind = ?e.kind,
-                "{context} returned an error after shutdown was requested"
+                "{context} returned an error after it was told to stop"
             );
             return LoopControl::Continue;
         }
@@ -70,9 +69,12 @@ impl Sv2Tp {
                 warn!(error_kind = ?e.kind, "{context} returned a log-only error");
                 LoopControl::Continue
             }
-            Action::Shutdown => {
-                warn!(error_kind = ?e.kind, "{context} requested shutdown");
-                cancellation_token.cancel();
+            Action::StopMining => {
+                warn!(error_kind = ?e.kind, "{context} requested to stop mining");
+                mining_run.fail(
+                    ReasonCode::TemplateProviderUnreachable,
+                    format_args!("Lost the connection to the Template Provider: {}", e.kind),
+                );
                 LoopControl::Break
             }
             other => {
@@ -88,90 +90,62 @@ impl Sv2Tp {
     /// - Performs Noise handshake
     /// - Spawns IO tasks for inbound/outbound frames
     ///
-    /// Retries up to 3 times before returning [`PoolError::shutdown`].
+    /// Makes one attempt, which gives way to `mining_run` being stopped: it is the next mining run
+    /// that tries again.
     pub async fn new(
         tp_address: String,
         public_key: Secp256k1PublicKey,
         channel_manager_receiver: Receiver<TemplateDistributionOwned>,
         channel_manager_sender: Sender<TemplateDistributionOwned>,
-        cancellation_token: CancellationToken,
-        task_manager: Arc<TaskManager>,
+        mining_run: &MiningRun,
     ) -> PoolResult<Sv2Tp, error::TemplateProvider> {
-        const MAX_RETRIES: usize = 3;
+        info!("Connecting to template provider");
 
-        for attempt in 1..=MAX_RETRIES {
-            info!(attempt, MAX_RETRIES, "Connecting to template provider");
-
-            match timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(tp_address.as_str()))
+        let connect = async {
+            let stream = timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(tp_address.as_str()))
                 .await
-                .map_err(PoolError::shutdown)?
-            {
-                Ok(stream) => {
-                    info!(
-                        attempt,
-                        "TCP connection established, starting Noise handshake"
-                    );
-
-                    tokio::select! {
-                        biased;
-                        _ = cancellation_token.cancelled() => {
-                            info!("Shutdown received during handshake, dropping connection");
-                            return Err(PoolError::shutdown(PoolErrorKind::CouldNotInitiateSystem))
-                        }
-                        result = connect_with_noise(stream, public_key) => {
-                            match result {
-                                Ok(noise_stream) => {
-                                    info!(attempt, "Noise handshake completed successfully");
-
-                                    let (noise_stream_reader, noise_stream_writer) =
-                                        noise_stream.into_split();
-
-                                    let (inbound_tx, inbound_rx) = unbounded::<InboundFrame>();
-                                    let (outbound_tx, outbound_rx) = unbounded::<OutboundFrame>();
-
-                                    info!(attempt, "Spawning IO tasks for template receiver");
-
-                                    spawn_io_tasks(
-                                        task_manager.clone(),
-                                        noise_stream_reader,
-                                        noise_stream_writer,
-                                        outbound_rx,
-                                        inbound_tx,
-                                        cancellation_token.clone(),
-                                    );
-
-                                    let sv2_tp_io = Sv2TpIo {
-                                        channel_manager_receiver,
-                                        channel_manager_sender,
-                                        tp_receiver: inbound_rx,
-                                        tp_sender: outbound_tx,
-                                    };
-
-                                    info!(attempt, "TemplateReceiver initialized successfully");
-                                    return Ok(Sv2Tp {
-                                        sv2_tp_io,
-                                    });
-                                }
-                                Err(e) => {
-                                    error!(attempt, error = %e, "Noise handshake failed");
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    warn!(attempt, MAX_RETRIES, error = ?e, "Failed to connect to template provider");
-                }
+                .map_err(PoolErrorKind::from)?
+                .map_err(PoolErrorKind::from)?;
+            info!("TCP connection established, starting Noise handshake");
+            connect_with_noise(stream, public_key)
+                .await
+                .map_err(PoolErrorKind::from)
+        };
+        let noise_stream = tokio::select! {
+            biased;
+            _ = mining_run.cancelled() => {
+                info!("Stop signal received while connecting, dropping connection");
+                return Err(PoolError::stop_mining(PoolErrorKind::CouldNotInitiateSystem));
             }
+            result = connect => result.map_err(PoolError::stop_mining)?,
+        };
+        info!("Noise handshake completed successfully");
 
-            if attempt < MAX_RETRIES {
-                debug!(attempt, "Retrying connection after backoff");
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            }
-        }
+        let (noise_stream_reader, noise_stream_writer) = noise_stream.into_split();
 
-        error!("Exhausted all connection attempts, shutting down TemplateReceiver");
-        Err(PoolError::shutdown(PoolErrorKind::CouldNotInitiateSystem))
+        let (inbound_tx, inbound_rx) = unbounded::<InboundFrame>();
+        let (outbound_tx, outbound_rx) = unbounded::<OutboundFrame>();
+
+        info!("Spawning IO tasks for template receiver");
+
+        spawn_io_tasks(
+            mining_run,
+            noise_stream_reader,
+            noise_stream_writer,
+            outbound_rx,
+            inbound_tx,
+            mining_run.token(),
+        );
+
+        let sv2_tp_io = Sv2TpIo {
+            channel_manager_receiver,
+            channel_manager_sender,
+            tp_receiver: inbound_rx,
+            tp_sender: outbound_tx,
+        };
+
+        info!("TemplateReceiver initialized successfully");
+        Ok(Sv2Tp { sv2_tp_io })
     }
 
     /// Start unified message loop for Sv2Tp.
@@ -185,8 +159,7 @@ impl Sv2Tp {
     pub async fn start(
         mut self,
         socket_address: String,
-        cancellation_token: CancellationToken,
-        task_manager: Arc<TaskManager>,
+        mining_run: MiningRun,
     ) -> PoolResult<(), error::TemplateProvider> {
         info!("Initialized state for starting template receiver");
         if let Err(e) = self.setup_connection(socket_address).await {
@@ -195,7 +168,7 @@ impl Sv2Tp {
         }
 
         info!("Setup Connection done. connection with template receiver is now done");
-        task_manager.spawn(async move {
+        mining_run.clone().spawn(async move {
             loop {
                 let mut self_clone_1 = self.clone();
                 let self_clone_2 = self.clone();
@@ -204,8 +177,8 @@ impl Sv2Tp {
                 // returns.
                 tokio::select! {
                     biased;
-                    _ = cancellation_token.cancelled() => {
-                        info!("Template Receiver: received shutdown signal");
+                    _ = mining_run.cancelled() => {
+                        info!("Template Receiver: received stop signal");
                         break;
                     }
                     received = self.sv2_tp_io.tp_receiver.recv() => {
@@ -214,7 +187,7 @@ impl Sv2Tp {
                             if let LoopControl::Break = Self::handle_error_action(
                                 "Sv2Tp::handle_message_from_template_provider",
                                 &e,
-                                &cancellation_token,
+                                &mining_run,
                             ) {
                                 break;
                             }
@@ -226,7 +199,7 @@ impl Sv2Tp {
                             if let LoopControl::Break = Self::handle_error_action(
                                 "Sv2Tp::handle_message_from_channel_manager",
                                 &e,
-                                &cancellation_token,
+                                &mining_run,
                             ) {
                                 break;
                             }
@@ -242,7 +215,7 @@ impl Sv2Tp {
 
     /// Handle what the `tp_receiver` channel delivered from the template provider.
     ///
-    /// A closed channel is a shutdown error. Frames are routed:
+    /// A closed channel is a stop-mining error. Frames are routed:
     /// - `Common` messages → handled locally
     /// - `TemplateDistribution` messages → forwarded to ChannelManager
     /// - Unsupported messages → logged and ignored
@@ -250,7 +223,7 @@ impl Sv2Tp {
         &mut self,
         received: Result<InboundFrame, RecvError>,
     ) -> PoolResult<(), error::TemplateProvider> {
-        let mut sv2_frame = received.map_err(PoolError::shutdown)?;
+        let mut sv2_frame = received.map_err(PoolError::stop_mining)?;
         debug!("Received SV2 frame from Template provider.");
         let header = sv2_frame.header();
 
@@ -268,7 +241,7 @@ impl Sv2Tp {
             MessageType::TemplateDistribution => {
                 let message =
                     TemplateDistribution::try_from((header.msg_type(), sv2_frame.payload()))
-                        .map_err(PoolError::shutdown)?
+                        .map_err(PoolError::stop_mining)?
                         .into_owned();
 
                 self.sv2_tp_io
@@ -277,7 +250,7 @@ impl Sv2Tp {
                     .await
                     .map_err(|e| {
                         error!(error=?e, "Failed to send template distribution message to channel manager.");
-                        PoolError::shutdown(PoolErrorKind::ChannelErrorSender)
+                        PoolError::stop_mining(PoolErrorKind::ChannelErrorSender)
                     })?;
             }
             _ => {
@@ -293,21 +266,21 @@ impl Sv2Tp {
 
     /// Handle what the `channel_manager_receiver` channel delivered for the template provider.
     ///
-    /// Forwards outbound frames upstream. A closed channel is a shutdown error.
+    /// Forwards outbound frames upstream. A closed channel is a stop-mining error.
     pub async fn handle_message_from_channel_manager(
         &self,
         received: Result<TemplateDistributionOwned, RecvError>,
     ) -> PoolResult<(), error::TemplateProvider> {
-        let msg = received.map_err(PoolError::shutdown)?;
+        let msg = received.map_err(PoolError::stop_mining)?;
         let message = AnyMessageOwned::TemplateDistribution(msg);
-        let frame = OutboundFrame::from_message(message).map_err(PoolError::shutdown)?;
+        let frame = OutboundFrame::from_message(message).map_err(PoolError::stop_mining)?;
 
         debug!("Forwarding message from channel manager to outbound_tx");
         self.sv2_tp_io
             .tp_sender
             .send(frame)
             .await
-            .map_err(|_| PoolError::shutdown(PoolErrorKind::ChannelErrorSender))?;
+            .map_err(|_| PoolError::stop_mining(PoolErrorKind::ChannelErrorSender))?;
 
         Ok(())
     }
@@ -319,24 +292,24 @@ impl Sv2Tp {
     ) -> PoolResult<(), error::TemplateProvider> {
         let socket = resolve_host_port(&addr).await.map_err(|e| {
             error!(%addr, "Failed to resolve template provider address: {e}");
-            PoolError::shutdown(PoolErrorKind::InvalidSocketAddress(addr.clone()))
+            PoolError::stop_mining(PoolErrorKind::InvalidSocketAddress(addr.clone()))
         })?;
 
         debug!(%socket, "Building SetupConnection message to the Template Provider");
-        let setup_msg = get_setup_connection_message_tp(socket).map_err(PoolError::shutdown)?;
+        let setup_msg = get_setup_connection_message_tp(socket).map_err(PoolError::stop_mining)?;
         let frame = OutboundFrame::from_message(Message::Common(setup_msg.into()))
-            .map_err(PoolError::shutdown)?;
+            .map_err(PoolError::stop_mining)?;
 
         info!("Sending SetupConnection message to the Template Provider");
         self.sv2_tp_io.tp_sender.send(frame).await.map_err(|_| {
             error!("Failed to send setup connection message upstream");
-            PoolError::shutdown(PoolErrorKind::ChannelErrorSender)
+            PoolError::stop_mining(PoolErrorKind::ChannelErrorSender)
         })?;
 
         info!("Waiting for upstream handshake response");
         let mut incoming: InboundFrame = self.sv2_tp_io.tp_receiver.recv().await.map_err(|e| {
             error!(?e, "Upstream connection closed during handshake");
-            PoolError::shutdown(e)
+            PoolError::stop_mining(e)
         })?;
 
         let header = incoming.header();
@@ -352,7 +325,7 @@ impl Sv2Tp {
                 MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS | MESSAGE_TYPE_SETUP_CONNECTION_ERROR
             )
         {
-            return Err(PoolError::shutdown(PoolErrorKind::UnexpectedMessage(
+            return Err(PoolError::stop_mining(PoolErrorKind::UnexpectedMessage(
                 header.ext_type(),
                 header.msg_type(),
             )));
@@ -369,10 +342,13 @@ impl Sv2Tp {
 mod tests {
     use super::*;
     use std::time::Duration;
-    use stratum_apps::stratum_core::{
-        common_messages_sv2::SetupConnectionSuccess,
-        parsers_sv2::CommonMessagesOwned,
-        template_distribution_sv2::{RequestTransactionData, RequestTransactionDataErrorOwned},
+    use stratum_apps::{
+        stratum_core::{
+            common_messages_sv2::SetupConnectionSuccess,
+            parsers_sv2::CommonMessagesOwned,
+            template_distribution_sv2::{RequestTransactionData, RequestTransactionDataErrorOwned},
+        },
+        task_manager::TaskManager,
     };
 
     // A peer sends framed bytes, so a test standing in for one has to frame and serialize the
@@ -434,8 +410,7 @@ mod tests {
         sv2_tp
             .start(
                 "127.0.0.1:1234".to_string(),
-                CancellationToken::new(),
-                Arc::new(TaskManager::new()),
+                MiningRun::new(&TaskManager::default()),
             )
             .await
             .expect("the handshake succeeds");

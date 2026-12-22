@@ -62,6 +62,6 @@ impl HandleCommonMessagesFromServerOwnedAsync for Sv2Tp {
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
         warn!("Received: {}", msg);
-        Err(JDCError::shutdown(JDCErrorKind::SetupConnectionError))
+        Err(JDCError::stop_mining(JDCErrorKind::SetupConnectionError))
     }
 }

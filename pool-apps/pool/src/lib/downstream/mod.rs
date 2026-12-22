@@ -6,9 +6,11 @@ use stratum_apps::stratum_core::parsers_sv2::{AnyMessageOwned, MiningOwned};
 
 use async_channel::{Receiver, RecvError, Sender, unbounded};
 use stratum_apps::{
+    app_state::ReasonCode,
     bitcoin_core_sv2::CancellationToken,
     channel_utils::ReceiverCleanup,
     config_helpers::CoinbaseRewardScript,
+    mining_run::MiningRun,
     network_helpers::noise_stream::NoiseTcpStream,
     stratum_core::{
         channels_sv2::server::{
@@ -21,7 +23,6 @@ use stratum_apps::{
         parsers_sv2::{Tlv, parse_message_frame_with_tlvs},
     },
     sync::{SharedLock, SharedMap},
-    task_manager::TaskManager,
     utils::{
         protocol_message_type::{MessageType, protocol_message_type},
         types::{ChannelId, DownstreamId, InboundFrame, OutboundFrame},
@@ -81,7 +82,7 @@ pub struct Downstream {
     pub supported_extensions: Vec<u16>,
     /// Extensions that the pool requires
     pub required_extensions: Vec<u16>,
-    /// Per-connection cancellation token (child of the global token).
+    /// Per-connection cancellation token (child of the mining run's stop token).
     /// Cancelled when this downstream's message loop exits, causing
     /// the associated I/O tasks to shut down.
     downstream_connection_token: CancellationToken,
@@ -101,19 +102,19 @@ impl Downstream {
                     current.has_same_coinbase_outputs_as(payout_mode, pool_reward_script)
                 })
             })
-            .map_err(PoolError::shutdown)
+            .map_err(PoolError::stop_mining)
     }
 
     fn handle_error_action(
         &self,
         context: &str,
         e: &PoolError<error::Downstream>,
-        cancellation_token: &CancellationToken,
+        mining_run: &MiningRun,
     ) -> LoopControl {
-        if cancellation_token.is_cancelled() {
+        if mining_run.is_cancelled() {
             debug!(
                 error_kind = ?e.kind,
-                "{context} returned an error after shutdown was requested"
+                "{context} returned an error after it was told to stop"
             );
             return LoopControl::Continue;
         }
@@ -135,13 +136,13 @@ impl Downstream {
                 self.downstream_connection_token.cancel();
                 LoopControl::Break
             }
-            Action::Shutdown => {
+            Action::StopMining => {
                 warn!(
                     downstream_id = self.downstream_id,
                     error_kind = ?e.kind,
-                    "{context} requested shutdown; cancelling global token"
+                    "{context} requested to stop mining"
                 );
-                cancellation_token.cancel();
+                mining_run.fail(ReasonCode::InternalError, &e.kind);
                 LoopControl::Break
             }
         }
@@ -156,8 +157,7 @@ impl Downstream {
         channel_manager_sender: Sender<(DownstreamId, MiningOwned, Option<Vec<Tlv>>)>,
         channel_manager_receiver: Receiver<(MiningOwned, Option<Vec<Tlv>>)>,
         noise_stream: NoiseTcpStream,
-        cancellation_token: CancellationToken,
-        task_manager: Arc<TaskManager>,
+        mining_run: &MiningRun,
         supported_extensions: Vec<u16>,
         required_extensions: Vec<u16>,
     ) -> Self {
@@ -167,9 +167,9 @@ impl Downstream {
 
         // Create a per-connection child token so we can cancel this
         // connection's I/O tasks independently of the global shutdown.
-        let downstream_connection_token = cancellation_token.child_token();
+        let downstream_connection_token = mining_run.child_token();
         spawn_io_tasks(
-            task_manager,
+            mining_run,
             noise_stream_reader,
             noise_stream_writer,
             outbound_rx,
@@ -247,8 +247,7 @@ impl Downstream {
     /// - Forwards channel manager messages back to the downstream peer.
     pub async fn start(
         mut self,
-        cancellation_token: CancellationToken,
-        task_manager: Arc<TaskManager>,
+        mining_run: MiningRun,
         on_disconnect: impl FnOnce(DownstreamId) + Send + 'static,
     ) {
         // Setup initial connection
@@ -262,14 +261,14 @@ impl Downstream {
             _ = self.handle_error_action(
                 "Downstream::setup_connection_with_downstream",
                 &e,
-                &cancellation_token,
+                &mining_run,
             );
             on_disconnect(self.downstream_id);
             self.downstream_io.close();
             return;
         }
 
-        task_manager.spawn(async move {
+        mining_run.clone().spawn(async move {
             loop {
                 let mut self_clone_1 = self.clone();
                 let downstream_id = self_clone_1.downstream_id;
@@ -279,8 +278,8 @@ impl Downstream {
                 // returns.
                 tokio::select! {
                     biased;
-                    _ = cancellation_token.cancelled() => {
-                        debug!("Downstream {downstream_id}: received shutdown signal");
+                    _ = mining_run.cancelled() => {
+                        debug!("Downstream {downstream_id}: received stop signal");
                         break;
                     }
                     received = self.downstream_io.downstream_receiver.recv() => {
@@ -289,7 +288,7 @@ impl Downstream {
                             if let LoopControl::Break = self.handle_error_action(
                                 "Downstream::handle_message_from_downstream",
                                 &e,
-                                &cancellation_token,
+                                &mining_run,
                             ) {
                                 break;
                             }
@@ -301,7 +300,7 @@ impl Downstream {
                             if let LoopControl::Break = self.handle_error_action(
                                 "Downstream::handle_message_from_channel_manager",
                                 &e,
-                                &cancellation_token,
+                                &mining_run,
                             ) {
                                 break;
                             }
@@ -366,7 +365,7 @@ impl Downstream {
         };
 
         let message = AnyMessageOwned::Mining(msg);
-        let std_frame = OutboundFrame::from_message(message).map_err(PoolError::shutdown)?;
+        let std_frame = OutboundFrame::from_message(message).map_err(PoolError::stop_mining)?;
 
         self.downstream_io
             .downstream_sender
@@ -396,7 +395,7 @@ impl Downstream {
                 let negotiated_extensions = self
                     .negotiated_extensions
                     .get()
-                    .map_err(PoolError::shutdown)?;
+                    .map_err(PoolError::stop_mining)?;
                 let (any_message, tlv_fields) = parse_message_frame_with_tlvs(
                     header,
                     sv2_frame.payload(),
@@ -422,7 +421,7 @@ impl Downstream {
                     .await
                     .map_err(|e| {
                         error!(?e, "Failed to send mining message to channel manager.");
-                        PoolError::shutdown(e)
+                        PoolError::stop_mining(e)
                     })?;
             }
             MessageType::Extensions => {
@@ -455,9 +454,12 @@ impl Downstream {
 mod tests {
     use super::*;
     use std::time::Duration;
-    use stratum_apps::stratum_core::{
-        common_messages_sv2::{Protocol, SetupConnectionOwned},
-        mining_sv2::CloseChannelOwned,
+    use stratum_apps::{
+        stratum_core::{
+            common_messages_sv2::{Protocol, SetupConnectionOwned},
+            mining_sv2::CloseChannelOwned,
+        },
+        task_manager::TaskManager,
     };
 
     // A peer sends framed bytes, so a test standing in for one has to frame and serialize the
@@ -522,11 +524,7 @@ mod tests {
             .await
             .unwrap();
         downstream
-            .start(
-                CancellationToken::new(),
-                Arc::new(TaskManager::new()),
-                |_| {},
-            )
+            .start(MiningRun::new(&TaskManager::default()), |_| {})
             .await;
         downstream_outbox
             .recv()

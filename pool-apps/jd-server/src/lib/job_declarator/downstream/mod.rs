@@ -16,7 +16,6 @@ use crate::{
 use async_channel::{Receiver, RecvError, Sender, unbounded};
 use std::{
     collections::HashSet,
-    sync::Arc,
     time::{Duration, Instant},
 };
 use stratum_apps::{
@@ -31,7 +30,7 @@ use stratum_apps::{
         parsers_sv2::{AnyMessageOwned, JobDeclarationOwned, parse_message_frame_with_tlvs},
     },
     sync::{SharedLock, SharedMap},
-    task_manager::TaskManager,
+    task_manager::ChildTaskManager,
     utils::{
         protocol_message_type::{MessageType, protocol_message_type},
         types::{DownstreamId, InboundFrame, JdToken, OutboundFrame, RequestId},
@@ -315,11 +314,11 @@ impl Downstream {
                 );
                 LoopControl::Break
             }
-            error::Action::Shutdown => {
+            error::Action::StopMining => {
                 warn!(
                     downstream_id = self.downstream_id,
                     error_kind = ?e.kind,
-                    "{context} requested shutdown"
+                    "{context} requested to stop mining"
                 );
                 LoopControl::Break
             }
@@ -327,7 +326,6 @@ impl Downstream {
     }
 
     /// Creates a new [`Downstream`] and spawns its Noise I/O tasks.
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         downstream_id: DownstreamId,
         noise_stream: NoiseTcpStream,
@@ -335,14 +333,13 @@ impl Downstream {
         from_job_declarator_receiver: Receiver<JobDeclarationMessage>,
         supported_extensions: Vec<u16>,
         required_extensions: Vec<u16>,
-        task_manager: Arc<TaskManager>,
-        global_cancellation_token: CancellationToken,
+        task_manager: ChildTaskManager,
     ) -> Self {
         let (noise_stream_reader, noise_stream_writer) = noise_stream.into_split();
         let (inbound_tx, inbound_rx) = unbounded::<InboundFrame>();
         let (outbound_tx, outbound_rx) = unbounded::<OutboundFrame>();
 
-        let downstream_cancellation_token = global_cancellation_token.child_token();
+        let downstream_cancellation_token = task_manager.child_token();
 
         spawn_io_tasks(
             task_manager,
@@ -406,7 +403,7 @@ impl Downstream {
     /// via `disconnect_sender`.
     pub async fn start(
         mut self,
-        task_manager: Arc<TaskManager>,
+        task_manager: ChildTaskManager,
         cleanup: impl FnOnce(DownstreamId) + Send + 'static,
     ) {
         // Setup initial connection
@@ -482,7 +479,7 @@ impl Downstream {
 
     /// Spawns a periodic task that evicts stale [`PendingDeclareMiningJob`] entries
     /// older than `ALLOCATED_TOKEN_TIMEOUT_SECS`.
-    fn spawn_pending_jobs_janitor(&self, task_manager: Arc<TaskManager>) {
+    fn spawn_pending_jobs_janitor(&self, task_manager: ChildTaskManager) {
         let cancellation_token = self.downstream_cancellation_token.clone();
         let pending_declare_mining_jobs = self.pending_declare_mining_jobs.clone();
         let downstream_id = self.downstream_id;
@@ -589,7 +586,7 @@ impl Downstream {
                 let negotiated_extensions = self
                     .negotiated_extensions
                     .get()
-                    .map_err(error::JDSError::shutdown)?;
+                    .map_err(error::JDSError::stop_mining)?;
                 let (any_message, tlv_fields) = parse_message_frame_with_tlvs(
                     header,
                     sv2_frame.payload(),
@@ -620,7 +617,7 @@ impl Downstream {
                     .to_job_declarator_sender
                     .send((self.downstream_id, jd_message, tlv_fields, Instant::now()))
                     .await
-                    .map_err(error::JDSError::shutdown)?;
+                    .map_err(error::JDSError::stop_mining)?;
             }
             MessageType::Extensions => {
                 // todo
@@ -1032,7 +1029,7 @@ mod tests {
             )))
             .await
             .unwrap();
-        downstream.start(Arc::new(TaskManager::new()), |_| {}).await;
+        downstream.start(ChildTaskManager::default(), |_| {}).await;
         downstream_outbox
             .recv()
             .await

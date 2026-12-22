@@ -1,11 +1,9 @@
-use std::sync::Arc;
-
 use async_channel::{Receiver, Sender};
 use stratum_apps::{
     channel_utils::ReceiverCleanup,
     fallback_coordinator::FallbackCoordinator,
     network_helpers::noise_stream::{NoiseTcpReadHalf, NoiseTcpWriteHalf},
-    task_manager::TaskManager,
+    task_manager::ChildTaskManager,
     utils::types::{InboundFrame, OutboundFrame},
 };
 use tokio_util::sync::CancellationToken;
@@ -15,7 +13,7 @@ use tracing::{Instrument as _, error, trace, warn};
 #[track_caller]
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_io_tasks(
-    task_manager: Arc<TaskManager>,
+    task_manager: &ChildTaskManager,
     mut reader: NoiseTcpReadHalf,
     mut writer: NoiseTcpWriteHalf,
     outbound_rx: Receiver<OutboundFrame>,
@@ -36,7 +34,7 @@ pub fn spawn_io_tasks(
                 tokio::select! {
                     biased;
                     _ = cancellation_token_clone.cancelled() => {
-                        trace!("Received app shutdown signal");
+                        trace!("Received stop signal");
                         inbound_tx.close();
                         break;
                     }
@@ -86,7 +84,7 @@ pub fn spawn_io_tasks(
                 tokio::select! {
                     biased;
                     _ = cancellation_token.cancelled() => {
-                        trace!("Received app shutdown signal");
+                        trace!("Received stop signal");
                         inbound_tx_clone.close();
                         break;
                     }

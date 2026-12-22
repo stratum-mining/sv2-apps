@@ -72,11 +72,16 @@ pub mod utils;
 pub mod monitoring;
 
 // Task orchestrator used in SRI apps.
+#[cfg(feature = "tokio-util")]
 pub mod task_manager;
 /// Template provider type
 ///
 /// Provides the type of template provider that will be used.
 pub mod tp_type;
+
+/// The connection to Bitcoin Core over IPC that Pool and JDC take their templates from
+#[cfg(all(feature = "bitcoin-core-sv2", feature = "core", feature = "tokio-util"))]
+pub mod bitcoin_core_tdp;
 
 /// Creates a CoinbaseOutputConstraints message from a list of coinbase outputs
 pub mod coinbase_output_constraints;
@@ -88,6 +93,14 @@ pub mod payout;
 /// Fallback coordinator
 #[cfg(feature = "fallback-coordinator")]
 pub mod fallback_coordinator;
+
+/// Whether an application is doing its job and, when it is not, why
+#[cfg(feature = "tokio-util")]
+pub mod app_state;
+
+/// One run of mining, which an application outlives and follows with the next
+#[cfg(feature = "tokio-util")]
+pub mod mining_run;
 
 /// Upstream selection shared by the miner-side applications
 #[cfg(feature = "fallback-coordinator")]

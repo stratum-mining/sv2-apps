@@ -4,6 +4,7 @@ use std::sync::{
 };
 use stratum_apps::{
     key_utils::Secp256k1PublicKey,
+    payout::PayoutMode,
     stratum_core::{
         binary_sv2::U256Owned,
         bitcoin::{
@@ -176,6 +177,9 @@ pub struct UpstreamEntry {
     pub port: u16,
     pub authority_pubkey: Secp256k1PublicKey,
     pub user_identity: String,
+    /// The payout `user_identity` asks for, which the jobs of this upstream are verified against.
+    /// `None` when payouts are not verified.
+    pub payout_mode: Option<PayoutMode>,
 }
 
 impl std::fmt::Display for UpstreamEntry {

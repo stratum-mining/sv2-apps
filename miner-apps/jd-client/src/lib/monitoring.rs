@@ -246,7 +246,7 @@ impl ChannelManager {
         loop {
             tokio::select! {
                 _ = cancellation_token.cancelled() => {
-                    info!("JDC miner telemetry loop received shutdown signal");
+                    info!("JDC miner telemetry loop received stop signal");
                     break;
                 }
                 _ = fallback_token.cancelled() => {
@@ -256,7 +256,7 @@ impl ChannelManager {
                 _ = interval.tick() => {
                     tokio::select! {
                         _ = cancellation_token.cancelled() => {
-                            info!("JDC miner telemetry loop received shutdown signal");
+                            info!("JDC miner telemetry loop received stop signal");
                             break;
                         }
                         _ = fallback_token.cancelled() => {

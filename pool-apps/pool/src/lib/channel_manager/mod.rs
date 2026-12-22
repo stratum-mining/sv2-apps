@@ -13,10 +13,11 @@ use stratum_apps::stratum_core::{
 use async_channel::{Receiver, RecvError, Sender, unbounded};
 use core::sync::atomic::Ordering;
 use stratum_apps::{
-    bitcoin_core_sv2::CancellationToken,
+    app_state::ReasonCode,
     channel_utils::ReceiverCleanup,
     coinbase_output_constraints::coinbase_output_constraints_message_with_offset,
     config_helpers::CoinbaseRewardScript,
+    mining_run::MiningRun,
     network_helpers::{ResponderCredentials, accept_noise_connection},
     stratum_core::{
         bitcoin::{Amount, TxOut},
@@ -36,7 +37,6 @@ use stratum_apps::{
         template_distribution_sv2::{NewTemplateOwned, SetNewPrevHashOwned},
     },
     sync::{SharedLock, SharedMap},
-    task_manager::TaskManager,
     utils::types::{
         ChannelId, DownstreamId, SHARE_ACKNOWLEDGMENT_PERIOD, SharesPerMinute, VardiffKey,
     },
@@ -138,12 +138,12 @@ impl ChannelManager {
         &self,
         context: &str,
         e: &PoolError<error::ChannelManager>,
-        cancellation_token: &CancellationToken,
+        mining_run: &MiningRun,
     ) -> LoopControl {
-        if cancellation_token.is_cancelled() {
+        if mining_run.is_cancelled() {
             debug!(
                 error_kind = ?e.kind,
-                "{context} returned an error after shutdown was requested"
+                "{context} returned an error after it was told to stop"
             );
             return LoopControl::Continue;
         }
@@ -161,9 +161,9 @@ impl ChannelManager {
                 self.remove_downstream(downstream_id);
                 LoopControl::Continue
             }
-            Action::Shutdown => {
-                warn!(error_kind = ?e.kind, "{context} requested shutdown");
-                cancellation_token.cancel();
+            Action::StopMining => {
+                warn!(error_kind = ?e.kind, "{context} requested to stop mining");
+                mining_run.fail(ReasonCode::InternalError, &e.kind);
                 LoopControl::Break
             }
         }
@@ -191,7 +191,13 @@ impl ChannelManager {
             POOL_RANDOM_BYTES,
             stratum_apps::utils::extranonce_allocator_seed(),
         )
-        .map_err(PoolError::shutdown)?;
+        .map_err(PoolError::stop_mining)?;
+
+        let coinbase_reward_script = config.coinbase_reward_script().cloned().ok_or_else(|| {
+            PoolError::stop_mining(PoolErrorKind::Configuration(
+                "No payout script is configured".to_string(),
+            ))
+        })?;
 
         let channel_manager_io = ChannelManagerIo {
             tp_sender,
@@ -221,7 +227,7 @@ impl ChannelManager {
             shares_per_minute: config.shares_per_minute(),
             max_past_jobs: config.max_past_jobs(),
             pool_tag_string: config.pool_signature().to_string(),
-            coinbase_reward_script: config.coinbase_reward_script().clone(),
+            coinbase_reward_script,
             supported_extensions: config.supported_extensions().to_vec(),
             required_extensions: config.required_extensions().to_vec(),
             job_declarator,
@@ -232,7 +238,7 @@ impl ChannelManager {
 
     // Bootstraps the group channel of a new downstream from the cached template and prev-hash.
     //
-    // Returns a disconnect error if the two do not belong together, and a shutdown error for any
+    // Returns a disconnect error if the two do not belong together, and a stop-mining error for any
     // other failure.
     //
     // To be called before calling Downstream::new.
@@ -245,13 +251,13 @@ impl ChannelManager {
         let last_future_template = self
             .last_future_template
             .get()
-            .map_err(PoolError::shutdown)?
+            .map_err(PoolError::stop_mining)?
             .expect("No future template found after readiness check");
 
         let last_set_new_prev_hash = self
             .last_new_prev_hash
             .get()
-            .map_err(PoolError::shutdown)?
+            .map_err(PoolError::stop_mining)?
             .expect("No new prevhash found after readiness check");
 
         let mut group_channel = GroupChannel::new_for_pool(
@@ -261,7 +267,7 @@ impl ChannelManager {
             true,
             self.pool_tag_string.clone(),
         )
-        .map_err(PoolError::shutdown)?;
+        .map_err(PoolError::stop_mining)?;
 
         let coinbase_output = TxOut {
             value: Amount::from_sat(last_future_template.coinbase_tx_value_remaining),
@@ -270,14 +276,14 @@ impl ChannelManager {
 
         group_channel
             .on_new_template(last_future_template, vec![coinbase_output])
-            .map_err(PoolError::shutdown)?;
+            .map_err(PoolError::stop_mining)?;
 
         group_channel
             .on_set_new_prev_hash(last_set_new_prev_hash)
             .map_err(|e| match e {
                 // the cached prev-hash does not belong to the cached template yet
                 GroupChannelError::TemplateIdNotFound => PoolError::disconnect(e, downstream_id),
-                _ => PoolError::shutdown(e),
+                _ => PoolError::stop_mining(e),
             })?;
 
         Ok(group_channel)
@@ -288,8 +294,7 @@ impl ChannelManager {
         self,
         credentials: ResponderCredentials,
         listening_address: SocketAddr,
-        task_manager: Arc<TaskManager>,
-        cancellation_token: CancellationToken,
+        mining_run: MiningRun,
         channel_manager_sender: Sender<(DownstreamId, MiningOwned, Option<Vec<Tlv>>)>,
     ) -> PoolResult<(), error::ChannelManager> {
         // todo: let start_downstream_server accept Arc, instead of clone.
@@ -299,9 +304,8 @@ impl ChannelManager {
         // propagate. Everything after this point (waiting for the first template, then accepting)
         // runs in a background task, so bootstrap is never held hostage by the Template Provider.
         info!("Starting downstream server at {listening_address}");
-        let (static_public_key, certificate) = credentials.check().await.map_err(|e| {
-            PoolError::shutdown(crate::error::PoolErrorKind::Configuration(e.to_string()))
-        })?;
+        let (static_public_key, certificate) =
+            credentials.check().await.map_err(PoolError::stop_mining)?;
         info!(
             static_public_key = %static_public_key,
             not_valid_after = certificate.not_valid_after(),
@@ -313,11 +317,10 @@ impl ChannelManager {
                 error!(error = ?e, "Failed to bind downstream server at {listening_address}");
                 e
             })
-            .map_err(PoolError::shutdown)?;
+            .map_err(PoolError::stop_mining)?;
 
-        let task_manager_clone = task_manager.clone();
-        let cancellation_token_clone = cancellation_token.clone();
-        task_manager.spawn(async move {
+        let mining_run_clone = mining_run.clone();
+        mining_run.spawn(async move {
             // Wait for initial template and prevhash before accepting connections
             let ready = loop {
                 let has_required_data = match (
@@ -327,22 +330,27 @@ impl ChannelManager {
                     (Ok(has_template), Ok(has_prev_hash)) => has_template && has_prev_hash,
                     _ => {
                         error!("Channel Manager: shared state poisoned while waiting for templates");
-                        cancellation_token_clone.cancel();
+                        mining_run_clone.fail(
+                            ReasonCode::InternalError,
+                            "Poisoned lock while waiting for templates",
+                        );
                         break false;
                     }
                 };
 
                 if has_required_data {
                     info!("Required template data received, ready to accept connections");
+                    mining_run_clone.report_ready();
                     break true;
                 }
 
                 warn!("Waiting for initial template and prevhash from Template Provider...");
                 warn!("Is the Bitcoin node undergoing IBD?");
+                mining_run_clone.report_waiting_for_template();
                 select! {
                     biased;
-                    _ = cancellation_token_clone.cancelled() => {
-                        info!("Channel Manager: received shutdown while waiting for templates");
+                    _ = mining_run_clone.cancelled() => {
+                        info!("Channel Manager: received stop signal while waiting for templates");
                         break false;
                     }
                     _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
@@ -356,8 +364,8 @@ impl ChannelManager {
             loop {
                 select! {
                     biased;
-                    _ = cancellation_token_clone.cancelled() => {
-                        info!("Channel Manager: received shutdown signal");
+                    _ = mining_run_clone.cancelled() => {
+                        info!("Channel Manager: received stop signal");
                         break;
                     }
                     res = server.accept() => {
@@ -366,17 +374,16 @@ impl ChannelManager {
                                 info!(%socket_address, "New downstream connection");
 
                                 let this = Arc::clone(&this);
-                                let cancellation_token_inner = cancellation_token_clone.clone();
+                                let mining_run_inner = mining_run_clone.clone();
                                 let channel_manager_sender_inner = channel_manager_sender.clone();
-                                let task_manager_inner = task_manager_clone.clone();
                                 let credentials_inner = credentials.clone();
 
-                                task_manager_clone.spawn(async move {
-                                    let cancellation_token_clone = cancellation_token_inner.clone();
+                                mining_run_clone.spawn(async move {
+                                    let mining_run_clone = mining_run_inner.clone();
                                     let noise_stream = tokio::select! {
                                         biased;
-                                        _ = cancellation_token_inner.cancelled() => {
-                                            info!("Shutdown received during handshake, dropping connection");
+                                        _ = mining_run_inner.cancelled() => {
+                                            info!("Stop signal received during handshake, dropping connection");
                                             return;
                                         }
                                         result = accept_noise_connection(stream, &credentials_inner) => {
@@ -407,7 +414,7 @@ impl ChannelManager {
                                             _ = this.handle_error_action(
                                                 "ChannelManager::bootstrap_group_channel",
                                                 &e,
-                                                &cancellation_token_clone,
+                                                &mining_run_clone,
                                             );
                                             return;
                                         }
@@ -422,8 +429,7 @@ impl ChannelManager {
                                         channel_manager_sender_inner,
                                         channel_manager_receiver,
                                         noise_stream,
-                                        cancellation_token_inner.clone(),
-                                        task_manager_inner.clone(),
+                                        &mining_run_inner,
                                         this.supported_extensions.clone(),
                                         this.required_extensions.clone(),
                                     );
@@ -436,8 +442,7 @@ impl ChannelManager {
 
                                     downstream
                                         .start(
-                                            cancellation_token_inner,
-                                            task_manager_inner,
+                                            mining_run_inner,
                                             move |downstream_id| this.remove_downstream(downstream_id)
                                         )
                                         .await;
@@ -467,13 +472,12 @@ impl ChannelManager {
     /// the internal state of the Channel Manager as needed.
     pub async fn start(
         self,
-        cancellation_token: CancellationToken,
-        task_manager: Arc<TaskManager>,
+        mining_run: MiningRun,
         coinbase_outputs: Vec<TxOut>,
     ) -> PoolResult<(), error::ChannelManager> {
         self.coinbase_output_constraints(coinbase_outputs).await?;
 
-        task_manager.spawn(async move {
+        mining_run.clone().spawn(async move {
             let cm = self.clone();
             let vardiff_future = self.run_vardiff_loop();
             tokio::pin!(vardiff_future);
@@ -487,8 +491,8 @@ impl ChannelManager {
                 // returns.
                 tokio::select! {
                     biased;
-                    _ = cancellation_token.cancelled() => {
-                        info!("Channel Manager: received shutdown signal");
+                    _ = mining_run.cancelled() => {
+                        info!("Channel Manager: received stop signal");
                         break;
                     }
                     res = &mut vardiff_future => {
@@ -503,7 +507,7 @@ impl ChannelManager {
                             if let LoopControl::Break = cm.handle_error_action(
                                 "ChannelManager::handle_message_from_template_provider",
                                 &e,
-                                &cancellation_token,
+                                &mining_run,
                             ) {
                                 break;
                             }
@@ -515,7 +519,7 @@ impl ChannelManager {
                             if let LoopControl::Break = cm.handle_error_action(
                                 "ChannelManager::handle_message_from_downstream",
                                 &e,
-                                &cancellation_token,
+                                &mining_run,
                             ) {
                                 break;
                             }
@@ -800,7 +804,7 @@ impl ChannelManager {
     ) -> PoolResult<(), error::ChannelManager> {
         let msg = coinbase_output_constraints_message_with_offset(coinbase_outputs).map_err(|e| {
             error!(error = %e, "Configured coinbase outputs don't fit CoinbaseOutputConstraints");
-            PoolError::shutdown(PoolErrorKind::CoinbaseOutputConstraints(e))
+            PoolError::stop_mining(PoolErrorKind::CoinbaseOutputConstraints(e))
         })?;
 
         self.channel_manager_io
@@ -809,7 +813,7 @@ impl ChannelManager {
             .await
             .map_err(|e| {
                 error!(error = ?e, "Failed to send CoinbaseOutputConstraints message to TP");
-                PoolError::shutdown(PoolErrorKind::ChannelErrorSender)
+                PoolError::stop_mining(PoolErrorKind::ChannelErrorSender)
             })?;
 
         Ok(())
@@ -906,6 +910,7 @@ mod tests {
             },
             template_distribution_sv2::{NewTemplateOwned, SetNewPrevHashOwned},
         },
+        task_manager::TaskManager,
         tp_type::TemplateProviderType,
     };
 
@@ -914,8 +919,8 @@ mod tests {
     // What a test drives a running channel manager with.
     struct Running {
         manager: ChannelManager,
-        cancellation_token: CancellationToken,
-        task_manager: Arc<TaskManager>,
+        task_manager: TaskManager,
+        mining_run: MiningRun,
         from_template_provider: Sender<TemplateDistributionOwned>,
         // Kept so the channel the downstreams send on stays open.
         _from_downstreams: Sender<(DownstreamId, MiningOwned, Option<Vec<Tlv>>)>,
@@ -1089,7 +1094,7 @@ mod tests {
         let manager = channel_manager_with_cached(template, 2).await;
 
         let error = manager.bootstrap_group_channel(1, 1).unwrap_err();
-        assert!(matches!(error.action, Action::Shutdown), "{error}");
+        assert!(matches!(error.action, Action::StopMining), "{error}");
     }
 
     // Starts a channel manager with no JDS that has taken a SetCustomMiningJob from downstream 1
@@ -1141,15 +1146,11 @@ mod tests {
             .downstream_sender
             .insert(1, downstream_sender);
 
-        let cancellation_token = CancellationToken::new();
-        let task_manager = Arc::new(TaskManager::new());
+        let task_manager = TaskManager::default();
+        let mining_run = MiningRun::new(&task_manager);
         manager
             .clone()
-            .start(
-                cancellation_token.clone(),
-                task_manager.clone(),
-                coinbase_outputs,
-            )
+            .start(mining_run.clone(), coinbase_outputs)
             .await
             .unwrap();
 
@@ -1186,8 +1187,8 @@ mod tests {
 
         Running {
             manager,
-            cancellation_token,
             task_manager,
+            mining_run,
             from_template_provider,
             _from_downstreams: from_downstreams,
             sent_to_downstream,
@@ -1288,7 +1289,7 @@ mod tests {
     #[tokio::test]
     async fn shutdown_lets_a_waiting_handler_finish() {
         let running = channel_manager_waiting_to_answer().await;
-        running.cancellation_token.cancel();
+        running.mining_run.cancel();
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         let answer = answer_once_there_is_room(&running).await;
@@ -1296,8 +1297,9 @@ mod tests {
             answer,
             MiningOwned::SetCustomMiningJobError(m) if m.request_id == 7
         ));
-        tokio::time::timeout(WAIT, running.task_manager.join_all())
-            .await
-            .expect("the loop did not exit after shutdown");
+        assert!(
+            running.mining_run.finish(&running.task_manager).await,
+            "the loop did not exit after shutdown"
+        );
     }
 }

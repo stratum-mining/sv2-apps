@@ -2,6 +2,11 @@
 //!
 //! Provides [`TranslatorRuntime`], a structured state-machine orchestrating the translator proxy's
 //! initialization, bootstrap stages, background service loops, and graceful teardown or fallback.
+//!
+//! A [`TranslatorRuntime`] is one mining run: the channel manager, the SV1 server and the
+//! connection to an upstream. It goes from one upstream to another by itself, and is over when the
+//! translator shuts down or when one of its components stops on an error.
+//! [`TranslatorSv2::start`] then starts the next one.
 
 use std::{
     net::SocketAddr,
@@ -11,11 +16,11 @@ use std::{
 
 use async_channel::{Receiver, Sender, unbounded};
 use stratum_apps::{
+    app_state::ReasonCode,
     fallback_coordinator::FallbackCoordinator,
-    payout::PayoutMode,
+    mining_run::MiningRun,
     stratum_core::parsers_sv2::MiningOwned,
     sync::SharedLock,
-    task_manager::TaskManager,
     upstream_selector::{Attempt, UpstreamSelector, attempts},
     utils::types::{GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS, InboundFrame, OutboundFrame},
 };
@@ -46,9 +51,10 @@ struct Io {
 /// are correctly initialized, passed to background executors, and cleanly torn down.
 pub(super) struct TranslatorRuntime<State> {
     tproxy_mode: TproxyMode,
+    // What the components stop on, and spawn their tasks on.
+    mining_run: MiningRun,
     fallback_coordinator: FallbackCoordinator,
-    task_manager: Arc<TaskManager>,
-    translator: TranslatorSv2,
+    translator: Arc<TranslatorSv2>,
     upstreams: UpstreamSelector<UpstreamEntry>,
     protocol_reconnect: SharedLock<ProtocolReconnect>,
     listen_addr: SocketAddr,
@@ -66,161 +72,65 @@ struct ChannelManagerReady {
     channel_manager: Arc<ChannelManager>,
 }
 
-pub(super) struct Sv1ServerReady {
+struct Sv1ServerReady {
     io: Io,
     channel_manager: Arc<ChannelManager>,
     sv1_server: Arc<Sv1Server>,
 }
 
-pub(super) struct UpstreamReady {
+struct UpstreamReady {
     sv1_server: Arc<Sv1Server>,
     channel_manager: Arc<ChannelManager>,
 }
 
-pub(super) struct Running;
-
-pub(super) struct Failed;
-
-#[must_use = "bootstrap errors include a partially initialized runtime that must be shut down"]
-pub(super) struct BootstrapError {
-    kind: TproxyErrorKind,
-    runtime: TranslatorRuntime<Failed>,
-}
-
-impl BootstrapError {
-    pub(super) fn into_parts(self) -> (TproxyErrorKind, TranslatorRuntime<Failed>) {
-        (self.kind, self.runtime)
-    }
-}
-
-impl<State> From<(TproxyErrorKind, TranslatorRuntime<State>)> for BootstrapError {
-    fn from((kind, runtime): (TproxyErrorKind, TranslatorRuntime<State>)) -> Self {
-        Self {
-            kind,
-            runtime: runtime.into_failed(),
-        }
-    }
-}
-
-impl<State> TranslatorRuntime<State> {
-    fn into_failed(self) -> TranslatorRuntime<Failed> {
-        TranslatorRuntime {
-            tproxy_mode: self.tproxy_mode,
-            fallback_coordinator: self.fallback_coordinator,
-            task_manager: self.task_manager,
-            translator: self.translator,
-            upstreams: self.upstreams,
-            protocol_reconnect: self.protocol_reconnect,
-            listen_addr: self.listen_addr,
-            state: Failed,
-        }
-    }
-
-    /// Performs a coordinated, graceful shutdown of the runtime.
-    ///
-    /// Signals cancellation to all active sub-services and background tasks, awaiting
-    /// their clean termination up to a configured graceful timeout, and finally marks the
-    /// owning [`TranslatorSv2`] as stopped — callers do not need to do so themselves.
-    pub(super) async fn shutdown(self) {
-        self.translator.cancellation_token.cancel();
-
-        warn!(
-            "Graceful shutdown: waiting {} seconds for tasks to finish",
-            GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS
-        );
-        match tokio::time::timeout(
-            Duration::from_secs(GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS),
-            self.task_manager.join_all(),
-        )
-        .await
-        {
-            Ok(_) => {
-                info!("All tasks joined cleanly");
-            }
-            Err(_) => {
-                warn!(
-                    "Tasks did not finish within {} seconds, aborting",
-                    GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS
-                );
-                self.task_manager.abort_all().await;
-                info!("Joining aborted tasks...");
-                self.task_manager.join_all().await;
-                warn!("Forced shutdown complete");
-            }
-        }
-        self.translator.mark_stopped();
-        info!("TranslatorSv2 shutdown complete.");
-    }
-
-    fn payout_mode(&self, user_identity: &str) -> Result<Option<PayoutMode>, TproxyErrorKind> {
-        let expected_payout_distribution = self
-            .translator
-            .config
-            .expected_payout_distribution(user_identity)
-            .map_err(|e| {
-                TproxyErrorKind::InvalidUserIdentity(format!(
-                    "invalid payout user_identity `{user_identity}`: {e}"
-                ))
-            })?;
-        if let Some(distribution) = &expected_payout_distribution {
-            info!(
-                "Payout verification enabled for configured user_identity: {}",
-                distribution
-            );
-        }
-        Ok(expected_payout_distribution)
-    }
-}
+struct Running;
 
 impl TranslatorRuntime<Init> {
-    pub(super) fn new(translator: TranslatorSv2) -> Result<Self, TproxyErrorKind> {
-        let tproxy_mode = TproxyMode::from(translator.config.aggregate_channels);
-
-        let downstream_addr_ip = translator
-            .config
-            .downstream_address
-            .parse::<std::net::IpAddr>()
-            .map_err(|e| TproxyErrorKind::General(format!("Invalid downstream address: {e}")))?;
-
-        let listen_addr = SocketAddr::new(downstream_addr_ip, translator.config.downstream_port);
-
-        let upstreams =
-            UpstreamSelector::new(translator.config.upstreams.iter().map(|u| UpstreamEntry {
-                host: u.address.clone(),
-                port: u.port,
-                authority_pubkey: u.authority_pubkey,
-                user_identity: u.user_identity.clone(),
-            }))
-            .with_initial_backoff(translator.initial_upstream_backoff);
-
-        Ok(TranslatorRuntime {
-            tproxy_mode,
+    /// The runtime of `mining_run`. `upstreams` is the same for every run, as it remembers which
+    /// of them failed.
+    pub(super) fn new(
+        translator: Arc<TranslatorSv2>,
+        mining_run: &MiningRun,
+        upstreams: UpstreamSelector<UpstreamEntry>,
+        listen_addr: SocketAddr,
+    ) -> Self {
+        TranslatorRuntime {
+            tproxy_mode: TproxyMode::from(translator.config.aggregate_channels),
+            mining_run: mining_run.clone(),
             fallback_coordinator: FallbackCoordinator::new(),
-            task_manager: Arc::new(TaskManager::new()),
             translator,
             upstreams,
             protocol_reconnect: SharedLock::new(ProtocolReconnect::default()),
             listen_addr,
             state: Init,
-        })
+        }
     }
 
-    /// Drives the linear bootstrap sequence of the translator proxy, transitioning the runtime
-    /// from [`Init`] to the active [`Running`] state.
+    /// Mines until the run is stopped, going from one upstream to another. An error is why it
+    /// could not start or go on.
     ///
-    /// If an intermediate phase fails, the caller receives the partially initialized
-    /// runtime and is responsible for shutting down any resources that were already started.
-    /// `None` means the translator was shut down before an upstream connected.
-    pub(super) async fn bootstrap(
-        self,
-    ) -> Result<Option<TranslatorRuntime<Running>>, BootstrapError> {
-        let runtime = self.bootstrap_io();
-        let runtime = runtime.bootstrap_channel_manager();
-        let runtime = runtime.bootstrap_sv1_server();
-        let Some(runtime) = runtime.try_upstream().await? else {
-            return Ok(None);
-        };
-        runtime.start_services().await.map(Some)
+    /// What it started is left for the owner of the run to finish.
+    pub(super) async fn mine(self) -> Result<(), TproxyErrorKind> {
+        let mut upstream_ready = self.bootstrap_components().try_upstream().await;
+        while let Some(runtime) = upstream_ready {
+            let running = runtime.start_services().await?;
+            let Some(left) = running.wait().await else {
+                break;
+            };
+            let runtime = running.cleanup_for_fallback().await?;
+            upstream_ready = match left {
+                UpstreamLeft::Fallback => runtime.try_upstream().await,
+                UpstreamLeft::Reconnect(request) => runtime.try_reconnect(request).await,
+            };
+        }
+        Ok(())
+    }
+
+    // Builds the components that serve miners through one upstream, none of them started yet.
+    fn bootstrap_components(self) -> TranslatorRuntime<Sv1ServerReady> {
+        self.bootstrap_io()
+            .bootstrap_channel_manager()
+            .bootstrap_sv1_server()
     }
 
     fn bootstrap_io(self) -> TranslatorRuntime<IoReady> {
@@ -235,8 +145,8 @@ impl TranslatorRuntime<Init> {
 
         TranslatorRuntime {
             tproxy_mode: self.tproxy_mode,
+            mining_run: self.mining_run,
             fallback_coordinator: self.fallback_coordinator,
-            task_manager: self.task_manager,
             translator: self.translator,
             upstreams: self.upstreams,
             protocol_reconnect: self.protocol_reconnect,
@@ -277,8 +187,8 @@ impl TranslatorRuntime<IoReady> {
 
         TranslatorRuntime {
             tproxy_mode: self.tproxy_mode,
+            mining_run: self.mining_run,
             fallback_coordinator: self.fallback_coordinator,
-            task_manager: self.task_manager,
             translator: self.translator,
             upstreams: self.upstreams,
             protocol_reconnect: self.protocol_reconnect,
@@ -304,8 +214,8 @@ impl TranslatorRuntime<ChannelManagerReady> {
 
         TranslatorRuntime {
             tproxy_mode: self.tproxy_mode,
+            mining_run: self.mining_run,
             fallback_coordinator: self.fallback_coordinator,
-            task_manager: self.task_manager,
             translator: self.translator,
             upstreams: self.upstreams,
             protocol_reconnect: self.protocol_reconnect,
@@ -321,18 +231,10 @@ impl TranslatorRuntime<ChannelManagerReady> {
 
 impl TranslatorRuntime<Sv1ServerReady> {
     /// Connects to one of the configured upstreams, waiting for as long as none can be reached.
-    /// `None` means the translator was shut down while it waited, which this completes.
-    pub(super) async fn try_upstream(
-        self,
-    ) -> Result<Option<TranslatorRuntime<UpstreamReady>>, BootstrapError> {
-        match self.initialize_upstream().await {
-            Ok(Some(())) => Ok(Some(self.into_upstream_ready())),
-            Ok(None) => {
-                self.shutdown().await;
-                Ok(None)
-            }
-            Err(kind) => Err(BootstrapError::from((kind, self))),
-        }
+    /// `None` means the run was stopped while it waited.
+    async fn try_upstream(self) -> Option<TranslatorRuntime<UpstreamReady>> {
+        self.initialize_upstream().await?;
+        Some(self.into_upstream_ready())
     }
 
     /// Follows a reconnect the upstream asked for, or goes through the configured upstreams from
@@ -342,35 +244,30 @@ impl TranslatorRuntime<Sv1ServerReady> {
     /// so it can only be another server of the same pool. It is tried on its own and does not join
     /// the configured list; once connected it stands in for that upstream, at its rank. Leaving the
     /// upstream to follow its request is not a failure of it.
-    pub(super) async fn try_reconnect(
+    async fn try_reconnect(
         self,
         request: ReconnectRequest,
-    ) -> Result<Option<TranslatorRuntime<UpstreamReady>>, BootstrapError> {
+    ) -> Option<TranslatorRuntime<UpstreamReady>> {
         let upstream = request.into_upstream();
         info!("Reconnecting to {upstream}");
         let requester_rank = self.upstreams.leave();
         let outcome = self
-            .unless_shutdown(attempts(
+            .unless_stopped(attempts(
                 &upstream,
                 &self.fallback_coordinator,
                 &mut |upstream, attempt| self.connect_once(upstream, attempt),
             ))
-            .await;
+            .await?;
         match outcome {
-            Some(Attempt::Connected(())) => {
+            Attempt::Connected(()) => {
                 if let Some(rank) = requester_rank {
                     self.upstreams.connected(rank);
                 }
-                Ok(Some(self.into_upstream_ready()))
+                Some(self.into_upstream_ready())
             }
-            Some(Attempt::Failed) => {
+            Attempt::Failed => {
                 warn!("Could not reconnect to {upstream}; trying the configured upstreams");
                 self.try_upstream().await
-            }
-            Some(Attempt::Abort(kind)) => Err(BootstrapError::from((kind, self))),
-            None => {
-                self.shutdown().await;
-                Ok(None)
             }
         }
     }
@@ -378,8 +275,8 @@ impl TranslatorRuntime<Sv1ServerReady> {
     fn into_upstream_ready(self) -> TranslatorRuntime<UpstreamReady> {
         TranslatorRuntime {
             tproxy_mode: self.tproxy_mode,
+            mining_run: self.mining_run,
             fallback_coordinator: self.fallback_coordinator,
-            task_manager: self.task_manager,
             translator: self.translator,
             upstreams: self.upstreams,
             protocol_reconnect: self.protocol_reconnect,
@@ -394,40 +291,49 @@ impl TranslatorRuntime<Sv1ServerReady> {
     /// Connects to the first upstream that answers, in priority order.
     ///
     /// While none does, the SV1 server stays down, so miners cannot connect, and the upstreams are
-    /// walked again whenever one of them may be tried again. Only a shutdown, which returns
-    /// `None`, or an error that calls for one ends this without a connection.
-    async fn initialize_upstream(&self) -> Result<Option<()>, TproxyErrorKind> {
-        if self.upstreams.is_empty() {
-            error!("No upstream is configured");
-            return Err(TproxyErrorKind::CouldNotInitiateSystem);
-        }
+    /// walked again whenever one of them may be tried again. Only a run that is stopped, which
+    /// returns `None`, ends this without a connection.
+    async fn initialize_upstream(&self) -> Option<()> {
         let connect = async {
             loop {
-                match self
+                let mut tried = false;
+                let outcome = self
                     .upstreams
                     .walk(&self.fallback_coordinator, |upstream, attempt| {
+                        tried = true;
                         self.connect_once(upstream, attempt)
                     })
-                    .await
-                {
-                    Attempt::Connected(()) => return Ok(()),
+                    .await;
+                match outcome {
+                    Attempt::Connected(()) => return,
                     Attempt::Failed => {
                         warn!("No upstream is reachable; SV1 miners cannot connect until one is");
+                        // An upstream backs off after a run that failed on it as well. While that
+                        // is all that keeps it from being used, the error of that run is what is
+                        // wrong.
+                        if tried
+                            || self.mining_run.state().current().reason
+                                == Some(ReasonCode::Starting)
+                        {
+                            self.mining_run.report_not_ready(
+                                ReasonCode::NoServerAvailable,
+                                "No configured upstream can be used for now, see the log",
+                            );
+                        }
                         self.upstreams.next_ready().await;
                     }
-                    Attempt::Abort(kind) => return Err(kind),
                 }
             }
         };
-        self.unless_shutdown(connect).await.transpose()
+        self.unless_stopped(connect).await
     }
 
-    /// Runs `connect` unless the translator shuts down first, which aborts it and returns `None`.
-    async fn unless_shutdown<T>(&self, connect: impl Future<Output = T>) -> Option<T> {
+    /// Runs `connect` unless the run is stopped first, which aborts it and returns `None`.
+    async fn unless_stopped<T>(&self, connect: impl Future<Output = T>) -> Option<T> {
         tokio::select! {
             biased;
-            _ = self.translator.cancellation_token.cancelled() => {
-                info!("Shutdown requested while connecting to an upstream");
+            _ = self.mining_run.cancelled() => {
+                info!("Told to stop while connecting to an upstream");
                 None
             }
             outcome = connect => Some(outcome),
@@ -437,30 +343,31 @@ impl TranslatorRuntime<Sv1ServerReady> {
     /// Makes one attempt at `upstream` and, once connected, configures the channel manager and
     /// SV1 server for it. The connection itself is tied to `attempt`, the coordinator of this
     /// attempt.
+    ///
+    /// Whatever goes wrong is a failure of this upstream and nothing more: the others are still
+    /// tried, and so is this one once it has backed off.
     async fn connect_once(
         &self,
         upstream: UpstreamEntry,
         attempt: FallbackCoordinator,
-    ) -> Attempt<(), TproxyErrorKind> {
+    ) -> Attempt<()> {
         if let Err(e) = self
             .try_initialize_upstream_single(&upstream, attempt)
             .await
         {
-            if e.action.is_shutdown() {
-                error!("Fatal shutdown signal during upstream setup: {:?}", e.kind);
-                return Attempt::Abort(e.kind);
-            }
             warn!("Could not connect to {upstream}: {}", e.kind);
             return Attempt::Failed;
         }
 
-        let payout_mode = match self.payout_mode(&upstream.user_identity) {
-            Ok(payout_mode) => payout_mode,
-            Err(kind) => return Attempt::Abort(kind),
-        };
+        if let Some(distribution) = &upstream.payout_mode {
+            info!(
+                "Payout verification enabled for configured user_identity: {}",
+                distribution
+            );
+        }
         self.state
             .channel_manager
-            .set_expected_payout_distribution(payout_mode);
+            .set_expected_payout_distribution(upstream.payout_mode);
         self.state
             .sv1_server
             .set_user_identity(upstream.user_identity);
@@ -480,33 +387,29 @@ impl TranslatorRuntime<Sv1ServerReady> {
             upstream_addr,
             self.state.io.upstream_to_channel_manager_sender.clone(),
             self.state.io.channel_manager_to_upstream_receiver.clone(),
-            self.translator.cancellation_token.clone(),
+            &self.mining_run,
             attempt,
-            self.task_manager.clone(),
             self.translator.config.required_extensions.clone(),
             self.protocol_reconnect.clone(),
         )
         .await?;
 
         upstream
-            .start(
-                self.translator.cancellation_token.clone(),
-                self.fallback_coordinator.clone(),
-                self.task_manager.clone(),
-            )
+            .start(self.mining_run.clone(), self.fallback_coordinator.clone())
             .await?;
         Ok(())
     }
 }
 
 impl TranslatorRuntime<UpstreamReady> {
-    /// Activates the background execution loops of the SV1 server, [`ChannelManager`], and
-    /// monitoring server, transitioning the runtime to [`Running`].
+    /// Activates the background execution loops of the SV1 server and [`ChannelManager`], and
+    /// makes both what the monitoring server reports from, transitioning the runtime to
+    /// [`Running`].
     ///
     /// It first requests tProxy's own upstream channel, before the SV1 server accepts miners: the
     /// shared channel in aggregated mode, and in non-aggregated mode the channel held while no
     /// miner has one.
-    pub(super) async fn start_services(self) -> Result<TranslatorRuntime<Running>, BootstrapError> {
+    async fn start_services(self) -> Result<TranslatorRuntime<Running>, TproxyErrorKind> {
         // The Mining Protocol says a client SHOULD open channels right after
         // `SetupConnection.Success`, and that a server SHOULD close a connection that opens none
         // within a reasonable period. Requesting a channel before the SV1 server accepts miners
@@ -539,54 +442,48 @@ impl TranslatorRuntime<UpstreamReady> {
             )
         };
         let user_identity = sv1_server.user_identity().clone();
-        if let Err(e) = sv1_server
+        sv1_server
             .send_open_channel_request(OWN_CHANNEL_REQUEST_ID, user_identity, hashrate, max_target)
             .await
-        {
-            error!("Failed to request tProxy's own upstream channel: {e:?}");
-            return Err(BootstrapError::from((e.kind, self)));
-        }
+            .map_err(|e| {
+                error!("Failed to request tProxy's own upstream channel: {e:?}");
+                e.kind
+            })?;
 
         info!("Launching SV1 server...");
-        if let Err(e) = self
-            .state
+        self.state
             .sv1_server
             .clone()
-            .start(
-                self.translator.cancellation_token.clone(),
-                self.fallback_coordinator.clone(),
-                self.task_manager.clone(),
-            )
+            .start(self.mining_run.clone(), self.fallback_coordinator.clone())
             .await
-        {
-            error!("SV1 server startup failed: {e:?}");
-            return Err(BootstrapError::from((e.kind, self)));
-        }
+            .map_err(|e| {
+                self.mining_run.fail(
+                    ReasonCode::ListenerFailed,
+                    format_args!("Cannot accept miners on {}: {}", self.listen_addr, e.kind),
+                );
+                e.kind
+            })?;
 
         info!("Launching ChannelManager tasks...");
         ChannelManager::run_channel_manager_tasks(
             self.state.channel_manager.clone(),
-            self.translator.cancellation_token.clone(),
+            self.mining_run.clone(),
             self.fallback_coordinator.clone(),
-            self.task_manager.clone(),
         )
         .await;
 
         #[cfg(feature = "monitoring")]
-        if let Some(monitoring_addr) = self.translator.config.monitoring_address() {
-            info!("Initializing monitoring server on http://{monitoring_addr}");
-            if let Err(e) = self.start_monitoring_tasks(monitoring_addr) {
-                error!("Failed to initialize monitoring tasks: {e}");
-                return Err(BootstrapError::from((e, self)));
-            }
+        if self.translator.config.monitoring_address().is_some() {
+            self.start_monitoring_tasks();
         }
 
         self.start_upstream_probe();
+        self.mining_run.report_ready();
 
         Ok(TranslatorRuntime {
             tproxy_mode: self.tproxy_mode,
+            mining_run: self.mining_run,
             fallback_coordinator: self.fallback_coordinator,
-            task_manager: self.task_manager,
             translator: self.translator,
             upstreams: self.upstreams,
             protocol_reconnect: self.protocol_reconnect,
@@ -598,17 +495,14 @@ impl TranslatorRuntime<UpstreamReady> {
     // Probes the upstreams ranked above the active one and switches to the first that answers
     // through this generation's fallback.
     fn start_upstream_probe(&self) {
-        let cancellation_token = self.translator.cancellation_token.clone();
-        let task_manager = self.task_manager.clone();
+        let mining_run = self.mining_run.clone();
         let required_extensions = self.translator.config.required_extensions.clone();
 
         self.upstreams.start_probe(
-            &self.task_manager,
-            self.translator.cancellation_token.clone(),
+            &self.mining_run,
             &self.fallback_coordinator,
             move |upstream, fallback_coordinator| {
-                let cancellation_token = cancellation_token.clone();
-                let task_manager = task_manager.clone();
+                let mining_run = mining_run.clone();
                 let required_extensions = required_extensions.clone();
                 async move {
                     // Channels connected to nothing: a probed upstream is never started.
@@ -616,9 +510,8 @@ impl TranslatorRuntime<UpstreamReady> {
                         &upstream,
                         unbounded().0,
                         unbounded().1,
-                        cancellation_token,
+                        &mining_run,
                         fallback_coordinator,
-                        task_manager,
                         required_extensions,
                         SharedLock::new(ProtocolReconnect::default()),
                     )
@@ -632,54 +525,22 @@ impl TranslatorRuntime<UpstreamReady> {
         );
     }
 
+    // Hands the components to the monitoring server and starts the miner telemetry loop, which ends
+    // with them.
     #[cfg(feature = "monitoring")]
-    fn start_monitoring_tasks(&self, monitoring_addr: SocketAddr) -> Result<(), TproxyErrorKind> {
-        let refresh_interval = Duration::from_secs(
-            self.translator
-                .config
-                .monitoring_cache_refresh_secs()
-                .unwrap_or(15),
-        );
+    fn start_monitoring_tasks(&self) {
+        let _ = self
+            .translator
+            .monitoring_channel_manager
+            .set(Some(self.state.channel_manager.clone()));
+        let _ = self
+            .translator
+            .monitoring_sv1_server
+            .set(Some(self.state.sv1_server.clone()));
 
-        let monitoring_server = stratum_apps::monitoring::MonitoringServer::new(
-            monitoring_addr,
-            Some(self.state.channel_manager.clone()),
-            None,
-            refresh_interval,
-        )
-        .map_err(|e| {
-            TproxyErrorKind::General(format!("failed to initialize monitoring server: {e}"))
-        })?
-        .with_sv1_monitoring(self.state.sv1_server.clone())
-        .map_err(|e| TproxyErrorKind::General(format!("failed to add SV1 monitoring: {e}")))?;
-
-        let cancellation_token_clone = self.translator.cancellation_token.clone();
-        let fallback_coordinator_token = self.fallback_coordinator.token();
-        let shutdown_signal = async move {
-            tokio::select! {
-                _ = cancellation_token_clone.cancelled() => {
-                    info!("Monitoring server: received shutdown signal.");
-                }
-                _ = fallback_coordinator_token.cancelled() => {
-                    info!("Monitoring server: fallback triggered.");
-                }
-            }
-        };
-
-        self.task_manager.spawn(self.fallback_coordinator.track({
-            let cancellation_token = self.translator.cancellation_token.clone();
-            async move {
-                if let Err(e) = monitoring_server.run(shutdown_signal).await {
-                    error!("Monitoring server error: {:?}", e);
-                    cancellation_token.cancel();
-                }
-
-                info!("Monitoring server task exited");
-            }
-        }));
-
-        self.task_manager.spawn(self.fallback_coordinator.track({
-            let cancellation_token = self.translator.cancellation_token.clone();
+        self.mining_run.spawn(self.fallback_coordinator.track({
+            let refresh_interval = self.translator.monitoring_refresh_interval();
+            let cancellation_token = self.mining_run.token();
             let fallback_token = self.fallback_coordinator.token();
             let sv1_server = self.state.sv1_server.clone();
             async move {
@@ -690,26 +551,25 @@ impl TranslatorRuntime<UpstreamReady> {
                 info!("SV1 miner telemetry task exited");
             }
         }));
-
-        Ok(())
     }
 }
 
-pub(super) enum RuntimeEvent {
-    Shutdown,
+// Why the runtime leaves an upstream.
+enum UpstreamLeft {
+    /// A component asked for fallback.
     Fallback,
     /// The upstream asked tProxy to reconnect.
     Reconnect(ReconnectRequest),
 }
 
 impl TranslatorRuntime<Running> {
-    pub(super) async fn wait(&self) -> RuntimeEvent {
+    // Resolves once the current upstream is to be left, or to `None` once the run is stopped.
+    async fn wait(&self) -> Option<UpstreamLeft> {
         let fallback_token = self.fallback_coordinator.token();
-        let cancellation_token = self.translator.cancellation_token.clone();
 
         tokio::select! {
             biased;
-            _ = cancellation_token.cancelled() => RuntimeEvent::Shutdown,
+            _ = self.mining_run.cancelled() => None,
             _ = fallback_token.cancelled() => {
                 // Taken as soon as the teardown starts. A request the upstream recorded after
                 // another component started it, before this point, is followed too: it can only
@@ -719,19 +579,32 @@ impl TranslatorRuntime<Running> {
                     .protocol_reconnect
                     .with(|protocol_reconnect| protocol_reconnect.take(Instant::now()))
                 {
-                    Ok(Some(request)) => RuntimeEvent::Reconnect(request),
+                    Ok(Some(request)) => Some(UpstreamLeft::Reconnect(request)),
                     _ => {
                         self.upstreams.disconnected();
-                        RuntimeEvent::Fallback
+                        Some(UpstreamLeft::Fallback)
                     }
                 }
             }
         }
     }
 
-    pub(super) async fn cleanup_for_fallback(self) -> TranslatorRuntime<Sv1ServerReady> {
+    // Leaves the current upstream, and returns the runtime ready to connect to another one. A
+    // component that does not stop in time ends the run, which aborts it.
+    async fn cleanup_for_fallback(
+        self,
+    ) -> Result<TranslatorRuntime<Sv1ServerReady>, TproxyErrorKind> {
         info!("Preparing fallback");
-        self.fallback_coordinator.trigger_fallback_and_wait().await;
+        self.mining_run.report_starting();
+        self.translator.clear_monitoring_sources();
+
+        let timeout = Duration::from_secs(GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS);
+        tokio::time::timeout(
+            timeout,
+            self.fallback_coordinator.trigger_fallback_and_wait(),
+        )
+        .await
+        .map_err(|_| TproxyErrorKind::Timeout)?;
         info!("All components finished fallback cleanup");
         // `wait` already took the request that caused this teardown. One recorded while it was
         // under way, after another component triggered it, is dropped rather than followed later.
@@ -739,20 +612,16 @@ impl TranslatorRuntime<Running> {
             .protocol_reconnect
             .with(|protocol_reconnect| protocol_reconnect.discard());
 
-        let fresh_fallback_coordinator = FallbackCoordinator::new();
-
-        TranslatorRuntime {
+        Ok(TranslatorRuntime {
             tproxy_mode: self.tproxy_mode,
-            fallback_coordinator: fresh_fallback_coordinator,
-            task_manager: self.task_manager,
+            mining_run: self.mining_run,
+            fallback_coordinator: FallbackCoordinator::new(),
             translator: self.translator,
             upstreams: self.upstreams,
             protocol_reconnect: self.protocol_reconnect,
             listen_addr: self.listen_addr,
             state: Init,
         }
-        .bootstrap_io()
-        .bootstrap_channel_manager()
-        .bootstrap_sv1_server()
+        .bootstrap_components())
     }
 }

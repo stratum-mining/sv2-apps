@@ -3,10 +3,11 @@
 //! These types are for monitoring **Sv2 clients** (downstream connections).
 //! Each client can have multiple channels opened with the app.
 
+use crate::sync::SharedLock;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 #[cfg(feature = "asic-rs-telemetry")]
 use std::net::IpAddr;
+use std::{collections::HashMap, sync::Arc};
 use utoipa::ToSchema;
 
 #[cfg(feature = "asic-rs-telemetry")]
@@ -226,6 +227,15 @@ pub trait Sv2ClientsMonitoring: Send + Sync {
             standard_channels: standard,
             total_hashrate: clients.iter().map(|c| c.total_hashrate()).sum(),
         }
+    }
+}
+
+// An application that outlives its components hands the monitoring server this in place of one of
+// them, and puts the current one in it. While there is none it reports no clients.
+impl<S: Sv2ClientsMonitoring> Sv2ClientsMonitoring for SharedLock<Option<Arc<S>>> {
+    fn get_sv2_clients(&self) -> Vec<Sv2ClientInfo> {
+        let source = self.get().ok().flatten();
+        source.map(|s| s.get_sv2_clients()).unwrap_or_default()
     }
 }
 

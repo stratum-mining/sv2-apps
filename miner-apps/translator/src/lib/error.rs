@@ -29,7 +29,7 @@ use stratum_apps::{
         sv1_api::{self, SetDifficulty},
     },
     utils::types::{
-        CanDisconnect, CanFallback, CanShutdown, ChannelId, DownstreamId, ExtensionType,
+        CanDisconnect, CanFallback, CanStopMining, ChannelId, DownstreamId, ExtensionType,
         MessageType,
     },
 };
@@ -66,13 +66,10 @@ pub enum Action {
     /// Reconnect to the endpoint carried by [`TproxyErrorKind::ReconnectRequested`], which the
     /// upstream asked for.
     Reconnect,
-    Shutdown,
-}
-
-impl Action {
-    pub fn is_shutdown(self) -> bool {
-        matches!(self, Self::Shutdown)
-    }
+    /// Stop every component of the current mining run. The runtime then leaves the upstream and
+    /// starts the next run, so this ends mining on the current upstream connection and not the
+    /// translator.
+    StopMining,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,10 +92,10 @@ pub trait CanReconnect {}
 
 impl CanReconnect for Upstream {}
 
-impl CanShutdown for ChannelManager {}
-impl CanShutdown for Sv1Server {}
-impl CanShutdown for Downstream {}
-impl CanShutdown for Upstream {}
+impl CanStopMining for ChannelManager {}
+impl CanStopMining for Sv1Server {}
+impl CanStopMining for Downstream {}
+impl CanStopMining for Upstream {}
 
 impl<O> TproxyError<O> {
     pub fn log<E: Into<TproxyErrorKind>>(kind: E) -> Self {
@@ -151,12 +148,12 @@ where
 
 impl<O> TproxyError<O>
 where
-    O: CanShutdown,
+    O: CanStopMining,
 {
-    pub fn shutdown<E: Into<TproxyErrorKind>>(kind: E) -> Self {
+    pub fn stop_mining<E: Into<TproxyErrorKind>>(kind: E) -> Self {
         Self {
             kind: kind.into(),
-            action: Action::Shutdown,
+            action: Action::StopMining,
             _owner: PhantomData,
         }
     }

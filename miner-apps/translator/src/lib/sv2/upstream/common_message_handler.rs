@@ -102,7 +102,8 @@ mod tests {
         time::{Duration, Instant},
     };
     use stratum_apps::{
-        key_utils::Secp256k1PublicKey, stratum_core::binary_sv2::Str0255Owned, sync::SharedLock,
+        key_utils::Secp256k1PublicKey, mining_run::MiningRun,
+        stratum_core::binary_sv2::Str0255Owned, sync::SharedLock, task_manager::TaskManager,
     };
     use tokio_util::sync::CancellationToken;
 
@@ -115,6 +116,7 @@ mod tests {
             )
             .unwrap(),
             user_identity: "miner".to_string(),
+            payout_mode: None,
         }
     }
 
@@ -263,7 +265,7 @@ mod tests {
     #[test]
     fn a_reconnect_hands_the_endpoint_to_the_runtime_and_ends_the_upstream() {
         let upstream = upstream();
-        let cancellation_token = CancellationToken::new();
+        let mining_run = MiningRun::new(&TaskManager::default());
         let fallback_token = CancellationToken::new();
         let mut requested = upstream_entry();
         requested.host = "other.example".to_string();
@@ -271,13 +273,13 @@ mod tests {
         let control = upstream.handle_error_action(
             "test",
             &TproxyError::reconnect(ReconnectRequest::Redirect(requested)),
-            &cancellation_token,
+            &mining_run,
             &fallback_token,
         );
 
         assert_eq!(control, LoopControl::Break);
         assert!(fallback_token.is_cancelled());
-        assert!(!cancellation_token.is_cancelled());
+        assert!(!mining_run.is_cancelled());
         assert_eq!(
             upstream
                 .protocol_reconnect
@@ -318,13 +320,13 @@ mod tests {
     #[test]
     fn a_reconnect_within_the_interval_is_ignored_and_keeps_the_upstream() {
         let upstream = upstream();
-        let cancellation_token = CancellationToken::new();
+        let mining_run = MiningRun::new(&TaskManager::default());
         let first_fallback_token = CancellationToken::new();
         assert_eq!(
             upstream.handle_error_action(
                 "test",
                 &TproxyError::reconnect(redirect()),
-                &cancellation_token,
+                &mining_run,
                 &first_fallback_token,
             ),
             LoopControl::Break
@@ -340,7 +342,7 @@ mod tests {
             upstream.handle_error_action(
                 "test",
                 &TproxyError::reconnect(redirect()),
-                &cancellation_token,
+                &mining_run,
                 &second_fallback_token,
             ),
             LoopControl::Continue
