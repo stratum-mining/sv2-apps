@@ -31,7 +31,7 @@ Prints a profiling summary when the application shuts down.
 ```bash
 # Example with Pool
 cd pool-apps/pool
-cargo run --release --features hotpath -- -c config-examples/testnet4/pool-config-hosted-sv2-tp-example.toml
+cargo run --release --features hotpath -- -c config-examples/mainnet/pool-config-hosted-sv2-tp-example.toml
 # ... run workload ...
 # Press Ctrl+C to stop and view report
 ```
@@ -54,7 +54,7 @@ hotpath console
 ```bash
 # Example with Pool
 cd pool-apps/pool
-cargo run --release --features hotpath -- -c config-examples/testnet4/pool-config-hosted-sv2-tp-example.toml
+cargo run --release --features hotpath -- -c config-examples/mainnet/pool-config-hosted-sv2-tp-example.toml
 ```
 
 The TUI will show real-time performance metrics as your application runs.
