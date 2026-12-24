@@ -49,6 +49,34 @@ impl ChannelManager {
         Ok(None)
     }
 
+    /// Gives every group the full extranonce size of its channels, once they all share one.
+    ///
+    /// The mining server sends each channel of a group its own `SetExtranoncePrefix`, so their
+    /// sizes can differ for a while. Until they agree, a group keeps the size it has. They can
+    /// come to agree when a channel takes a new prefix, closes or is moved to another group, so
+    /// this runs after each of those.
+    fn sync_group_extranonce_sizes(&mut self) -> Result<(), CpuMinerSv2Error> {
+        let mut agreed_sizes = Vec::new();
+        for (group_channel_id, group) in &self.group_channels {
+            let mut sizes = Vec::new();
+            for channel_id in group.get_channel_ids() {
+                sizes.push(self.full_extranonce_size(*channel_id)?);
+            }
+            if let Some(Some(size)) = sizes.first().copied()
+                && group.get_full_extranonce_size() != Some(size)
+                && sizes.iter().all(|other| *other == Some(size))
+            {
+                agreed_sizes.push((*group_channel_id, size));
+            }
+        }
+        for (group_channel_id, size) in agreed_sizes {
+            if let Some(group) = self.group_channels.get_mut(&group_channel_id) {
+                group.set_full_extranonce_size(size);
+            }
+        }
+        Ok(())
+    }
+
     /// Records a newly opened channel as a member of its group, creating the group on first use.
     ///
     /// Returns `true` when the channel is now a member and opening it may proceed. Returns
@@ -285,7 +313,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         }
         self.group_channels.retain(|_, group| !group.is_empty());
 
-        Ok(())
+        self.sync_group_extranonce_sizes()
     }
 
     async fn handle_set_extranonce_prefix(
@@ -375,7 +403,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
             );
         }
 
-        Ok(())
+        self.sync_group_extranonce_sizes()
     }
 
     async fn handle_submit_shares_success(
@@ -782,7 +810,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         }
         self.group_channels.retain(|_, group| !group.is_empty());
 
-        Ok(())
+        self.sync_group_extranonce_sizes()
     }
 }
 
@@ -1092,6 +1120,119 @@ mod tests {
             .collect();
         group_members.sort_unstable();
         assert_eq!(group_members, vec![2, 3]);
+    }
+
+    // A prefix of another length changes a channel's full extranonce size. Its group follows
+    // once every channel in it has the new size, and then admits channels of that size.
+    #[tokio::test]
+    async fn group_takes_the_full_extranonce_size_a_new_prefix_leaves_its_channels() {
+        let (mut handler, _receiver) = handler_with_two_groups().await;
+        let shorter_prefix = |channel_id| SetExtranoncePrefixOwned {
+            channel_id,
+            extranonce_prefix: vec![0_u8; 16].try_into().unwrap(),
+        };
+        let joins_with_shorter_prefix = |channel_id| OpenStandardMiningChannelSuccessOwned {
+            extranonce_prefix: vec![0_u8; 16].try_into().unwrap(),
+            ..open_standard_success(channel_id, 1)
+        };
+
+        // channel 2 changes while channel 3 has not: group 1 keeps the size they joined with
+        handler
+            .handle_set_extranonce_prefix(None, shorter_prefix(2), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            handler.group_channels[&1].get_full_extranonce_size(),
+            Some(32)
+        );
+        handler
+            .handle_open_standard_mining_channel_success(None, joins_with_shorter_prefix(6), None)
+            .await
+            .unwrap();
+        assert!(!handler.standard_channels.contains_key(&6));
+
+        // channel 3 changes too: group 1 takes the size they now share
+        handler
+            .handle_set_extranonce_prefix(None, shorter_prefix(3), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            handler.group_channels[&1].get_full_extranonce_size(),
+            Some(16)
+        );
+        handler
+            .handle_open_standard_mining_channel_success(None, joins_with_shorter_prefix(6), None)
+            .await
+            .unwrap();
+        assert!(handler.group_channels[&1].has_channel_id(6));
+    }
+
+    // The channels left in a group can come to share one size when another one closes.
+    #[tokio::test]
+    async fn group_takes_the_full_extranonce_size_its_remaining_channels_share() {
+        let (mut handler, _receiver) = handler_with_two_groups().await;
+        handler
+            .handle_set_extranonce_prefix(
+                None,
+                SetExtranoncePrefixOwned {
+                    channel_id: 2,
+                    extranonce_prefix: vec![0_u8; 16].try_into().unwrap(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        handler
+            .handle_close_channel(
+                None,
+                CloseChannelOwned {
+                    channel_id: 3,
+                    reason_code: "test".to_string().try_into().unwrap(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            handler.group_channels[&1].get_full_extranonce_size(),
+            Some(16)
+        );
+    }
+
+    // The same when the channel that had not changed is moved to another group.
+    #[tokio::test]
+    async fn group_takes_the_full_extranonce_size_shared_once_a_channel_is_moved_out() {
+        let (mut handler, _receiver) = handler_with_two_groups().await;
+        handler
+            .handle_set_extranonce_prefix(
+                None,
+                SetExtranoncePrefixOwned {
+                    channel_id: 2,
+                    extranonce_prefix: vec![0_u8; 16].try_into().unwrap(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        handler
+            .handle_set_group_channel(
+                None,
+                SetGroupChannelOwned {
+                    group_channel_id: 4,
+                    channel_ids: vec![3, 5].try_into().unwrap(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            handler.group_channels[&1].get_full_extranonce_size(),
+            Some(16)
+        );
     }
 
     // group and channel ids share one namespace per connection (spec 5.2.3)
