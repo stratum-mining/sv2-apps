@@ -16,6 +16,7 @@ exclude = ["resources/high_diff_chain.tar.gz"]
 
 [dependencies]
 stratum-apps = { version = "0.10.0", path = "../stratum-apps", features = ["network", "config", "payout", "bitcoin-core-sv2"] }
+cpu_miner_sv2 = { version = "0.1.0", path = "../miner-apps/cpu-miner" }
 jd_client_sv2 = { version = "0.8.0", path = "../miner-apps/jd-client" }
 pool_sv2 = { version = "0.9.0", path = "../pool-apps/pool" }
 translator_sv2 = { version = "0.8.0", path = "../miner-apps/translator" }

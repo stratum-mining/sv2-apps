@@ -1,4 +1,5 @@
 use crate::{sniffer::*, sv1_minerd::MinerdProcess, template_provider::*};
+use cpu_miner_sv2::config::CpuMinerSv2Config;
 use interceptor::InterceptAction;
 use jd_client_sv2::{JobDeclaratorClient, config::ConfigJDCMode};
 use once_cell::sync::OnceCell;
@@ -611,6 +612,24 @@ pub async fn start_minerd(
             .await
             .expect("Failed to start minerd process");
     (process, local_addr)
+}
+
+/// The configuration of an Sv2 CPU miner that connects to `upstream`, opens one standard channel on
+/// a `REQUIRES_STANDARD_JOBS` connection and stops hashing after its first share.
+pub fn cpu_miner_sv2_config(upstream: SocketAddr) -> CpuMinerSv2Config {
+    CpuMinerSv2Config {
+        server_addr: upstream.to_string(),
+        auth_pk: TEST_AUTHORITY_PUBLIC_KEY.parse().unwrap(),
+        n_extended_channels: 0,
+        n_standard_channels: 1,
+        requires_standard_jobs: true,
+        user_identity: "test".to_string(),
+        device_id: "test".to_string(),
+        single_submit: true,
+        cpu_usage_percent: 100,
+        nominal_hashrate_multiplier: 1.0,
+        log_file: None,
+    }
 }
 
 pub fn start_mining_device_sv2(

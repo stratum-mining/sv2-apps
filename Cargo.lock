@@ -2907,6 +2907,7 @@ dependencies = [
  "async-channel 1.9.0",
  "clap",
  "corepc-node",
+ "cpu_miner_sv2",
  "criterion",
  "half",
  "hex",
