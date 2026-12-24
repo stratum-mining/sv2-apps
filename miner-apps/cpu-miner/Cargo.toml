@@ -21,7 +21,7 @@ name = "cpu_miner_sv2"
 path = "src/main.rs"
 
 [dependencies]
-stratum-apps = { version = "0.10.0", path = "../../stratum-apps", features = ["network", "config"] }
+stratum-apps = { version = "0.11.0", path = "../../stratum-apps", features = ["network", "config"] }
 async-channel = "1.5.1"
 serde = { version = "1.0.89", default-features = false, features = ["derive", "alloc"] }
 tokio = { version = "1.44.1", features = ["full"] }

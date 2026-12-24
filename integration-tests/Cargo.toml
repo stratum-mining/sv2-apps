@@ -15,11 +15,11 @@ keywords = ["stratum", "mining", "bitcoin", "protocol"]
 exclude = ["resources/high_diff_chain.tar.gz"]
 
 [dependencies]
-stratum-apps = { version = "0.10.0", path = "../stratum-apps", features = ["network", "config", "payout", "bitcoin-core-sv2"] }
+stratum-apps = { version = "0.11.0", path = "../stratum-apps", features = ["network", "config", "payout", "bitcoin-core-sv2"] }
 cpu_miner_sv2 = { version = "0.1.0", path = "../miner-apps/cpu-miner" }
-jd_client_sv2 = { version = "0.8.0", path = "../miner-apps/jd-client" }
-pool_sv2 = { version = "0.9.0", path = "../pool-apps/pool" }
-translator_sv2 = { version = "0.8.0", path = "../miner-apps/translator" }
+jd_client_sv2 = { version = "0.9.0", path = "../miner-apps/jd-client" }
+pool_sv2 = { version = "0.10.0", path = "../pool-apps/pool" }
+translator_sv2 = { version = "0.9.0", path = "../miner-apps/translator" }
 async-channel = { version = "1.5.1", default-features = false }
 corepc-node = { version = "0.7.0", default-features = false, features = ["28_0"] }
 minreq = { version = "2.12.0", default-features = false, features = ["https"] }
