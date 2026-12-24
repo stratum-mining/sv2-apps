@@ -422,7 +422,7 @@ mod tests {
     #[test]
     fn reserved_rollable_extranonce_size_must_fit_an_extranonce() {
         let example =
-            include_str!("../../config-examples/testnet4/jdc-config-local-infra-example.toml");
+            include_str!("../../config-examples/signet/jdc-config-local-infra-example.toml");
         let load = |size: u8| {
             toml::from_str::<JobDeclaratorClientConfig>(&format!(
                 "reserved_downstream_rollable_extranonce_size = {size}\n{example}"
