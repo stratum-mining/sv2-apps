@@ -629,7 +629,7 @@ mod tests {
     #[test]
     fn downstream_extranonce2_size_must_fit_an_extranonce() {
         let example =
-            include_str!("../../config-examples/testnet4/tproxy-config-local-pool-example.toml");
+            include_str!("../../config-examples/signet/tproxy-config-local-pool-example.toml");
         let configured = "downstream_extranonce2_size = 4";
         assert!(example.contains(configured));
         let load = |size: u16| {
