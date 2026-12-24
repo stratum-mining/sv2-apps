@@ -42,6 +42,14 @@ pub struct ExtendedChannelMiner {
     cpu_usage_percent: u64,
 }
 
+// The mining task holds its own handles to the channel and to the connection, so it would keep
+// submitting shares after the channel is closed unless it is cancelled here.
+impl Drop for ExtendedChannelMiner {
+    fn drop(&mut self) {
+        self.miner_cancellation_token.cancel();
+    }
+}
+
 impl ExtendedChannelMiner {
     pub fn new(
         extended_channel: ExtendedChannel,
@@ -543,5 +551,17 @@ mod tests {
             miner.full_extranonce_size(),
             Err(CpuMinerSv2Error::PoisonLock)
         ));
+    }
+
+    // A miner goes away when its channel does, for example because the mining server closed it,
+    // and its mining task must go with it.
+    #[tokio::test]
+    async fn dropping_the_miner_cancels_its_mining_task() {
+        let (miner, _receiver) = miner_with_active_job(Target::from_le_bytes([0xff; 32]));
+        let mining_task_token = miner.miner_cancellation_token.clone();
+
+        drop(miner);
+
+        assert!(mining_task_token.is_cancelled());
     }
 }
