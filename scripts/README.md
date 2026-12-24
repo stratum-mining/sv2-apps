@@ -9,7 +9,7 @@ This directory contains utility scripts for building, testing, and publishing th
 #### `publish.sh`
 **Main publishing script for this repository**
 - Publishes Pool Apps: `pool_sv2` and `jd_server_sv2` crates to crates.io
-- Publishes Miner Apps: `jd_client_sv2` and `translator_sv2` crates to crates.io
+- Publishes Miner Apps: `jd_client_sv2`, `translator_sv2` and `cpu_miner_sv2` crates to crates.io
 - Includes safety checks and confirmations
 - Interactive confirmation before publishing
 
@@ -143,6 +143,7 @@ every SV2 application:
 **Miner Applications (`miner-apps/`):**
 - **`jd-client/`** - Job Declarator Client implementation (`jd_client_sv2` crate)
 - **`translator/`** - SV1 to SV2 Translator implementation (`translator_sv2` crate)
+- **`cpu-miner/`** - SV2 CPU Miner for testing mining servers (`cpu_miner_sv2` crate)
 
 **Shared libraries:**
 - **`stratum-apps/`** - Application-level helpers shared by the roles (`stratum-apps` crate)

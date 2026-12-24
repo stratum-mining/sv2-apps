@@ -70,6 +70,7 @@ publish_crate "pool-apps/jd-server" "jd_server" "$@"
 echo "📦 Publishing Miner Applications..."
 publish_crate "miner-apps/jd-client" "jd_client" "$@"
 publish_crate "miner-apps/translator" "translator_sv2" "$@"
+publish_crate "miner-apps/cpu-miner" "cpu_miner_sv2" "$@"
 
 # Publish Test Utils
 echo "📦 Publishing Test Utilities..."

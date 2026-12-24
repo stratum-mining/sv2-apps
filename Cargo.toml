@@ -8,6 +8,7 @@ members = [
     "pool-apps/jd-server",
     "miner-apps/jd-client",
     "miner-apps/translator",
+    "miner-apps/cpu-miner",
     "integration-tests",
 ]
 
@@ -21,4 +22,5 @@ default-members = [
     "pool-apps/jd-server",
     "miner-apps/jd-client",
     "miner-apps/translator",
+    "miner-apps/cpu-miner",
 ]

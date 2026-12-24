@@ -41,6 +41,6 @@ jobs:
       # Checking each app alone verifies it declares every feature it relies on.
       - name: Check each app with only its own features
         run: |
-          for app in pool_sv2 jd_server_sv2 jd_client_sv2 translator_sv2; do
+          for app in pool_sv2 jd_server_sv2 jd_client_sv2 translator_sv2 cpu_miner_sv2; do
             cargo check -p "$app" --locked
           done
