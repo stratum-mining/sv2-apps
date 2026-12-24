@@ -219,25 +219,28 @@ async fn mine_job(
         }
     }
 
-    let Ok((channel_id, active_job, channel_target, nbits, prevhash, extranonce_size)) =
-        extended_channel.read(|channel| {
-            let chain_tip = channel
-                .get_chain_tip()
-                .expect("channel must have chain tip");
-            (
-                channel.get_channel_id(),
-                channel
-                    .get_active_job()
-                    .expect("channel must have active job")
-                    .clone(),
-                *channel.get_target(),
-                chain_tip.nbits(),
-                u256_to_block_hash(chain_tip.prev_hash()),
-                channel.get_rollable_extranonce_size() as usize,
-            )
-        })
-    else {
+    let Ok(mining_context) = extended_channel.read(|channel| {
+        // a mining server can activate a job before it sent any SetNewPrevHash
+        let chain_tip = channel.get_chain_tip()?;
+        Some((
+            channel.get_channel_id(),
+            channel
+                .get_active_job()
+                .expect("channel must have active job")
+                .clone(),
+            *channel.get_target(),
+            chain_tip.nbits(),
+            u256_to_block_hash(chain_tip.prev_hash()),
+            channel.get_rollable_extranonce_size() as usize,
+        ))
+    }) else {
         error!("Channel lock poisoned, stopping the miner task");
+        return;
+    };
+    let Some((channel_id, active_job, channel_target, nbits, prevhash, extranonce_size)) =
+        mining_context
+    else {
+        error!("No chain tip to mine the active job on, stopping the miner task");
         return;
     };
 
@@ -276,13 +279,17 @@ async fn mine_job(
     // merkle root calculation would introduce overhead
     let extranonce = vec![0; extranonce_size];
     let full_extranonce = [active_job.extranonce_prefix.clone(), extranonce.clone()].concat();
-    let merkle_root: [u8; 32] = merkle_root_from_path(
+    let Some(merkle_root) = merkle_root_from_path(
         active_job.job_message.coinbase_tx_prefix.as_bytes(),
         active_job.job_message.coinbase_tx_suffix.as_bytes(),
         &full_extranonce,
         active_job.job_message.merkle_path.as_slice(),
-    )
-    .expect("merkle root must be valid");
+    ) else {
+        error!(
+            "Job {job_id} of channel {channel_id} has no valid coinbase transaction, stopping the miner task"
+        );
+        return;
+    };
 
     loop {
         tokio::select! {
@@ -419,12 +426,8 @@ mod tests {
         249, 0, 0, 0, 0,
     ];
 
-    /// A miner whose job 1 is active under `channel_target`, with the mining task spawned but
-    /// not yet started: a current-thread runtime only runs it once the test awaits.
-    fn miner_with_active_job(
-        channel_target: Target,
-    ) -> (ExtendedChannelMiner, async_channel::Receiver<OutboundFrame>) {
-        let channel = ExtendedChannel::new(
+    fn channel(channel_target: Target) -> ExtendedChannel {
+        ExtendedChannel::new(
             1,
             "user".to_string(),
             ExtranoncePrefix::from_wire(vec![0; 28]).unwrap(),
@@ -434,10 +437,17 @@ mod tests {
             4,
             None,
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    /// A miner whose job 1 is active under `channel_target`, with the mining task spawned but
+    /// not yet started: a current-thread runtime only runs it once the test awaits.
+    fn miner_with_active_job(
+        channel_target: Target,
+    ) -> (ExtendedChannelMiner, async_channel::Receiver<OutboundFrame>) {
         let (upstream_sender, receiver) = async_channel::unbounded();
         let mut miner = ExtendedChannelMiner::new(
-            channel,
+            channel(channel_target),
             100,
             false,
             upstream_sender,
@@ -563,5 +573,94 @@ mod tests {
         drop(miner);
 
         assert!(mining_task_token.is_cancelled());
+    }
+
+    // A mining server can send an already active job before any SetNewPrevHash. There is nothing
+    // to hash yet, so the mining task ends without submitting anything.
+    #[tokio::test]
+    async fn an_active_job_without_a_chain_tip_ends_the_mining_task() {
+        let (upstream_sender, receiver) = async_channel::unbounded();
+        let mut miner = ExtendedChannelMiner::new(
+            channel(Target::from_le_bytes([0xff; 32])),
+            100,
+            false,
+            upstream_sender.clone(),
+            CancellationToken::new(),
+        );
+        miner
+            .on_new_extended_mining_job(NewExtendedMiningJobOwned {
+                channel_id: 1,
+                job_id: 1,
+                ntime_start: Sv2OptionOwned::new(Some(1745596970)),
+                version: 536870912,
+                version_rolling_allowed: true,
+                merkle_path: vec![].try_into().unwrap(),
+                coinbase_tx_prefix: COINBASE_TX_PREFIX.to_vec().try_into().unwrap(),
+                coinbase_tx_suffix: COINBASE_TX_SUFFIX.to_vec().try_into().unwrap(),
+            })
+            .unwrap();
+
+        mine_job(
+            miner.extended_channel.clone(),
+            upstream_sender,
+            CancellationToken::new(),
+            CancellationToken::new(),
+            None,
+            100,
+        )
+        .await;
+
+        assert!(receiver.is_empty());
+    }
+
+    // The channel does not check that a job's coinbase parses, so a mining server can activate a
+    // job no merkle root can be computed for. The mining task ends without submitting anything.
+    #[tokio::test]
+    async fn a_job_without_a_valid_merkle_root_ends_the_mining_task() {
+        let (upstream_sender, receiver) = async_channel::unbounded();
+        let mut miner = ExtendedChannelMiner::new(
+            channel(Target::from_le_bytes([0xff; 32])),
+            100,
+            false,
+            upstream_sender.clone(),
+            CancellationToken::new(),
+        );
+        miner
+            .on_new_extended_mining_job(NewExtendedMiningJobOwned {
+                channel_id: 1,
+                job_id: 1,
+                ntime_start: Sv2OptionOwned::new(None),
+                version: 536870912,
+                version_rolling_allowed: true,
+                merkle_path: vec![].try_into().unwrap(),
+                coinbase_tx_prefix: vec![0; 8].try_into().unwrap(),
+                coinbase_tx_suffix: vec![0; 8].try_into().unwrap(),
+            })
+            .unwrap();
+        miner
+            .on_set_new_prev_hash(SetNewPrevHashOwned {
+                channel_id: 1,
+                job_id: 1,
+                prev_hash: [0u8; 32].into(),
+                nbits: 453040064,
+                ntime_start: 1745596970,
+            })
+            .unwrap();
+
+        timeout(
+            Duration::from_secs(5),
+            mine_job(
+                miner.extended_channel.clone(),
+                upstream_sender,
+                CancellationToken::new(),
+                CancellationToken::new(),
+                None,
+                100,
+            ),
+        )
+        .await
+        .expect("the mining task must end");
+
+        assert!(receiver.is_empty());
     }
 }

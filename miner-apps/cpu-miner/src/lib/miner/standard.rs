@@ -263,24 +263,25 @@ async fn mine_job(
         }
     }
 
-    let Ok((channel_id, active_job, channel_target, nbits, prevhash)) =
-        standard_channel.read(|channel| {
-            let chain_tip = channel
-                .get_chain_tip()
-                .expect("channel must have chain tip");
-            (
-                channel.get_channel_id(),
-                channel
-                    .get_active_job()
-                    .expect("channel must have active job")
-                    .clone(),
-                *channel.get_target(),
-                chain_tip.nbits(),
-                u256_to_block_hash(chain_tip.prev_hash()),
-            )
-        })
-    else {
+    let Ok(mining_context) = standard_channel.read(|channel| {
+        // a mining server can activate a job before it sent any SetNewPrevHash
+        let chain_tip = channel.get_chain_tip()?;
+        Some((
+            channel.get_channel_id(),
+            channel
+                .get_active_job()
+                .expect("channel must have active job")
+                .clone(),
+            *channel.get_target(),
+            chain_tip.nbits(),
+            u256_to_block_hash(chain_tip.prev_hash()),
+        ))
+    }) else {
         error!("Channel lock poisoned, stopping the miner task");
+        return;
+    };
+    let Some((channel_id, active_job, channel_target, nbits, prevhash)) = mining_context else {
+        error!("No chain tip to mine the active job on, stopping the miner task");
         return;
     };
 
@@ -622,5 +623,40 @@ mod tests {
         drop(miner);
 
         assert!(mining_task_token.is_cancelled());
+    }
+
+    // A mining server can send an already active job before any SetNewPrevHash. There is nothing
+    // to hash yet, so the mining task ends without submitting anything.
+    #[tokio::test]
+    async fn an_active_job_without_a_chain_tip_ends_the_mining_task() {
+        let (upstream_sender, receiver) = async_channel::unbounded();
+        let mut miner = StandardChannelMiner::new(
+            channel(Target::from_le_bytes([0xff; 32])),
+            100,
+            false,
+            upstream_sender.clone(),
+            CancellationToken::new(),
+        );
+        miner
+            .on_new_mining_job(NewMiningJobOwned {
+                channel_id: 1,
+                job_id: 1,
+                ntime_start: Sv2OptionOwned::new(Some(1745596970)),
+                version: 536870912,
+                merkle_root: [0u8; 32].into(),
+            })
+            .unwrap();
+
+        mine_job(
+            miner.standard_channel.clone(),
+            upstream_sender,
+            CancellationToken::new(),
+            CancellationToken::new(),
+            None,
+            100,
+        )
+        .await;
+
+        assert!(receiver.is_empty());
     }
 }
