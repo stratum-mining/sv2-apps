@@ -207,16 +207,16 @@ async fn ntime_start_value_assertion_in_new_extended_mining_job() {
     shutdown_all!(translator, pool);
 }
 
-// This test starts a Pool, a Sniffer, and a Sv2 Mining Device.  It then checks if the Pool receives
-// a share from the Sv2 Mining Device.  While also checking all the messages exchanged between the
-// Pool and the Mining Device in between.
+// This test starts a Pool, a Sniffer, and an Sv2 CPU miner.  It then checks if the Pool receives
+// a share from the Sv2 CPU miner.  While also checking all the messages exchanged between the
+// Pool and the Sv2 CPU miner in between.
 #[tokio::test]
 async fn pool_standard_channel_receives_share() {
     start_tracing();
     let (_tp, tp_addr) = start_template_provider(None, DifficultyLevel::Low);
     let (pool, pool_addr, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false, 1).await;
     let (sniffer, sniffer_addr) = start_sniffer("A", pool_addr, false, vec![], None);
-    start_mining_device_sv2(sniffer_addr, None, None, 1, None, true);
+    start_cpu_miner_sv2(cpu_miner_sv2_config(sniffer_addr)).await;
     sniffer
         .wait_for_message_type(MessageDirection::ToUpstream, MESSAGE_TYPE_SETUP_CONNECTION)
         .await;
@@ -264,7 +264,7 @@ async fn pool_standard_channel_receives_share() {
 }
 
 // This test verifies that the Pool acknowledges an accepted share that never gets the rest of its
-// batch: the Sv2 Mining Device submits a single share, to a Pool that acknowledges in batches of
+// batch: the Sv2 CPU miner submits a single share, to a Pool that acknowledges in batches of
 // 10. The network difficulty is high, so the share is not acknowledged for finding a block.
 #[tokio::test]
 async fn pool_acknowledges_a_partial_share_batch() {
@@ -272,7 +272,7 @@ async fn pool_acknowledges_a_partial_share_batch() {
     let (_tp, tp_addr) = start_template_provider(None, DifficultyLevel::High);
     let (pool, pool_addr, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false, 10).await;
     let (sniffer, sniffer_addr) = start_sniffer("A", pool_addr, false, vec![], None);
-    start_mining_device_sv2(sniffer_addr, None, None, 1, None, true);
+    start_cpu_miner_sv2(cpu_miner_sv2_config(sniffer_addr)).await;
 
     sniffer
         .wait_for_message_type(

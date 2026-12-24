@@ -1,0 +1,34 @@
+# address of the mining server
+server_addr = "127.0.0.1:3333"
+
+# public key of the mining server
+auth_pk = "9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72"
+
+# how many Sv2 channels to open; at least one of the two must be greater than 0
+n_extended_channels = 2
+n_standard_channels = 2
+
+# declare REQUIRES_STANDARD_JOBS on the connection, so the mining server sends a
+# NewMiningJob to each standard channel instead of extended jobs through the group
+# channel; must be false when n_extended_channels > 0
+requires_standard_jobs = false
+
+# user_identity string for Sv2 channel opening messages
+user_identity = "username"
+
+# device_id string for Sv2 connection
+device_id = "cpu_miner_sv2"
+
+# flag to stop hashing on the job after submitting the first share
+single_submit = false
+
+# CPU usage percentage (1-100)
+# 100 = full CPU speed, 90 = 90% CPU usage, 50 = 50% CPU usage
+cpu_usage_percent = 100
+
+# value to multiply the advertised nominal hashrate during channel opening
+# valid values: nominal_hashrate_multiplier > 0.0
+nominal_hashrate_multiplier = 1.0
+
+# optional path to a log file (logs always go to stdout too); -f/--log-file overrides it
+# log_file = "cpu_miner_sv2.log"

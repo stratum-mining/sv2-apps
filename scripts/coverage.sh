@@ -39,7 +39,7 @@ echo ""
 tarpaulin "pool-apps" -p pool_sv2 -p jd_server_sv2 --include-files 'pool-apps/*'
 echo ""
 
-tarpaulin "miner-apps" -p jd_client_sv2 -p translator_sv2 --include-files 'miner-apps/*'
+tarpaulin "miner-apps" -p jd_client_sv2 -p translator_sv2 -p cpu_miner_sv2 --include-files 'miner-apps/*'
 
 echo ""
 echo "✅ Coverage analysis completed."

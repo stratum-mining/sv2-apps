@@ -30,6 +30,7 @@ COPY pool-apps/jd-server/Cargo.toml pool-apps/jd-server/Cargo.toml
 
 COPY miner-apps/jd-client/Cargo.toml miner-apps/jd-client/Cargo.toml
 COPY miner-apps/translator/Cargo.toml miner-apps/translator/Cargo.toml
+COPY miner-apps/cpu-miner/Cargo.toml miner-apps/cpu-miner/Cargo.toml
 
 COPY integration-tests/Cargo.toml integration-tests/Cargo.toml
 
