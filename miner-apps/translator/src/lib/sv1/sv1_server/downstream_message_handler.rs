@@ -315,12 +315,13 @@ impl Sv1Server {
                         );
                         return Ok(Err(SubmitError::JobNotFound));
                     };
+                    let job_version = job.version.0;
                     let share_hash = match validate_sv1_share(
                         &request,
                         job_context.target,
                         job_context.extranonce.clone().into(),
                         data.version_rolling_mask,
-                        job.clone(),
+                        job,
                     ) {
                         Ok(Sv1ShareValidationOutcome::MeetsTarget(hash)) => hash,
                         Ok(Sv1ShareValidationOutcome::DoesNotMeetTarget) => {
@@ -343,7 +344,7 @@ impl Sv1Server {
                         extranonce: job_context.extranonce.into(),
                         extranonce2_len: job_context.extranonce2_len,
                         version_rolling_mask: data.version_rolling_mask,
-                        job_version: Some(job.version.0),
+                        job_version: Some(job_version),
                     }))
                 })
                 .map_err(TproxyError::stop_mining)?
