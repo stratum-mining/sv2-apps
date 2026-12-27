@@ -594,21 +594,6 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                             )
                                 .into()]);
                         }
-                        ExtendedChannelError::RequestedMinExtranonceSizeTooLarge(code) => {
-                            error!("OpenMiningChannelError: {}", code);
-                            let open_extended_mining_channel_error = OpenMiningChannelErrorOwned {
-                                request_id,
-                                error_code: code
-                                    .to_string()
-                                    .try_into()
-                                    .expect("error code must be valid string"),
-                            };
-                            return Ok(vec![(
-                                downstream_id,
-                                MiningOwned::OpenMiningChannelError(open_extended_mining_channel_error),
-                            )
-                                .into()]);
-                        }
                         e => {
                             error!("error in handle_open_extended_mining_channel: {:?}", e);
                             return Err(PoolError::disconnect(e, downstream_id));
