@@ -57,6 +57,9 @@ jobs:
       - name: Publish translator-sv2 crate
         run: ./scripts/release-apps.sh miner-apps/translator
 
+      - name: Publish cpu-miner-sv2 crate
+        run: ./scripts/release-apps.sh miner-apps/cpu-miner
+
       - name: Publish jd-server-sv2 crate
         run: ./scripts/release-apps.sh pool-apps/jd-server
 

@@ -36,7 +36,7 @@ jobs:
       # it does not enable when it is compiled alone for a release.
       - name: Check test compilation for each crate
         run: |
-          for crate in stratum-apps pool_sv2 jd_server_sv2 jd_client_sv2 translator_sv2; do
+          for crate in stratum-apps pool_sv2 jd_server_sv2 jd_client_sv2 translator_sv2 cpu_miner_sv2; do
             cargo test -p "$crate" --all-features --no-run
           done
           cargo test -p integration_tests_sv2 --no-run

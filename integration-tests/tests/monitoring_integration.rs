@@ -3,6 +3,7 @@
 // These tests spin up various SV2 topologies with monitoring enabled and validate
 // that the correct Prometheus metrics and JSON API endpoints are exposed.
 
+use cpu_miner_sv2::config::CpuMinerSv2Config;
 use integration_tests_sv2::{
     interceptor::MessageDirection, prometheus_metrics_assertions::*,
     template_provider::DifficultyLevel, *,
@@ -30,26 +31,23 @@ async fn check_health(api: MonitoringApi) {
 const METRIC_POLL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 // ---------------------------------------------------------------------------
-// 1. Pool + SV2 Mining Device (standard channel) Pool role exposes: client metrics (connections,
+// 1. Pool + Sv2 CPU miner (standard channel) Pool role exposes: client metrics (connections,
 //    channels, shares, hashrate) Pool has NO upstream, so server metrics should be absent.
 // ---------------------------------------------------------------------------
 #[tokio::test]
-async fn pool_monitoring_with_sv2_mining_device() {
+async fn pool_monitoring_with_cpu_miner_sv2() {
     start_tracing();
     let (_tp, tp_addr) = start_template_provider(None, DifficultyLevel::Low);
     let (pool, pool_addr, pool_monitoring) =
         start_pool(sv2_tp_config(tp_addr), vec![], vec![], true, 1).await;
     let (sniffer, sniffer_addr) = start_sniffer("A", pool_addr, false, vec![], None);
-    // Give the mining device an explicit user_id so its user_identity label on
+    // Give the Sv2 CPU miner an explicit user_identity so its user_identity label on
     // the pool's per-channel metrics is a meaningful value to assert against.
-    start_mining_device_sv2(
-        sniffer_addr,
-        None,
-        Some("test-miner".to_string()),
-        1,
-        None,
-        true,
-    );
+    start_cpu_miner_sv2(CpuMinerSv2Config {
+        user_identity: "test-miner".to_string(),
+        ..cpu_miner_sv2_config(sniffer_addr)
+    })
+    .await;
 
     // Wait for a share to be accepted so metrics are populated
     sniffer
@@ -72,7 +70,7 @@ async fn pool_monitoring_with_sv2_mining_device() {
     check_health(pool_mon).await;
 
     // Poll until the monitoring cache has refreshed with the new share data for
-    // the specific (client, channel, user) we expect from the single mining device.
+    // the specific (client, channel, user) we expect from the single Sv2 CPU miner.
     // The pool reserves channel_id=1 for internal use and assigns 2 to the first
     // downstream-opened channel.
     let pool_metrics = pool_mon
@@ -95,7 +93,7 @@ async fn pool_monitoring_with_sv2_mining_device() {
     assert_metric_not_present(&pool_metrics, "sv2_server_channels");
     assert_metric_not_present(&pool_metrics, "sv2_server_hashrate_total");
 
-    // Pool should see 1 SV2 client (the mining device) with a standard channel
+    // Pool should see 1 SV2 client (the Sv2 CPU miner) with a standard channel
     assert_metric_eq(&pool_metrics, "sv2_clients_total", 1.0);
 
     shutdown_all!(pool);
@@ -390,15 +388,12 @@ async fn pool_api_endpoints_with_miner() {
     let (pool, pool_addr, pool_monitoring) =
         start_pool(sv2_tp_config(tp_addr), vec![], vec![], true, 1).await;
     let (sniffer, sniffer_addr) = start_sniffer("A", pool_addr, false, vec![], None);
-    // Explicit user_id so the per-channel Prometheus user_identity label is meaningful.
-    start_mining_device_sv2(
-        sniffer_addr,
-        None,
-        Some("test-miner".to_string()),
-        1,
-        None,
-        true,
-    );
+    // Explicit user_identity so the per-channel Prometheus user_identity label is meaningful.
+    start_cpu_miner_sv2(CpuMinerSv2Config {
+        user_identity: "test-miner".to_string(),
+        ..cpu_miner_sv2_config(sniffer_addr)
+    })
+    .await;
 
     sniffer
         .wait_for_message_type(

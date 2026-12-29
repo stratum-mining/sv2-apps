@@ -23,7 +23,6 @@
 //! - `jd_server` - Configuration helpers and Bitcoin Core IPC runtime APIs for JD server
 //!   applications
 //! - `translator` - Everything needed for translator applications (includes SV1 and payout helpers)
-//! - `mining_device` - Configuration helpers for mining device applications
 //!
 //! ## Modules
 //!

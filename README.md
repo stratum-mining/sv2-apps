@@ -31,6 +31,7 @@ All crates below belong to a single Cargo workspace rooted at the repository roo
 - `miner-apps/` - Miner applications
   - `jd-client/` - Job Declarator Client allows miners to declare custom block templates for decentralized mining
   - `translator/` - Translator Proxy bridges SV1 miners to SV2 pools, enabling protocol transition
+  - `cpu-miner/` - CPU Miner is a Mining Protocol client for testing mining servers, not a production miner
 - `stratum-apps/` - Shared application utilities
   - Configuration helpers (TOML, coinbase outputs, logging)
   - Network connection utilities (Noise protocol, plain TCP, SV1 connections)

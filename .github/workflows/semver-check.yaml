@@ -74,6 +74,11 @@ jobs:
             # release after its own candidates.
             tag=$(git tag --list 'v[0-9]*' | sed 's/-rc/~rc/' | sort -V | tail -n1 | sed 's/~rc/-rc/')
             baseline="--baseline-rev $tag"
+            # A crate added since the tag has no baseline to be compared with,
+            # and the check fails on a package it cannot find there.
+            while read -r name manifest; do
+              git cat-file -e "$tag:${manifest#"$PWD"/}" 2>/dev/null || baseline="$baseline --exclude $name"
+            done < <(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | "\(.name) \(.manifest_path)"')
           fi
           cargo semver-checks --workspace --all-features $baseline
 

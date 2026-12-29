@@ -10,7 +10,7 @@
 
 set -e
 
-APPS="pool_sv2 jd_server_sv2 jd_client_sv2 translator_sv2"
+APPS="pool_sv2 jd_server_sv2 jd_client_sv2 translator_sv2 cpu_miner_sv2"
 
 echo "Executing clippy"
 cargo +1.88.0 clippy -p stratum-apps --all-features -- -D warnings -A dead-code

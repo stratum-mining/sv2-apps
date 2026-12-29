@@ -64,7 +64,6 @@ use stratum_apps::{network_helpers, config_helpers};
 - `jd_client` - Job Declaration Client helpers, including networking, fallback coordination, config, buffer pooling, core protocol types, and Bitcoin Core IPC runtime APIs
 - `jd_server` - Job Declaration Server config helpers and Bitcoin Core IPC runtime APIs
 - `translator` - Translator Proxy helpers, including networking, fallback coordination, config, SV1 translation, buffer pooling, and payout helpers
-- `mining_device` - Mining device config helpers
 
 Third-party applications that only need payout parsing or verification can use the smaller feature
 set:

@@ -1,6 +1,6 @@
 [package]
 name = "stratum-apps"
-version = "0.10.0"
+version = "0.11.0"
 authors = ["The Stratum V2 Developers"]
 edition = "2024"
 rust-version = "1.88"
@@ -84,8 +84,6 @@ jd_client = ["network", "fallback-coordinator", "config", "with_buffer_pool", "c
 # Note: jd_server intentionally excludes 'core' and 'network'
 jd_server = ["config", "bitcoin-core-sv2", "tokio-util"]
 translator = ["network", "fallback-coordinator", "config", "sv1", "with_buffer_pool", "core", "payout"]
-# Note: mining_device intentionally excludes 'core' and 'network' - it uses crates.io crates directly
-mining_device = ["config"]
 
 [dev-dependencies]
 tokio = { version = "1.44.1", features = ["full", "test-util"] }

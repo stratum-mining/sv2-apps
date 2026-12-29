@@ -1,4 +1,5 @@
 use crate::{sniffer::*, sv1_minerd::MinerdProcess, template_provider::*};
+use cpu_miner_sv2::{client::CpuMinerSv2, config::CpuMinerSv2Config};
 use interceptor::InterceptAction;
 use jd_client_sv2::{JobDeclaratorClient, config::ConfigJDCMode};
 use once_cell::sync::OnceCell;
@@ -21,7 +22,6 @@ use utils::{ROLE_STARTUP_DELAY, get_available_address};
 pub mod interceptor;
 pub mod jdc_with_mocks;
 pub mod message_aggregator;
-pub mod mining_device;
 pub mod mocks;
 pub mod prometheus_metrics_assertions;
 pub mod sniffer;
@@ -613,28 +613,33 @@ pub async fn start_minerd(
     (process, local_addr)
 }
 
-pub fn start_mining_device_sv2(
-    upstream: SocketAddr,
-    device_id: Option<String>,
-    user_id: Option<String>,
-    handicap: u32,
-    nominal_hashrate_multiplier: Option<f32>,
-    single_submit: bool,
-) {
-    // Pin to one thread so concurrent test processes do not oversubscribe the CI runner's CPUs
-    // and make share-rate assertions flaky.
-    crate::mining_device::set_cores(1);
+/// The configuration of an Sv2 CPU miner that connects to `upstream`, opens one standard channel on
+/// a `REQUIRES_STANDARD_JOBS` connection and stops hashing after its first share.
+pub fn cpu_miner_sv2_config(upstream: SocketAddr) -> CpuMinerSv2Config {
+    CpuMinerSv2Config {
+        server_addr: upstream.to_string(),
+        auth_pk: TEST_AUTHORITY_PUBLIC_KEY.parse().unwrap(),
+        n_extended_channels: 0,
+        n_standard_channels: 1,
+        requires_standard_jobs: true,
+        user_identity: "test".to_string(),
+        device_id: "test".to_string(),
+        single_submit: true,
+        cpu_usage_percent: 100,
+        nominal_hashrate_multiplier: 1.0,
+        log_file: None,
+    }
+}
+
+/// Starts an Sv2 CPU miner, which runs until its connection closes.
+pub async fn start_cpu_miner_sv2(config: CpuMinerSv2Config) {
+    let mut cpu_miner = CpuMinerSv2::new(config).await;
     tokio::spawn(async move {
-        crate::mining_device::connect(
-            upstream.to_string(),
-            TEST_AUTHORITY_PUBLIC_KEY.parse().unwrap(),
-            device_id,
-            user_id,
-            handicap,
-            nominal_hashrate_multiplier,
-            single_submit,
-        )
-        .await;
+        if let Err(error) = cpu_miner.start().await {
+            tracing::error!("Sv2 CPU miner stopped: {error}");
+        }
+        // an error leaves the connection up, so close it along with its tasks
+        cpu_miner.shutdown().await;
     });
 }
 
