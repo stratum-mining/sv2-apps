@@ -29,6 +29,46 @@ pub mod error;
 mod handlers;
 mod monitors;
 
+// BIP94 retarget timestamp bounds (enforced on testnet4).
+const DIFFICULTY_ADJUSTMENT_INTERVAL: u64 = 2016;
+const MAX_TIMEWARP_SECONDS: u64 = 600;
+
+/// Extracts the minimum allowed block timestamp from a Bitcoin Core `getblockheader` RPC reply.
+///
+/// Always enforces `mediantime + 1`. When `enforces_bip94` is `true` and the next block starts a
+/// difficulty adjustment period (`(height + 1) % 2016 == 0`), also enforces the BIP94 timewarp
+/// floor `time - 600`.
+fn min_time_from_block_header(
+    reply: &[u8],
+    enforces_bip94: bool,
+) -> Result<u32, BitcoinCoreSv2JDPError> {
+    let err = || {
+        BitcoinCoreSv2JDPError::MedianTimePastUnavailable(
+            String::from_utf8_lossy(reply).into_owned(),
+        )
+    };
+    let json: serde_json::Value = serde_json::from_slice(reply).map_err(|_| err())?;
+    let result = &json["result"];
+    let median_time_past = result["mediantime"].as_u64().ok_or_else(err)?;
+    let mut min_time = u32::try_from(median_time_past)
+        .ok()
+        .and_then(|t| t.checked_add(1))
+        .ok_or_else(err)?;
+
+    if enforces_bip94 {
+        let parent_height = result["height"].as_u64().ok_or_else(err)?;
+        let next_height = parent_height.checked_add(1).ok_or_else(err)?;
+        if next_height % DIFFICULTY_ADJUSTMENT_INTERVAL == 0 {
+            let parent_time = result["time"].as_u64().ok_or_else(err)?;
+            let timewarp_floor = u32::try_from(parent_time.saturating_sub(MAX_TIMEWARP_SECONDS))
+                .map_err(|_| err())?;
+            min_time = min_time.max(timewarp_floor);
+        }
+    }
+
+    Ok(min_time)
+}
+
 /// The main abstraction for interacting with Bitcoin Core via Sv2 Job Declaration Protocol.
 ///
 /// It is instantiated with:
@@ -68,6 +108,8 @@ pub struct BitcoinCoreSv2JDP {
     // The header of Bitcoin Core's current block template, and the lowest time that block may
     // carry.
     next_block: Rc<RefCell<Option<(Header, u32)>>>,
+    // Cached result of checking whether the connected chain enforces BIP94 timewarp rules.
+    enforces_bip94: Rc<RefCell<Option<bool>>>,
     incoming_requests: Receiver<JdRequest>,
 }
 
@@ -233,6 +275,7 @@ impl BitcoinCoreSv2JDP {
             current_template_ipc_client: Rc::new(RefCell::new(template_ipc_client)),
             cancellation_token,
             next_block: Rc::new(RefCell::new(None)),
+            enforces_bip94: Rc::new(RefCell::new(None)),
             incoming_requests,
         };
 
@@ -413,11 +456,41 @@ impl BitcoinCoreSv2JDP {
         Ok(())
     }
 
+    /// Returns whether the connected Bitcoin Core network enforces BIP94 timewarp rules
+    /// (`testnet4`). The result is fetched once via `getblockchaininfo` and cached.
+    async fn enforces_bip94(&self) -> Result<bool, BitcoinCoreSv2JDPError> {
+        if let Some(enforces) = *self.enforces_bip94.borrow() {
+            return Ok(enforces);
+        }
+
+        let mut execute_rpc_request = self.rpc_ipc_client.execute_rpc_request();
+        let mut params = execute_rpc_request.get();
+        params
+            .reborrow()
+            .get_context()?
+            .set_thread(self.thread_ipc_client.clone());
+        params.set_request(r#"{"jsonrpc":"2.0","id":0,"method":"getblockchaininfo","params":[]}"#);
+        params.set_uri("/");
+        params.set_user("");
+        let response = execute_rpc_request.send().promise.await?;
+        let reply = response.get()?.get_result()?.as_bytes();
+
+        let enforces = serde_json::from_slice::<serde_json::Value>(reply)
+            .ok()
+            .and_then(|v| v["result"]["chain"].as_str().map(|c| c == "testnet4"))
+            .unwrap_or(false);
+        *self.enforces_bip94.borrow_mut() = Some(enforces);
+        Ok(enforces)
+    }
+
     /// Asks Bitcoin Core's `getblockheader` RPC for the lowest time the block following
-    /// `prev_hash` may carry: one second past the median-time-past it reports for `prev_hash`.
+    /// `prev_hash` may carry: one second past the median-time-past it reports for `prev_hash`,
+    /// and on BIP94 networks at a retarget boundary also at least `prev.time - 600`.
     ///
     /// Bitcoin Core not telling is an error, like any other request it does not answer.
     async fn min_time_after(&self, prev_hash: BlockHash) -> Result<u32, BitcoinCoreSv2JDPError> {
+        let enforces_bip94 = self.enforces_bip94().await?;
+
         let mut execute_rpc_request = self.rpc_ipc_client.execute_rpc_request();
         let mut params = execute_rpc_request.get();
         params
@@ -433,15 +506,7 @@ impl BitcoinCoreSv2JDP {
         let response = execute_rpc_request.send().promise.await?;
         let reply = response.get()?.get_result()?.as_bytes();
 
-        serde_json::from_slice::<serde_json::Value>(reply)
-            .ok()
-            .and_then(|reply| reply["result"]["mediantime"].as_u64())
-            .and_then(|median_time_past| u32::try_from(median_time_past).ok()?.checked_add(1))
-            .ok_or_else(|| {
-                BitcoinCoreSv2JDPError::MedianTimePastUnavailable(
-                    String::from_utf8_lossy(reply).into_owned(),
-                )
-            })
+        min_time_from_block_header(reply, enforces_bip94)
     }
 
     /// Processes a single job declaration request and dispatches to the appropriate handler.
@@ -491,5 +556,50 @@ impl BitcoinCoreSv2JDP {
             Ok(Err(e)) => error!("Failed to send interrupt wait request: {}", e),
             Err(_) => error!("Bitcoin Core did not answer the waitNext interrupt in time"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn min_time_from_block_header_non_bip94_uses_mtp_plus_one() {
+        let reply = br#"{"result":{"mediantime":1000,"time":5000,"height":2015}}"#;
+        assert_eq!(min_time_from_block_header(reply, false).unwrap(), 1001);
+    }
+
+    #[test]
+    fn min_time_from_block_header_bip94_enforces_timewarp_floor_at_retarget() {
+        // Parent height 2015 => next block 2016 (retarget boundary).
+        // parent_time - 600 = 4400 > mediantime + 1 = 1001.
+        let reply = br#"{"result":{"mediantime":1000,"time":5000,"height":2015}}"#;
+        assert_eq!(min_time_from_block_header(reply, true).unwrap(), 4400);
+
+        // When mediantime + 1 is already higher than parent_time - 600, keep mediantime + 1.
+        let reply = br#"{"result":{"mediantime":4800,"time":5000,"height":2015}}"#;
+        assert_eq!(min_time_from_block_header(reply, true).unwrap(), 4801);
+    }
+
+    #[test]
+    fn min_time_from_block_header_bip94_ignores_timewarp_off_retarget() {
+        // Parent height 2014 => next block 2015 (not a retarget boundary).
+        let reply = br#"{"result":{"mediantime":1000,"time":5000,"height":2014}}"#;
+        assert_eq!(min_time_from_block_header(reply, true).unwrap(), 1001);
+    }
+
+    #[test]
+    fn min_time_from_block_header_bip94_errors_when_height_or_time_missing() {
+        let missing_height = br#"{"result":{"mediantime":1000,"time":5000}}"#;
+        assert!(matches!(
+            min_time_from_block_header(missing_height, true),
+            Err(BitcoinCoreSv2JDPError::MedianTimePastUnavailable(_))
+        ));
+
+        let missing_time = br#"{"result":{"mediantime":1000,"height":2015}}"#;
+        assert!(matches!(
+            min_time_from_block_header(missing_time, true),
+            Err(BitcoinCoreSv2JDPError::MedianTimePastUnavailable(_))
+        ));
     }
 }
